@@ -266,6 +266,10 @@ def receipt(checks):
     return " · ".join(parts)
 
 
+def capture_summary(record):
+    return {"candidate_prices": record.get("prices", [])[:12]}
+
+
 def observe(before, after):
     def amounts(view):
         return {format(Decimal(amount.replace(",", "")), ".2f")

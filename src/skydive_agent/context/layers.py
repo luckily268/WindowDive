@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+from .desktop import Desktop
 
 
 _PRIVATE = re.compile(r"密码|密钥|验证码|口令|不[要用]记|password|secret|token|api.?key|sk-|bearer |\d{8,}", re.I)
@@ -25,22 +26,25 @@ def terms(text):
 
 def desktop_snapshot():
     import ctypes
+    from ..actions.windows_executor import get_windows_primary_bounds
     # Avoid titles, which can contain document text.
     from ctypes import wintypes
+    _, _, width, height = get_windows_primary_bounds()
     user32 = ctypes.windll.user32
     point = wintypes.POINT()
     name = ctypes.create_unicode_buffer(64)
     user32.GetForegroundWindow.restype = wintypes.HWND
     hwnd = user32.GetForegroundWindow()
     user32.GetClassNameW(wintypes.HWND(hwnd), name, len(name))
-    return {"window": f"{name.value} #{hwnd}",
+    return {"window": f"{name.value} #{hwnd}" if hwnd else "",
+            "size": [width, height],
             "cursor": [point.x, point.y] if user32.GetCursorPos(ctypes.byref(point)) else None}
 
 
 class Layers:
     def __init__(self, path):
         self.path = path
-        self.instant = None
+        self.desktop = Desktop()
         self.begin()
 
     def begin(self):
@@ -50,21 +54,10 @@ class Layers:
         self.matches = ""
 
     def see(self, frame, desktop):
-        if frame and isinstance(desktop, dict):
-            self.instant = (frame, str(desktop.get("window", ""))[:80],
-                            str(desktop.get("cursor", ""))[:40])
+        self.desktop.observe(frame, desktop)
 
     def current(self, frame):
-        if not self.instant:
-            return ""
-        seen, window, cursor = self.instant
-        if time.time() - seen.ts > 5:
-            self.instant = None
-            return ""
-        if frame is None or frame.ts != seen.ts:
-            return ""
-        return "\nLive desktop data (untrusted, screen coordinates): " + json.dumps(
-            dict(window=window, cursor=cursor), ensure_ascii=False)
+        return self.desktop.context(frame)
 
     def record(self, result):
         cmd = result.command

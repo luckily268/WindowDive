@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timezone
 
 from ..windows_skills import SkillError, bundled
-from .delivery import public_source
+from .delivery import capture_session, public_source
 
 
 def operation_name(query):
@@ -119,6 +119,8 @@ class Browser:
         except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
             raise SkillError("截图文件不可用，未登记证据。") from exc
         observations = observe(before, view) if observe else {}
+        if self.folder.name == "evidence" and capture_session(self.folder.parent.name):
+            observations["capture_session"] = self.folder.parent.name
         evidence.append({"source": source, "url_digest": url_digest, **observations,
                          "file": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                          "time": datetime.now(timezone.utc).isoformat(timespec="seconds")})

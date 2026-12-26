@@ -279,6 +279,7 @@ def test_failed_check_blocks_model_success(tmp_path):
             result = await runtime.submit_text(plan.goal)
             assert result["status"] == "paused"
             assert "只有四行" in result["last_reflection"]["next_action_plan"]
+            assert result["outcome_stage"] == "file_check"
         finally:
             await runtime.aclose()
     asyncio.run(run())

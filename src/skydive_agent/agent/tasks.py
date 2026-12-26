@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from ..context.layers import _PRIVATE
+from .delivery import capture_name, capture_session
 
 WEEK = 7 * 86400
 # The service can have several connected desktop clients. Never offer a live job.
@@ -23,6 +24,16 @@ def clean(value):
         return {k: v if k in ("sha256", "来源", "url_digest") and isinstance(v, str)
                 and re.fullmatch("[a-f0-9]{64}", v) else clean(v) for k, v in value.items()}
     return value
+
+
+def clean_captures(records):
+    cleaned = clean(records)
+    for original, saved in zip(records, cleaned):
+        if capture_name(original.get("file")):
+            saved["file"] = original["file"]
+            if capture_session(original.get("capture_session")):
+                saved["capture_session"] = original["capture_session"]
+    return cleaned
 
 
 def resume_number(text):
@@ -49,9 +60,12 @@ class TaskShelf:
 
     def put(self, job):
         with self.db:
+            payload = {k: v if k in ("id", "handled", "pending_key") else clean(v)
+                       for k, v in job.items() if k != "evidence"}
+            if "evidence" in job:
+                payload["evidence"] = clean_captures(job["evidence"])
             self.db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?)",
-                            (job["id"], time.time(), json.dumps({k: v if k in ("id", "handled", "pending_key") else clean(v)
-                                         for k, v in job.items()}, ensure_ascii=False)))
+                            (job["id"], time.time(), json.dumps(payload, ensure_ascii=False)))
 
     def make(self, goal, mode, queued=False):
         job = dict(id=uuid4().hex, goal=goal, mode=mode, created=time.time(), reason="等待执行" if queued else "运行中断",

@@ -97,6 +97,12 @@ def test_no_replay_on_uncertain_effect_or_incomplete_audit(tmp_path, review, rea
     result = asyncio.run(run_task(tmp_path, model))
     assert result["status"] == "paused", result
     assert reason in result["last_reflection"]["next_action_plan"]
+    from pathlib import Path
+    events = Path(result["history_file"]).with_name("events.jsonl")
+    records = [json.loads(line) for line in events.read_text(encoding="utf8").splitlines()]
+    verdict = next(r for r in records if r["kind"] == "task_outcome")
+    assert verdict["stage"] == "milestone_review" and verdict["status"] == "paused"
+    assert "报价" not in str(verdict) and "goal" not in verdict
     assert len(model.fast) == 1
 
 

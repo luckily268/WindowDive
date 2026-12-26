@@ -29,6 +29,38 @@ def verified_plan(goal):
     return plan
 
 
+def resumed_captures(root, evidence):
+    plan = verified_plan("汇总五款5000元以内的电脑到Excel，含理由和对应截图")
+    plan.evidence = evidence
+    plan.results = [{"result": str(i)} for i in range(15)]
+    shelf = TaskShelf(root / "resume.db")
+    try:
+        shelf.make(plan.goal, "deep")
+        shelf.snapshot(plan, None)
+        shelf.finish(False, "暂停")
+        resumed = verified_plan(plan.goal)
+        resumed.restore(shelf.available()[0])
+        resumed.capture_root = root
+        return json.loads(resumed.context())["evidence"]
+    finally:
+        shelf.close()
+
+
+@pytest.mark.parametrize("session", ["desktop", "s_1234567890abcdef", "20260101-120000-abcdef"])
+def test_capture_context_survives_tool_window_and_checkpoint(tmp_path, session):
+    records = [dict(file=f"{i:024x}.png", capture_session=session, source=f"https://example.org/{i}",
+                    prices=[f"{4000+i}.00"], private="密码 12345678") for i in range(5)]
+    records.append(dict(file="../123456789.png", source="密码 12345678", capture_session=session))
+    records.append(dict(file="legacy.png", source="https://example.org"))
+    captures = resumed_captures(tmp_path, records)
+    for i, item in enumerate(captures[:5]):
+        assert item["file"] == str(tmp_path / session / "evidence" / records[i]["file"])
+        assert item["observations"]["candidate_prices"] == records[i]["prices"]
+    assert "12345678" not in json.dumps(captures[-2])
+    assert all("private" not in item for item in captures)
+    assert captures[-1]["file"] == "legacy.png"
+
+
 def test_no_implicit_task_policy():
     plan = Plan("生成带截图的 Excel，预算 800 元")
     plan.bind_verifier(skills.verification_skill([]))
@@ -246,7 +278,7 @@ def test_local_delivery(tmp_path):
     evidence = []
     async def collect():
         async with AsyncExitStack() as stack:
-            browser = Browser(stack, tmp_path / "shots")
+            browser = Browser(stack, tmp_path / "desktop" / "evidence")
             view = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/0.html", evidence)
             for i in range(1, 6):
                 ref = next(line.split()[0] for line in view.splitlines() if 'link "Next"' in line)
@@ -265,9 +297,11 @@ def test_local_delivery(tmp_path):
     book = Workbook()
     ws = book.active
     ws.append(["型号", "价格", "理由", "来源", "截图"])
-    for i, item in enumerate(evidence, 1):
-        ws.append([f"Model {i}", 4000+i, "test", item["source"]])
-        ws.add_image(Image(tmp_path / "shots" / item["file"]), f"E{i+1}")
+    for i, item in enumerate(resumed_captures(tmp_path, evidence), 1):
+        prices = item["observations"]["candidate_prices"]
+        assert prices == [f"{4000+i}.00"]
+        ws.append([f"Model {i}", float(prices[0]), "test", item["source"]])
+        ws.add_image(Image(item["file"]), f"E{i+1}")
     file = tmp_path / "demo.xlsx"
     book.save(file)
     criteria = requirements("汇总五款5000元以内的电脑到Excel，含理由和对应截图")
