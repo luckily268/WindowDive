@@ -285,6 +285,8 @@ class Companion:
         self.mode_shortcut = False
         self.skills, self.skill_errors, self.skill_page = [], [], 0
         self.skill_installing = None
+        self.mcp_checking = ""
+        self.mcp_status = {}
         self.tip, self.saving = "", False
         self.show_reply = False
         self.hide_timer = None
@@ -1626,7 +1628,14 @@ class Companion:
             self.draw()
             return
         from skydive_agent.windows_skills import discover
+        from skydive_agent import agent_skills
         self.skills, self.skill_errors = discover()
+        guides, invalid = agent_skills.discover()
+        self.skills.extend(guides)
+        self.mcp_status = {s.panel_id: self.mcp_status[s.panel_id] for s in self.skills
+                           if s.enabled and hasattr(s, "panel_id") and s.panel_id in self.mcp_status
+                           and self.mcp_status[s.panel_id][0] == s.digest}
+        self.skill_errors.extend(invalid)
         self.skill_page = min(self.skill_page, max(0, (len(self.skills) - 1) // 3))
         self.draw()
 
@@ -1644,9 +1653,18 @@ class Companion:
 
     def toggle_skill(self, skill):
         from tkinter import messagebox
+        from skydive_agent.agent_skills import Guide
         from skydive_agent.windows_skills import bundled
         from skydive_agent.desktop_skills import installed
         spec = skill.manifest
+        if isinstance(skill, Guide):
+            if skill.enabled or messagebox.askyesno(
+                "启用规划技能", f"{spec.name}\n{skill.key}\n\n{spec.description}\n\n"
+                "规划时会把技能描述和选中的正文交给当前模型。请先审阅文件。"
+                "仅加载文本，不运行附带脚本，不授予工具权限。", parent=self.root, default="no",
+            ):
+                self.apply_skill_toggle(skill)
+            return
         if not skill.enabled:
             if self.skill_installing:
                 self.tip = "请等待当前组件下载完成"
@@ -1685,6 +1703,40 @@ class Companion:
                 self.install_skill(skill, feature)
                 return
         self.apply_skill_toggle(skill)
+
+    def check_mcp(self, skill):
+        import asyncio
+        from queue import SimpleQueue
+        from skydive_agent.windows_skills import check_service, SkillError
+        if self.mcp_checking or not skill.enabled or self.preview:
+            return
+        key = skill.panel_id
+        self.mcp_checking = key
+        done = SimpleQueue()
+        self.draw()
+
+        def worker():
+            try:
+                names = asyncio.run(check_service(skill))
+                done.put((f"连接正常 · {len(names)} 个工具", names))
+            except SkillError as exc:
+                done.put((str(exc), []))
+            except TimeoutError:
+                done.put(("连接超时，请检查服务启动状态", []))
+            except Exception:
+                done.put(("连接失败，请检查入口、依赖和协议", []))
+
+        def poll():
+            if done.empty():
+                self.root.after(150, poll)
+                return
+            self.mcp_checking = ""
+            if skill in self.skills:
+                self.mcp_status[key] = (skill.digest, *done.get())
+            self.draw()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(150, poll)
 
     def install_skill(self, skill, feature):
         from queue import SimpleQueue
@@ -1743,7 +1795,7 @@ class Companion:
             self.draw()
 
         first = 3 * self.skill_page
-        self.text(19, 158, "MCP 技能", WHITE, 14, True)
+        self.text(19, 158, "技能与工具", WHITE, 14, True)
         self.button(112, 144, 64, 28, "示例", lambda: self.open_skills(True), LILAC)
         self.button(183, 144, 102, 28, "技能目录", self.open_skills, LILAC)
         self.button(292, 144, 58, 28, "刷新", self.reload_skills, AQUA)
@@ -1752,7 +1804,7 @@ class Companion:
             spec = item.manifest
             self.box(18, y, 332, 51, CARD, 10)
             self.text(29, y + 15, spec.name, WHITE, 13, True, limit=226)
-            mode = "截图 + 模型" if spec.output == "translate" and spec.screen else (
+            mode = "规划参考" if spec.id.startswith("guide:") else "截图 + 模型" if spec.output == "translate" and spec.screen else (
                 "含截图" if spec.screen else "文本")
             if item.folder.parent == bundled():
                 mode = {"hands": "摄像头", "clipboard": "剪贴板", "multiclick": "窗口点击", "uia": "原生控件"}.get(item.folder.name, mode)
@@ -1800,7 +1852,7 @@ class Companion:
 
     PAGE_TITLES = {
         "模型": "模型配置", "推理": "推理模式", "语音与控制": "语音与控制",
-        "画面": "屏幕与画面", "技能": "MCP 技能", "记忆": "记忆管理",
+        "画面": "屏幕与画面", "技能": "技能与工具", "记忆": "记忆管理",
         "外观": "外观与桌宠", "通用": "通用设置", "关于": "关于 MiniSkydive",
     }
 

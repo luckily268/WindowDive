@@ -24,10 +24,14 @@ def transcript(rows):
             for t in rows]
 
 
+def skill_id(item):
+    return getattr(item, "panel_id", item.manifest.id)
+
+
 def snapshot(v):
     # Only the current on-screen voice prompt is shared, never stored provider keys.
     plan = {k: v.plan[k] for k in ("task_id", "goal", "steps", "updates", "status", "completed",
-                                   "permission", "acceptance", "screenshots") if k in v.plan}
+                                   "permission", "acceptance", "screenshots", "guides", "receipt") if k in v.plan}
     code = v.plan.get("code") or ""
     plan["pending"] = bool(code)
     if v.chat.active and len(code) == 3 and code.isdecimal():
@@ -43,7 +47,10 @@ def snapshot(v):
                 usage=v.usage, update=v.update_status, newVersion=v.new_version,
                 checking=v.checking, downloaded=bool(v.downloaded), installable=bool(v.install_update),
                 restart=bool(v.restart), saving=v.saving, tip=v.tip,
-                skills=[dict(id=item.manifest.id, name=item.manifest.name, enabled=item.enabled,
+                checkingMcp=v.mcp_checking,
+                mcpStatus={k: value[1:] for k, value in v.mcp_status.items()},
+                skills=[dict(id=skill_id(item), name=item.manifest.name, enabled=item.enabled,
+                             canCheck=getattr(item.manifest, "tool", "") not in ("", "playwright"),
                              desc="、".join(item.manifest.prefixes)) for item in v.skills],
                 installing=v.skill_installing, errors=v.skill_errors)
 
@@ -330,10 +337,13 @@ class LiquidPanel:
                         setup.delete()
         elif a == "skills":
             v.reload_skills()
-        elif a == "skill":
+        elif a in ("skill", "checkMcp"):
             for item in v.skills:
-                if item.manifest.id == val:
-                    v.toggle_skill(item)
+                if skill_id(item) == val:
+                    if a == "skill":
+                        v.toggle_skill(item)
+                    elif hasattr(item, "panel_id") and item.manifest.tool != "playwright":
+                        v.check_mcp(item)
                     break
         elif a == "directory":
             v.open_skills(val == "examples")

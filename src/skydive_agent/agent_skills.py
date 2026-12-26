@@ -1,0 +1,160 @@
+"""Opt-in Agent Skills. Markdown is planner context only, never an executable tool."""
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+import re
+
+from . import windows_skills as tools
+
+MAX_BYTES = 128 * 1024
+MAX_BODY = 12000
+MAX_ACTIVE = 2
+
+
+@dataclass(frozen=True)
+class GuideInfo:
+    name: str
+    description: str
+
+    @property
+    def id(self):
+        return "guide:" + self.name
+
+    @property
+    def prefixes(self):
+        return ["SKILL.md · " + self.description[:100]]
+
+
+@dataclass(frozen=True)
+class Guide:
+    folder: Path
+    manifest: GuideInfo
+    digest: str
+    enabled: bool
+
+    @property
+    def key(self):
+        # Never reuse executable approvals, even for the same directory.
+        return str(self.folder / "SKILL.md")
+
+
+def _read(folder):
+    root = tools.home() / "skills"
+    path = folder / "SKILL.md"
+    if (folder.parent != root or folder.resolve().parent != root.resolve()
+            or path.is_symlink() or folder.is_symlink() or path.resolve().parent != folder.resolve()
+            or (folder / "skill.json").exists()):
+        raise ValueError("Not a standalone skill")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Skill too large")
+    return raw, sha256(raw).hexdigest()
+
+
+def _parse(raw, folder):
+    from skills_ref.errors import SkillError
+    from skills_ref.parser import parse_frontmatter
+    from skills_ref.validator import validate_metadata
+
+    try:
+        meta, body = parse_frontmatter(raw.decode("utf-8-sig"))
+        if validate_metadata(meta, folder) or not body or len(body) > MAX_BODY:
+            raise ValueError("Invalid skill")
+        return GuideInfo(meta["name"], meta["description"]), body
+    except (SkillError, AttributeError, TypeError, RecursionError) as exc:
+        raise ValueError("Invalid skill metadata") from exc
+
+
+def discover(*, enabled_only=False):
+    state = tools.approvals()
+    guides, invalid = [], []
+    for path in sorted((tools.home() / "skills").glob("*/SKILL.md")):
+        if enabled_only and str(path) not in state:
+            continue
+        if (path.parent / "skill.json").exists():
+            continue
+        try:
+            raw, digest = _read(path.parent)
+            enabled = state.get(str(path)) == digest
+            if enabled_only and not enabled:
+                continue
+            info, _ = _parse(raw, path.parent)
+            guides.append(Guide(path.parent, info, digest, enabled))
+        except (OSError, ValueError, RuntimeError):
+            invalid.append(path.parent.name + "/SKILL.md")
+    return guides, invalid
+
+
+def load(guide):
+    try:
+        raw, digest = _read(guide.folder)
+        if guide.enabled and guide.digest == digest == tools.approvals().get(guide.key):
+            return _parse(raw, guide.folder)[1]
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise tools.SkillError("技能已修改或停用，请在设置中重新确认。")
+
+
+# Extract only vocabulary from the request. Never interpolate arbitrary conversation,
+# model output, paths, URLs, app titles or tool arguments into reusable instructions.
+_INTENT = re.compile(
+    r"统计|提取|整理|翻译|汇总|比较|对比|查找|搜索|调研|筛选|排序|合并|核对|验证|核验|"
+    r"创建|读取|写入|保存|导出|截图|标注|表格|工作簿|文档|图片|网页|文件|配图|价格|"
+    r"\b(?:excel|pdf|word|search|compare|summarize|export|verify|create|report|translate)\b", re.I)
+
+
+def learn(plan, status, actions=()):
+    """Create a disabled, deduplicated local guide from a completed workflow."""
+    from .context.layers import private_request
+    if status != "completed" or plan.direct or plan.denied or plan.pending:
+        return
+    request = "\n".join([plan.goal, *plan.updates])
+    if private_request(request) or plan.failed_check():
+        return
+    intents = list(dict.fromkeys(m.group().lower() for m in _INTENT.finditer(request)))[:8]
+    operations = list(dict.fromkeys(op for op in plan.operations
+                                    if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}", op)))
+    # GUI actions are auxiliary hints. Never persist click positions or keystrokes.
+    ui = list(dict.fromkeys(a for a in actions if a in {
+        "open_app", "click", "scroll", "drag", "type", "press", "hotkey", "screenshot"}))
+    if not intents or not (len(operations) >= 2 or (operations and plan.checks)
+                           or (len(ui) >= 2 and len(plan.steps) >= 2 and len(intents) >= 2)):
+        return
+    purpose = "、".join(intents)
+    lines = ["按当前请求重新确认输入、限制和目标位置。"]
+    stages = []
+    for step in plan.steps:
+        tags = list(dict.fromkeys(m.group().lower() for m in _INTENT.finditer(step)))[:3]
+        if tags and (not stages or stages[-1] != "、".join(tags)):
+            stages.append("、".join(tags))
+    if len(stages) > 1:
+        lines.append("可参考的处理阶段为 " + " → ".join(stages) + "。")
+    if operations:
+        lines.append("上次成功使用的工具顺序为 " + " → ".join(operations) +
+                     "。先检查当前可用工具和参数，按需选择，逐步核对结果。")
+    if ui:
+        lines.append("前台操作涉及 " + "、".join(ui) + "。每步根据最新界面重新定位目标。")
+    if plan.checks:
+        lines.append("交付前用独立核验工具按本次条件重新检查产物，未通过时不报告完成。")
+    else:
+        lines.append("重新查看目标状态，逐项核对用户要求，不能仅凭工具调用成功判断完成。")
+    lines.append("不得复用历史授权或重复提交已完成的操作。")
+    body = "\n\n".join(lines)
+    digest = sha256((purpose + body).encode()).hexdigest()[:16]
+    name = "learned-" + digest
+    description = "本地学习 · " + purpose + "。仅在目标和操作方式相符时参考。"
+    raw = f"---\nname: {name}\ndescription: {description}\n---\n\n{body}\n".encode()
+    root = tools.home() / "skills"
+    folder = root / name
+    try:
+        if root.is_symlink() or root.resolve().parent != tools.home().resolve():
+            return
+        _parse(raw, folder)
+        # Exclusive creation protects edited guides and concurrent completions.
+        folder.mkdir(parents=True, exist_ok=False)
+        with (folder / "SKILL.md").open("xb") as stream:
+            stream.write(raw)
+        return folder
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return

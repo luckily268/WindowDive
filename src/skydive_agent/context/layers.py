@@ -12,6 +12,11 @@ _PREFERENCE = re.compile(r"^(请)?(记住|记下|以后|默认用|默认使用|�
 _FOLLOW = re.compile(r"继续|刚才|上次|接着|上一条|之前那个|continue|last time", re.I)
 
 
+def private_request(text):
+    return bool(_PRIVATE.search(text) or re.search(
+        r"不(?:要|用|许)?(?:记录|保存|学习|沉淀|记住)|别记|do not (?:save|remember|learn)", text, re.I))
+
+
 def terms(text):
     text = re.sub(r"帮我|请问|打开|一下|我的|使用|上次|然后|继续|我喜欢|默认|常用", " ", text.lower())
     return set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", text)) | set(
@@ -79,7 +84,7 @@ class Layers:
         return db
 
     def save(self, goal, facts=()):
-        if not self.path or _PRIVATE.search(goal):
+        if not self.path or private_request(goal):
             return
         detail = " → ".join(self.actions) + " " + (self.answer or " ".join(facts))
         rows = [("episode", goal[:240], "" if _PRIVATE.search(detail) else detail[:600])]

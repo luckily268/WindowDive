@@ -218,6 +218,112 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_delivery_receipt(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+    from skydive_agent.desktop_skills import workbook_check
+
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      chrome.webview.addEventListener('message',({data})=>{
+        if(!data.state)return
+        const text=$('#tasks').textContent
+        if(text.includes('文件核验通过 · 1 份工作簿 · 3 行数据 · 2 行含图 · 桌面')
+            && !JSON.stringify(data.state).includes('internal-fixture'))$('#fold').click()
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True)
+        checks = {"internal-fixture.xlsx": {"通过": True, "数据行": 3, "配图行": 2, "位置": "桌面"}}
+        v.plan = dict(goal="生成工作簿", status="已完成", receipt=workbook_check.receipt(checks))
+        v.layout("任务")
+        host = v.liquid
+        assert host
+        deadline = time.monotonic() + 15
+        while v.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert host.loaded and not host.closed and v.cached_panel is host
+        host.close()
+        assert host.process.wait(5) == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_guide(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+    from skydive_agent import agent_skills, windows_skills
+
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let phase=0
+      chrome.webview.addEventListener('message',({data})=>{
+        if(!data.state)return
+        if(phase===0){
+          phase++
+          all('.pref')[4].click()
+          return
+        }
+        const b=$('[data-skill="guide:skill-template"]')
+        if(!b)return
+        const content=$('#detail').textContent
+        if(phase===1 && content.includes('规划技能') && content.includes('MCP 工具') && b.textContent.includes('启用')){
+          phase++
+          b.click()
+        }else if(phase===2 && b.textContent.includes('停用')){
+          const test=all('#detail button').find(n=>n.textContent==='测试连接')
+          if(!test)return
+          phase++
+          test.click()
+        }else if(phase===3 && content.includes('连接正常')){
+          phase++
+          all('#detail button').find(n=>n.textContent==='清单').click()
+          if(!pop.textContent.includes('count'))return
+          pop.close()
+          all('#detail button').find(n=>n.textContent.includes('添加 MCP 服务')).click()
+          const fill=all('dialog button').find(n=>n.textContent.includes('Excel MCP'))
+          fill.click()
+          if($('#msg').value!=='安装 Excel MCP')return
+          $('#msg').value=''
+          $('#fold').click()
+        }
+      })
+    })()
+    """)
+    shutil.copytree(windows_skills.bundled() / "skill-template", windows_skills.home() / "skills/skill-template")
+    counter = next(s for s in windows_skills.discover()[0] if s.folder.name == "word-count")
+    windows_skills.toggle(counter)
+    approval = Mock(return_value=True)
+    monkeypatch.setattr("tkinter.messagebox.askyesno", approval)
+    root = tk.Toplevel(tk_host)
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True)
+        v.layout("设置")
+        host = v.liquid
+        assert host
+        deadline = time.monotonic() + 18
+        while v.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert host.loaded and not host.closed and v.cached_panel is host
+        approval.assert_called_once()
+        enabled, errors = agent_skills.discover(enabled_only=True)
+        assert not errors and [g.manifest.name for g in enabled] == ["skill-template"]
+        assert v.mcp_status[counter.panel_id][2] == ["count"]
+        snapshot = json.dumps(liquid_panel.snapshot(v), ensure_ascii=False)
+        for line in agent_skills.load(enabled[0]).splitlines():
+            if line.strip():
+                assert json.dumps(line, ensure_ascii=False)[1:-1] not in snapshot
+        v.send.assert_not_called()
+        host.close()
+        assert host.process.wait(5) == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
 def test_webview2_voiceprint(tmp_path, monkeypatch, tk_host):
     import tkinter as tk
     from windows.voiceprint_setup import VoiceSetup

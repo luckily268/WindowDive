@@ -4,6 +4,9 @@ from contextlib import AsyncExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
+import shutil
+import sys
+from pathlib import Path
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,9 +14,10 @@ from threading import Thread
 
 import pytest
 
-from skydive_agent.agent.browser import Browser
+from skydive_agent.agent.browser import Browser, progress_key
 from skydive_agent.windows_skills import SkillError
-from skydive_agent.agent.planner import Plan
+from skydive_agent.agent.planner import Plan, complex_request
+from skydive_agent.agent.policy import TaskPolicy
 from skydive_agent.desktop_skills import workbook_check
 from skydive_agent.agent.tasks import TaskShelf, review
 from skydive_agent import windows_skills as skills
@@ -104,6 +108,126 @@ def test_planner_boundary(tmp_path, monkeypatch, tool, approve):
     assert plan.denied == (not approve)
     if tool == "browser_view":
         assert runtime.memory._format_message.call_args.args[-1] is frame
+
+
+def test_repeated_pages_do_not_buy_more_tool_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "playwright"))
+    goal = "查找折扣条款并截图"
+    policy = TaskPolicy("auto", goal, complex_request(goal))
+    assert policy.plan
+    plan = Plan(goal)
+    plan.confirm = AsyncMock(return_value=True)
+    browser = Browser(None, tmp_path)
+    pages = iter(["列表", "详情", "列表", "详情", "列表", "不应访问"])
+
+    async def snapshot(tool, args):
+        page = next(pages)
+        return f'- Page URL: https://example.org/{page}\n- heading "{page}" [ref=e{plan.calls}]'
+
+    browser.call = snapshot
+    reply = SimpleNamespace(content=json.dumps(dict(steps=["查找", "截图"], completed=0, tool=1, query="快照")))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _emit=AsyncMock(), _task_browser=browser,
+                         policy=policy, llm=SimpleNamespace(reflect_low_thinking=AsyncMock(return_value=reply)))
+    rt._resume_event.set()
+    asyncio.run(plan.advance(rt))
+    assert plan.denied and plan.calls == 5 and policy.tool_progress == 2
+    assert next(pages) == "不应访问"
+    plan.supplement("改查退货规定")
+    assert not plan.stagnant and not plan.recent_views
+
+
+def test_capture_progress_depends_on_image_and_content():
+    first = "已登记网页截图：a.png\n12abcdef:e1 价格 15 [ref=e1]"
+    second = "已登记网页截图：b.png\n98abcdef:e7 价格 15 [ref=e7]"
+    key = progress_key(first, "url", "image")
+    assert key == progress_key(second, "url", "image")
+    assert key != progress_key(second, "url", "changed")
+    assert key != progress_key(second.replace("15", "16"), "url", "image")
+
+
+def test_private_browser_actions_become_local_guide(tmp_path, monkeypatch):
+    from skydive_agent import agent_skills
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "playwright"))
+    plan = Plan("查找内部编号并截图")
+    plan.confirm = AsyncMock(return_value=True)
+    queries = ["打开 https://internal.example/records", "查找 ABC789", "截图 8765abcd:e4", ""]
+    replies = [SimpleNamespace(content=json.dumps(dict(steps=["查找", "截图"], completed=0,
+                                                        tool=int(bool(q)), query=q))) for q in queries]
+    browser = SimpleNamespace(revision="", run=AsyncMock(side_effect=["首页", "ABC789", "已截图"]))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _emit=AsyncMock(), _task_browser=browser,
+                         llm=SimpleNamespace(reflect_low_thinking=AsyncMock(side_effect=replies)))
+    rt._resume_event.set()
+    asyncio.run(plan.advance(rt))
+    assert not plan.denied and plan.calls == 3
+    folder = agent_skills.learn(plan, "completed")
+    raw = (folder / "SKILL.md").read_text("utf8")
+    assert "playwright.navigate → playwright.find → playwright.capture_element" in raw
+    assert all(token not in raw for token in ("internal.example", "ABC789", "8765abcd", "内部编号"))
+
+
+def test_target_change_before_capture(tmp_path):
+    async def run():
+        browser = Browser(None, tmp_path)
+        responses = [f'- Page URL: https://example.org\n- heading "商品 ¥{n}" [ref=e2]' for n in (100, 200)]
+        browser.call = AsyncMock(side_effect=responses)
+        evidence = []
+        view = await browser.run("查找 商品", evidence)
+        ref = view.splitlines()[1].split()[0]
+        with pytest.raises(SkillError, match="目标已变化"):
+            await browser.run("截图 " + ref, evidence)
+        assert not evidence
+        assert all(call.args[0] == "browser_snapshot" for call in browser.call.await_args_list)
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.getenv("WINDOWDIVE_LONG_PAGE") != "1", reason="requires Chrome and Playwright MCP")
+def test_long_page_target_capture(tmp_path):
+    """Find an item below the initial snapshot and collect just its own price."""
+    from PIL import Image
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text('<meta charset="utf-8">' + ''.join(
+        f'<h2>Item {i} &yen;{4000+i}</h2>' for i in range(45)), encoding="utf8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
+    Thread(target=server.serve_forever, daemon=True).start()
+
+    async def collect():
+        evidence = []
+        async with AsyncExitStack() as stack:
+            cli = Path(sys.prefix) / "browser-host/node_modules/@playwright/mcp/cli.js"
+            params = StdioServerParameters(command=shutil.which("node"), args=[
+                str(cli), "--browser", "chrome", "--headless", "--isolated",
+                "--image-responses", "omit", "--output-dir", str(tmp_path)], cwd=tmp_path)
+            streams = await stack.enter_async_context(stdio_client(params))
+            browser = Browser(stack, tmp_path)
+            browser.client = await stack.enter_async_context(ClientSession(*streams))
+            await browser.client.initialize()
+            first = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/", evidence)
+            assert "Item 42" not in first and "查找" in first
+            for i in (42, 43):
+                view = await browser.run(f"查找 item {i}", evidence)
+                ref = next(line.split()[0] for line in view.splitlines() if f"Item {i}" in line)
+                await browser.run("截图 " + ref, evidence, workbook_check.observe)
+                assert evidence[-1]["prices"] == [f"{4000+i}.00"]
+                with pytest.raises(SkillError):
+                    await browser.run("截图 " + ref, evidence)
+            await browser.run("整页截图", evidence)
+            assert len(evidence) == 3
+            assert evidence[0]["sha256"] != evidence[1]["sha256"]
+            with Image.open(tmp_path / evidence[0]["file"]) as element, Image.open(
+                    tmp_path / evidence[2]["file"]) as full:
+                assert full.height > element.height * 40
+
+    try:
+        asyncio.run(collect())
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.skipif(os.getenv("MINISKYDIVE_BROWSER_TEST") != "1", reason="requires headed Chrome and official MCP")

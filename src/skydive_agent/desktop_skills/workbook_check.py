@@ -95,6 +95,25 @@ def audit(data, count=None, budget=None, pictures=False):
         book.close()
 
 
+def read_workbook(name):
+    from ..windows_skills import home
+    path = locate(name)
+    with path.open("rb") as f:
+        data = f.read(24 * 1024**2 + 1)
+    if len(data) > 24 * 1024**2:
+        raise InputError("只支持不超过 24 MB 的工作簿。")
+    return data, "应用工作簿目录" if path.parent == home() / "workbooks" else "桌面"
+
+
+def unchanged(query, report):
+    """Check the previously authorized artifact without parsing or exporting its contents."""
+    try:
+        data, location = read_workbook(query.split("|", 1)[0].strip())
+    except (InputError, OSError):
+        return False
+    return location == report.get("位置") and sha256(data).hexdigest()[:16] == report.get("文件摘要")
+
+
 def workbook_check(query):
     fields = [s.strip() for s in query.split("|")]
     if len(fields) > 4:
@@ -103,14 +122,9 @@ def workbook_check(query):
     if ((count and not re.fullmatch(r"[1-9]\d{0,3}", count)) or
             (budget and not re.fullmatch(r"\d{1,10}(?:\.\d{1,2})?", budget)) or pictures not in ("", "配图")):
         raise InputError("格式：文件名.xlsx|数据行数|价格上限|配图")
-    path = locate(name)
-    with path.open("rb") as f:
-        data = f.read(24 * 1024**2 + 1)
-    if len(data) > 24 * 1024**2:
-        raise InputError("只支持不超过 24 MB 的工作簿。")
+    data, location = read_workbook(name)
     report = audit(data, int(count) if count else None, Decimal(budget) if budget else None, bool(pictures))
-    from ..windows_skills import home
-    report["位置"] = "应用工作簿目录" if path.parent == home() / "workbooks" else "桌面"
+    report["位置"] = location
     return report
 
 
@@ -144,6 +158,31 @@ def requirements(goal, updates=()):
             "pictures": _picture_request(text),
             "desktop": bool(re.search(r"(?:保存|另存|汇总|导出|写入|放|存).{0,12}桌面|桌面.{0,5}(?:excel|工作簿|\.xlsx)", text, re.I)),
             "reason": bool(re.search("理由|原因", text))}
+
+
+def pending_query(criteria, checks, goal, updates):
+    """Only inspect an explicit, unambiguous target or one previously checked."""
+    if not criteria or any(r.get("通过") is not True for r in checks.values()):
+        return ""
+    if any(not r.get("stale") and matches(criteria, q) for q, r in checks.items()):
+        return ""
+    names = {q.partition("|")[0].strip().casefold() for q in checks}
+    name = criteria["filename"]
+    if name:
+        mentions = "\n".join([goal, *updates])
+        if mentions.lower().count(".xlsx") != 1 or names - {name.casefold()}:
+            return ""
+        # A path supplied for a different folder must not become a desktop lookup.
+        if re.search(r'[/\\]' + re.escape(name), mentions, re.I):
+            return ""
+    elif len(names) == 1:
+        name = next(iter(checks)).partition("|")[0].strip()
+    path = PureWindowsPath(name)
+    if (not name or path.name != name or path.suffix.lower() != ".xlsx" or path.is_reserved()
+            or not name.isprintable() or any(c in name for c in ':*?"<>|')):
+        return ""
+    return "|".join([name, str(criteria["rows"] or ""), criteria["budget"],
+                     "配图" if criteria["pictures"] else ""]).rstrip("|")
 
 
 def matches(criteria, query):
@@ -212,6 +251,19 @@ def replaces(criteria, previous, query):
 
 def summary(report):
     return {k: v for k, v in report.items() if k != "逐行证据"}
+
+
+def receipt(checks):
+    """Show measured values only. Never include file paths or per-row evidence."""
+    rows = sum(report["数据行"] for report in checks.values())
+    images = sum(report["配图行"] for report in checks.values())
+    parts = [f"{len(checks)} 份工作簿", f"{rows} 行数据"]
+    if images:
+        parts.append(f"{images} 行含图")
+    locations = {report.get("位置") for report in checks.values()}
+    if len(locations) == 1 and locations <= {"应用工作簿目录", "桌面"}:
+        parts.append(locations.pop())
+    return " · ".join(parts)
 
 
 def observe(before, after):

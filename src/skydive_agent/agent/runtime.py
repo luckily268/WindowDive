@@ -2174,9 +2174,9 @@ class SkyDiveRuntime:
                                 think_captured_frames.append(saved_end)
                 post_think_frames = think_captured_frames
 
-                if plan and decision.task_completed and (issue := plan.failed_check()):
+                if plan and decision.task_completed and (issue := await plan.verify_completion(self)):
                     decision = ReflectionDecision(task_completed=False, should_continue=False,
-                                                  next_action_plan="交付核验未通过，修正并用原条件重新核验。" + issue)
+                                                  next_action_plan="交付未确认。" + issue)
                     self._last_reflection = decision
                 ctx_stats = self.memory.stats()
                 await self._emit(
@@ -2291,15 +2291,24 @@ class SkyDiveRuntime:
                 result["total_steps"] = policy.steps
                 result["reasoning_mode"] = policy.key
                 if final_status == "completed":
-                    await asyncio.to_thread(self.layers.save, goal, plan.facts if plan else ())
+                    from ..context.layers import private_request
+                    if not plan or not any(map(private_request, plan.updates)):
+                        await asyncio.to_thread(self.layers.save, goal, plan.facts if plan else ())
+                    if plan and self.layers.path and not self.cfg.agent.dry_run and not self._cancel_event.is_set():
+                        from ..agent_skills import learn
+                        await asyncio.to_thread(learn, plan, final_status, tuple(self.layers.actions))
             if final_status == "max_steps":
                 stop_detail = f"已达到 {limit} 步上限，请切换到更长的模式后继续。"
             elif plan and plan.denied:
                 stop_detail = plan.status
             if plan and not plan.denied:
+                receipt = ""
                 if final_status == "completed":
                     plan.completed = len(plan.steps)
-                await plan.show(self, "已完成" if final_status == "completed" else stop_detail or "已暂停")
+                    if plan.verifier and plan.checks:
+                        receipt = plan.verifier.receipt(plan.checks)
+                await plan.show(self, "已完成" if final_status == "completed" else stop_detail or "已暂停",
+                                receipt=receipt)
             if acted_any:
                 await self._emit("task.completed", status=final_status, goal=goal, total_steps=step + offset, detail=stop_detail)
             return result

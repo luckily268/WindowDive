@@ -101,11 +101,8 @@ async def install(runtime, pkg):
                                arguments={"request": "$input"}, timeout=60)
         async with asyncio.timeout(45):
             tools = await skills._exchange(skills.Skill(stage, spec, "", False), None)
-        schemas = {t["name"]: t.get("inputSchema", {}) for t in tools
-                   if re.fullmatch(r"[\w.-]{1,100}", t.get("name", ""))}
+        schemas = skills.tool_catalog(tools)
         encoded = json.dumps(schemas, ensure_ascii=False).encode()
-        if not schemas or len(encoded) > 1024*1024:
-            raise skills.SkillError("未发现兼容的工具，或工具清单过大。")
         (stage / "tools.json").write_bytes(encoded)
         (stage / "skill.json").write_text(spec.model_dump_json(), encoding="utf8")
         plan.completed = 3
