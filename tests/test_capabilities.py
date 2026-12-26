@@ -122,7 +122,7 @@ def test_visible_work_limits_tools_to_reviewed_readers(tmp_path, monkeypatch):
             skills.toggle(item)
     llm = NS(reflect_low_thinking=AsyncMock(return_value=NS(content='{"steps":["核对"],"completed":0}')))
     runtime = NS(llm=llm, _emit=AsyncMock())
-    asyncio.run(Plan("每一步都要展示").advance(runtime))
+    asyncio.run(Plan("读取网页控件，每一步都要展示").advance(runtime))
     data = llm.reflect_low_thinking.await_args.args[0][-1]["content"]
     catalog = json.loads(data.split("\nMCP: ")[-1])
     assert {t["role"] for t in catalog} == {"observe","verify"}
