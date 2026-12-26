@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -26,6 +26,13 @@ class SkillError(Exception):
 @dataclass(frozen=True)
 class ControlApproval:
     target: str
+    _used: asyncio.Event = field(default_factory=asyncio.Event, init=False, compare=False, repr=False)
+
+    def consume(self):
+        # Consume before dispatch: a timeout also leaves the result uncertain.
+        if self._used.is_set():
+            raise SkillError("本次授权已使用，请检查控件状态变化并重新确认。")
+        self._used.set()
 
 
 class Manifest(BaseModel):
@@ -324,9 +331,10 @@ async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
     if skill.folder == bundled() / "playwright":
         raise SkillError("请使用任务规划调用独立浏览器。")
     await _check_approval(skill)
-    if (skill.folder == bundled() / "uia" and arguments.get("query") != "查看"
-            and not isinstance(confirmed, ControlApproval)):
-        raise SkillError("控件操作需要单独确认目标，请使用支持任务授权的客户端。")
+    if skill.folder == bundled() / "uia" and arguments.get("query") != "查看":
+        if not isinstance(confirmed, ControlApproval):
+            raise SkillError("控件操作需要单独确认目标，请使用支持任务授权的客户端。")
+        confirmed.consume()
     if (skill.manifest.tool == "managed_dispatch" or capability(skill) != "act") and not confirmed:
         raise SkillError("本次调用需要单独授权。")
     return await _exchange(skill, arguments, confirmed=confirmed)

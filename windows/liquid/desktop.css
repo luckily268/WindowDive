@@ -27,7 +27,15 @@ html,body{background:transparent;overflow:hidden}
 nav button{gap:7px}
 nav button.dot::after{content:'';height:6px;width:6px;background:var(--mint);border-radius:50%;position:absolute;right:9px;top:8px}
 #notice{padding:7px 10px;text-align:center;color:var(--mint);font-size:12px}
-#notice:empty{display:none}
+#notice:empty,.task-shortcuts:has(#notice:empty):has([hidden]){display:none}
+.task-shortcuts{display:flex;align-items:center;justify-content:space-between;gap:6px}
+#amend-current{color:var(--mint);flex-shrink:0}
+#amend-current[hidden]{display:none}
+#msg{display:block;width:100%;resize:none;min-height:28px;max-height:112px;margin:0 0 12px;padding:3px 4px;
+ font:inherit;font-size:15px;line-height:22px;color:inherit;border:0;background:none;outline:none;
+ scrollbar-width:thin;scrollbar-color:#fff4 transparent}
+#msg::placeholder{color:#bed5dc}
+#send:disabled,#amend-current:disabled,#attach:disabled{opacity:.55;cursor:wait}
 dialog{overscroll-behavior:contain}
 #toast{bottom:75px}
 #reset.running{color:#ffbcb1}

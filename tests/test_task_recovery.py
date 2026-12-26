@@ -91,6 +91,9 @@ class Fake:
         self.prompts = []
 
     async def reflect_low_thinking(self, messages):
+        if messages[0]["content"].startswith("Audit the desktop"):
+            return LLMCallResult(json.dumps(dict(observations=["三家均在预算内", "表格已按价格排序"],
+                                                 missing="", blocked=False)))
         if messages[0]["content"].startswith("Plan a desktop"):
             self.prompts.append(str(messages))
             return LLMCallResult('{"steps":["查酒店","排序"],"completed":0,"facts":["已有A酒店"]}')
@@ -117,6 +120,47 @@ async def session(tmp_path, model):
     await s.handle_json(json.dumps({"type":"session.create", "data":{
         "mode":"drive","capabilities":["windows_skills_v1","task_plan_v1","task_shelf_v1"]}}))
     return s
+
+
+@pytest.mark.parametrize("goal,expected_scans", [
+    ("点击保存按钮", 0),
+    ("打开微信，点击小陈的聊天框，发送消息说下午见", 0),
+    ("在网页上点击搜索按钮，然后查看结果", 0),
+    ("使用 Windows 控件点击保存按钮", 1),
+])
+def test_mouse_routing_with_controls_enabled(tmp_path, monkeypatch, goal, expected_scans):
+    from skydive_agent import windows_skills as skills
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    for item in skills.discover()[0]:
+        if item.manifest.id in ("uia", "browser_view"):
+            skills.toggle(item)
+    read = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(skills, "run_skill", read)
+
+    class Mouse(Fake):
+        async def stream_fast_action(self, messages):
+            if expected_scans:
+                assert "改用视觉定位" in str(messages[-1])
+                assert "image_url" in str(messages[-1])
+            yield 'click 5 6\ndone "test"\n'
+
+    async def run():
+        model = Mouse()
+        s = await session(tmp_path, model)
+        assert s._match_skill("查看控件")
+        try:
+            await s._start_task(goal, source="text")
+            result = await asyncio.wait_for(s.runtime._active_task, 5)
+            assert result["status"] == "completed", result.get("error")
+            assert result["steps"][0]["actions"][0]["verb"] == "click"
+            assert read.await_count == expected_scans
+            if goal == "点击保存按钮":
+                assert not model.prompts
+            events = [json.loads(call.args[0]) for call in s.ws.send_text.await_args_list]
+            assert not any(event["data"].get("permission") for event in events if event["type"] == "task.plan")
+        finally:
+            await s.runtime.aclose()
+    asyncio.run(run())
 
 
 def test_reconnect_requires_permission(tmp_path, monkeypatch):

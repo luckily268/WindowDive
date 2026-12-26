@@ -95,6 +95,9 @@ def test_desktop_controls_use_real_callbacks(tk_host):
         assert calls == ["一条测试消息"]
         v.receive("task.plan", dict(task_id="t", goal="test", code="123", permission="需要确认"))
         assert "1 2 3" in liquid_panel.snapshot(v)["plan"]["voice"]
+        bridge.dispatch(dict(action="amend", task="t", value="授权期间不应提交"))
+        assert bridge.send.call_args.kwargs["amended"] is False
+        v.receive("task.plan", dict(task_id="t", goal="test", steps=["检查"]))
         bridge.dispatch(dict(action="amend", task="other", value="不应提交"))
         bridge.dispatch(dict(action="amend", task="t", value="补充"))
         assert calls[1:] == [("task.amend", {"task_id":"t","text":"补充"})]
@@ -103,6 +106,44 @@ def test_desktop_controls_use_real_callbacks(tk_host):
         bridge.dispatch(dict(action="save", value={"model":"test-model", "token":"test-only"}))
         assert saved[0]["model"]=="test-model" and saved[0]["token"]=="test-only"
         assert not v.vars["token"].get()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GUI")
+def test_task_lifecycle_and_drafts(tk_host):
+    import tkinter as tk
+    root = tk.Toplevel(tk_host)
+    try:
+        control = Mock(return_value=False)
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, task_control=control)
+        v.chat.sound = False
+        v.receive("connected", True)
+        v.receive("task.updated", dict(task_id="new", state="active", title="整理"))
+        plan = dict(task_id="new", goal="整理", steps=["检查", "汇总"], completed=0)
+        v.receive("task.plan", dict(plan, amendable=False))
+        assert not liquid_panel.snapshot(v)["plan"]["amendable"]
+        v.receive("task.plan", plan)
+        assert liquid_panel.snapshot(v)["plan"]["amendable"]
+        v.receive("task.plan", dict(plan, task_id="old", code="123"))
+        assert v.plan == plan
+        v.layout("对话")
+        v.entry_text.set("下一项")
+        v.submit()
+        assert v.entry.get() == "下一项" and "保留" in v.chat.notice
+        v.queued_tasks = [{"id": str(i), "goal": f"待执行任务 {i}"} for i in range(32)]
+        v.submit()
+        assert v.entry.get() == "下一项" and "已满" in v.chat.notice
+        control.assert_called_once()
+        v.receive("task.outcome", dict(task_id="new", outcome="completed"))
+        assert v.plan["completed"] == 2 and v.plan["status"] == "已完成"
+        v.receive("task.updated", dict(task_id="other", state="active", title="打开"))
+        v.receive("task.plan", dict(plan, task_id="other", code="123", permission="确认"))
+        v.receive("status", "Offline")
+        assert "code" not in v.plan and "permission" not in v.plan
+        v.receive("task.plan", dict(plan, task_id="other", code="456"))
+        assert not liquid_panel.snapshot(v)["plan"]["pending"]
+        assert "断开" in v.plan["status"]
     finally:
         root.destroy()
 
@@ -124,6 +165,70 @@ def scripted_panel(tmp_path, monkeypatch, gestures):
     (folder / "desktop.js").write_text((base / "windows/liquid/desktop.js").read_text("utf8")+gestures,"utf8")
     monkeypatch.setattr(liquid_panel, "HOST", folder / "out/LiquidPanel.exe")
     monkeypatch.setenv("LOCALAPPDATA",str(tmp_path))
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_right_click_raises_menu_over_topmost_window(tmp_path, monkeypatch, tk_host):
+    import ctypes
+    from ctypes import wintypes
+    import tkinter as tk
+
+    scripted_panel(tmp_path, monkeypatch, "")
+    root, cover = tk.Toplevel(tk_host), tk.Toplevel(tk_host)
+    user = ctypes.WinDLL("user32")
+    user.GetAncestor.restype = user.WindowFromPoint.restype = wintypes.HWND
+    user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.WindowFromPoint.argtypes = [wintypes.POINT]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *([ctypes.c_int] * 4), wintypes.UINT]
+
+    def wait_for(condition, timeout=4):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            root.update()
+            if condition():
+                return True
+            time.sleep(.01)
+        return False
+
+    def front_window():
+        return user.GetAncestor(user.WindowFromPoint(point), 2)  # GA_ROOT
+
+    def menu_on_top():
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(front_window(), ctypes.byref(pid))
+        return host.ready and pid.value == host.process.pid
+
+    try:
+        view = Preview(root, web_panel=True).view
+        root.update()
+        x, y = root.winfo_screenwidth() // 2, root.winfo_screenheight() // 2
+        view.anchor = (x + 100, y + 100)
+        point = wintypes.POINT(x, y)
+        cover.overrideredirect(True)
+        cover.update()
+        blocker = user.GetAncestor(cover.winfo_id(), 2)
+        assert user.SetWindowPos(blocker, -1, x-120, y-85, 240, 170, 0x40)
+        assert wait_for(lambda: front_window() == blocker), (
+            blocker, front_window(), cover.winfo_geometry(), cover.winfo_ismapped(), x, y)
+        view.canvas.event_generate("<Button-3>", x=20, y=20)
+        host = view.liquid
+        assert host and wait_for(menu_on_top, 15)
+        # A second right click raises the same panel without switching tabs.
+        view.layout("设置")
+        assert user.SetWindowPos(blocker, -1, x-120, y-85, 240, 170, 0x40)
+        assert wait_for(lambda: front_window() == blocker)
+        view.open_panel()
+        assert wait_for(menu_on_top) and view.tab == "设置"
+        view.layout()
+        assert wait_for(lambda: front_window() == blocker)
+        view.open_panel()
+        assert view.liquid is host and wait_for(menu_on_top)
+        host.close()
+        assert host.process.wait(5) == 0
+    finally:
+        cover.destroy()
+        root.destroy()
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
@@ -389,5 +494,58 @@ def test_webview2_voiceprint(tmp_path, monkeypatch, tk_host):
         v.send.assert_not_called()
         host.close()
         assert host.process.wait(5) == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_queue_and_amend(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let phase=0
+      chrome.webview.addEventListener('message',({data})=>{
+        const box=$('#msg')
+        if(!phase && data.state){
+          phase=1
+          if(box.tagName!=='TEXTAREA'||$('#amend-current').hidden)throw Error('composer')
+          if(!$('#notice').textContent.includes('1/2'))throw Error('badge')
+          box.value='只看国内\n按价格排序'
+          box.dispatchEvent(new Event('input'))
+          for(const flags of [{isComposing:true},{shiftKey:true}]){
+            box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',...flags}))
+            if($('#send').disabled)throw Error('unexpected send')
+          }
+          $('#amend-current').click()
+          $('#amend-current').click()
+          box.value='下一项'
+        }else if(phase===1 && data.amended){
+          phase=2
+          if(box.value!=='下一项')throw Error('lost edits')
+          box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))
+          $('#send').click()
+        }else if(phase===2 && data.submitted){
+          phase=3
+          if(!box.value)$('#fold').click()
+        }
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    calls = []
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True,
+                      task_control=lambda kind, data: calls.append((kind, data)) or True)
+        v.receive("connected", True)
+        v.receive("task.updated", dict(task_id="t", title="整理", state="active"))
+        v.receive("task.plan", dict(task_id="t", goal="整理", steps=["读取", "比较"], completed=1))
+        v.open_panel()
+        deadline = time.monotonic()+12
+        while v.liquid and time.monotonic()<deadline:
+            root.update()
+            time.sleep(.01)
+        assert calls == [("task.amend", {"task_id":"t", "text":"只看国内\n按价格排序"}),
+                         ("input.text.append", {"text":"下一项"})]
+        assert v.cached_panel and not v.web_draft
     finally:
         root.destroy()

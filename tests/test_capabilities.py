@@ -123,7 +123,7 @@ def test_visible_work_limits_tools_to_reviewed_readers(tmp_path, monkeypatch):
             skills.toggle(item)
     llm = NS(reflect_low_thinking=AsyncMock(return_value=NS(content='{"steps":["核对"],"completed":0}')))
     runtime = NS(llm=llm, _emit=AsyncMock())
-    asyncio.run(Plan("每一步都要展示").advance(runtime))
+    asyncio.run(Plan("读取网页控件，每一步都要展示").advance(runtime))
     data = llm.reflect_low_thinking.await_args.args[0][-1]["content"]
     catalog = json.loads(data.split("\nMCP: ")[-1])
     assert {t["role"] for t in catalog} == {"observe","verify"}
@@ -216,7 +216,8 @@ def test_completion_uses_missing_check_once(tmp_path, monkeypatch, rows, expecte
         last_ttft_ms = 0
         reflect_low_thinking = AsyncMock(side_effect=[
             LLMCallResult('{"steps":["交付"],"completed":0,"tool":0}'),
-            LLMCallResult('{"task_completed":true,"should_continue":false,"next_action_plan":""}')])
+            LLMCallResult('{"task_completed":true,"should_continue":false,"next_action_plan":""}'),
+            LLMCallResult('{"observations":["已核对两行数据和单价"],"missing":"","blocked":false}')])
 
         async def stream_fast_action(self, messages):
             yield 'done "finished"\n'
@@ -237,7 +238,8 @@ def test_completion_uses_missing_check_once(tmp_path, monkeypatch, rows, expecte
             assert plan.calls == plan.confirm.await_count == 1
             assert plan.checks[file.name + "|2|200"]["数据行"] == rows
             assert file.read_bytes() == original
-            assert Model.reflect_low_thinking.await_count == 2
+            # A failed file check must stop before the upstream milestone review.
+            assert Model.reflect_low_thinking.await_count == (3 if rows == 2 else 2)
         finally:
             await rt.aclose()
     asyncio.run(run())
