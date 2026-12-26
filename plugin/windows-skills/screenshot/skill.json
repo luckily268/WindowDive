@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "screenshot",
+  "name": "原生截图保存",
+  "prefixes": ["/screenshot"],
+  "command": "server.py",
+  "tool": "screenshot",
+  "arguments": {"query": "$input"},
+  "description": "仅在用户要求保存截图且目标页面已经就绪时使用。query 只填主屏或窗口。单次授权后截取当前可见区域，保存原始分辨率 PNG 到桌面，仅返回文件名和尺寸。不用于网页整页或后台窗口。"
+}
