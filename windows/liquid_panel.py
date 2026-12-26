@@ -29,7 +29,8 @@ def snapshot(v):
     plan = {k: v.plan[k] for k in ("task_id", "goal", "steps", "updates", "status", "completed",
                                    "permission", "acceptance", "screenshots") if k in v.plan}
     code = v.plan.get("code") or ""
-    plan["pending"] = bool(code)
+    plan["pending"] = bool(code and v.chat.active)
+    plan["amendable"] = v.can_amend()
     if v.chat.active and len(code) == 3 and code.isdecimal():
         plan["voice"] = "语音说「授权 " + " ".join(code) + "」或「拒绝」"
     return dict(preview=v.preview, ready=v.ready, busy=bool(v.chat.active),
@@ -70,13 +71,23 @@ class LiquidPanel:
         threading.Thread(target=self.write, daemon=True).start()
         self.timer = view.root.after(20, self.tick)
 
+    def _request_front(self, command):
+        # The Tk process receives the click, but the separate WebView process owns the menu.
+        if os.name == "nt" and self.process.poll() is None:
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(self.process.pid)
+        self.outbox.put(command)
+
+    def bring_to_front(self):
+        self._request_front(b"raise\n")
+
     def open(self, anchor):
         self.started = time.monotonic()
         self.dirty = True
         self.view.root.after_cancel(self.timer)
         self.timer = self.view.root.after_idle(self.tick)
         x, y = map(int, anchor)
-        self.outbox.put(f"open {x} {y}\n".encode())
+        self._request_front(f"open {x} {y}\n".encode())
 
     def park(self):
         self.outbox.put(b"hide\n")
@@ -226,22 +237,27 @@ class LiquidPanel:
             v.tab = val
         elif a == "submit" and isinstance(val, str) and val.strip():
             if self.reading_files:
+                self.send(submitted=False, message="请等附件读取完成")
                 return
             if self.files:
                 if v.chat.active or not v.ready or not v.task_control or not v.task_control(
                         "input.attachments", {"text": val, "files": self.files}):
-                    self.send(message="请在服务已连接且任务空闲时发送附件")
+                    self.send(submitted=False, message="请在服务已连接且任务空闲时发送附件")
                     return
                 self.files = []
                 v.web_draft = ""
                 self.send(files=[], submitted=True)
+                return
+            if event.get("queued") and not v.chat.active:
+                self.send(submitted=False, message="上一项任务已结束，请确认后重新发送")
                 return
             v.tab = "对话"
             v.entry_text.set(val)
             v.submit()
             if not v.entry_text.get():
                 v.web_draft = ""
-            self.send(submitted=not v.entry_text.get())
+            accepted = not v.entry_text.get()
+            self.send(submitted=accepted, message="" if accepted else v.chat.notice or "未发送，文字已保留")
         elif a == "reset" and not v.chat.active and not self.reading_files:
             self.files = []
             self.send(files=[])
@@ -270,18 +286,26 @@ class LiquidPanel:
         elif a in ("resume", "discard") and any(
                 x["id"] == val for x in v.saved_tasks+v.queued_tasks):
             v.manage_task(val, a == "discard")
-        elif a in ("amend", "pause", "permission") and v.chat.active and v.task_control:
+        elif a == "amend":
+            task = event.get("task")
+            if not v.can_amend() or task != v.plan.get("task_id"):
+                self.send(amended=False, message="任务状态已变化，未提交补充要求")
+            elif not isinstance(val, str) or not val.strip() or len(val) > 16000:
+                self.send(amended=False, message="请输入 1 至 16000 字的补充要求")
+            elif v.task_control("task.amend", {"task_id":task, "text":val.strip()}):
+                self.send(amended=True, message="已发送补充要求")
+            else:
+                self.send(amended=False, message="连接不可用，补充要求已保留")
+        elif a in ("pause", "permission") and v.chat.active and v.task_control:
             task = v.plan.get("task_id")
             if not task or task != event.get("task"):
                 return
             if a == "permission" and type(val) is bool and self.generation == event.get("generation"):
                 if self.permission == (task, v.plan.get("code")):
                     v.reply_permission(val)
-            elif a == "amend" and isinstance(val, str) and val.strip():
-                if v.task_control("task.amend", {"task_id":task, "text":val}):
-                    self.send(amended=True)
-            elif a == "pause" and not v.plan.get("code"):
-                v.task_control("task.checkpoint", {"task_id":task})
+            elif a == "pause" and v.can_amend() and v.plan.get("steps"):
+                if not v.task_control("task.checkpoint", {"task_id":task}):
+                    self.send(message="暂存请求发送失败，请检查连接")
         elif a == "save" and isinstance(val, dict) and not v.saving:
             if not v.preview and val.get("url", v.vars["url"].get()).strip() != v.vars["url"].get().strip():
                 if not val.get("token", "").strip():

@@ -13,6 +13,10 @@ using Microsoft.Web.WebView2.WinForms;
 sealed class PanelHost : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr mode);
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_SHOWWINDOW = 0x40;
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, int w, int l);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int v, int size);
     [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, int[] margins);
@@ -20,7 +24,7 @@ sealed class PanelHost : Form {
     readonly string folder = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
     Point anchor;
     bool requested;
-    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override bool ShowWithoutActivation { get { return !requested; } }
     readonly StreamWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) {AutoFlush=true};
     bool ready, exiting;
 
@@ -64,7 +68,15 @@ sealed class PanelHost : Form {
             BackColor = Color.Black;
         }
         Show();
-        Activate();
+        RaisePanel();
+    }
+
+    void RaisePanel() {
+        // Only explicit opens should change z-order. Never surface a parked or warming WebView.
+        if (!requested || !Visible || exiting) return;
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(Handle);
         view.Focus();
     }
 
@@ -129,6 +141,8 @@ sealed class PanelHost : Form {
                             requested=false;
                             Hide();
                             view.CoreWebView2.PostWebMessageAsJson("{\"park\":true}");
+                        } else if (line=="raise") {
+                            RaisePanel();
                         } else if (line.StartsWith("open ")) {
                             string[] parts=line.Split(' ');
                             anchor=new Point(int.Parse(parts[1]),int.Parse(parts[2]));
