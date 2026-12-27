@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timezone
 
 from ..windows_skills import SkillError, bundled
+from ..timing import timed
 from .delivery import capture_session, public_source
 
 
@@ -126,6 +127,7 @@ class Browser:
                          "time": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         return "已登记网页截图：" + str(path) + "\n来源：" + source + "\n" + view
 
+    @timed("skill")
     async def run(self, query, evidence, observe=None):
         op, _, value = query.strip().partition(" ")
         value = value.strip()

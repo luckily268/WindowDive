@@ -325,6 +325,48 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_timing_in_history_only(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let requested=false
+      chrome.webview.addEventListener('message',({data})=>{
+        if(!requested && data.state?.turns?.length && !data.state.turns[0].timing){
+          requested=true
+          chrome.webview.postMessage({action:'history'})
+        }
+        if(data.history){
+          $('dialog .row').click()
+          const text=$('dialog').textContent
+          if(['本轮前台耗时','1.23 秒','420 ms','执行模型 · 2 次','直接执行 → 空闲核验']
+            .every(label=>text.includes(label)))$('#fold').click()
+        }
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True)
+        v.chat.sound = False
+        v.chat.begin("测试窗口", "1")
+        timing = dict(elapsed_ms=1230, first_action_ms=420, routes=["direct", "idle_review"],
+                      phases={"action_model": {"ms": 840, "count": 2}})
+        v.chat.receive("task.outcome", dict(task_id="1", outcome="executed", timing=timing))
+        v.layout("对话")
+        host = v.liquid
+        deadline = time.monotonic() + 15
+        while v.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert host and host.loaded and v.cached_panel is host
+        host.close()
+        assert host.process.wait(5) == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
 def test_webview2_delivery_receipt(tmp_path, monkeypatch, tk_host):
     import tkinter as tk
     from skydive_agent.desktop_skills import workbook_check

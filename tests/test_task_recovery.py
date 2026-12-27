@@ -55,7 +55,7 @@ def test_expanding_budget(monkeypatch):
         from skydive_agent import windows_skills as skills
         item = next(s for s in skills.discover()[0] if s.manifest.id == "ocr")
         from dataclasses import replace
-        monkeypatch.setattr(skills, "discover", lambda: ([replace(item, enabled=True)], []))
+        monkeypatch.setattr(skills, "discover", lambda **_: ([replace(item, enabled=True)], []))
         calls = []
         async def tool(match, llm, confirmed):
             calls.append(match[1])
@@ -138,11 +138,17 @@ def test_mouse_routing_with_controls_enabled(tmp_path, monkeypatch, goal, expect
     monkeypatch.setattr(skills, "run_skill", read)
 
     class Mouse(Fake):
+        clicked = False
+
         async def stream_fast_action(self, messages):
+            if self.clicked:
+                yield 'done "test"\n'
+                return
             if expected_scans:
                 assert "改用视觉定位" in str(messages[-1])
                 assert "image_url" in str(messages[-1])
-            yield 'click 5 6\ndone "test"\n'
+            self.clicked = True
+            yield 'click 5 6\n'
 
     async def run():
         model = Mouse()
@@ -187,6 +193,255 @@ def test_reconnect_requires_permission(tmp_path, monkeypatch):
         assert "预算500" in model.prompts[0] and "已有A酒店" in model.prompts[0]
         assert not s.runtime.shelf.available()
         await s.runtime.aclose()
+    asyncio.run(run())
+
+
+def test_idle_review_yields_to_next_voice_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Quick(Fake):
+        turn = 0
+
+        async def stream_fast_action(self, messages):
+            self.turn += 1
+            yield 'click 5 6\n' if self.turn % 2 else 'done "操作结束"\n'
+
+    async def run():
+        model = Quick()
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        async def review(messages):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return LLMCallResult('{"confirmed":true,"observation":"窗口居中"}')
+        model.verify_outcome = AsyncMock(side_effect=review)
+        s = await session(tmp_path, model)
+        s.client_capabilities.add("idle_review_v1")
+        s.REVIEW_DELAY = .03
+        s.emit = AsyncMock()
+        rt = s.runtime
+        async def capture(seq):
+            await asyncio.sleep(.02)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        rt.revise_voice_task = AsyncMock(wraps=rt.revise_voice_task)
+        rt.reflector.evaluate = AsyncMock(wraps=rt.reflector.evaluate)
+        rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
+        try:
+            await s._start_task("把浏览器移动到桌面中央", source="voice")
+            first = s._active_task_id
+            assert (await rt._active_task)["status"] == "executed"
+            assert rt.is_idle and not s._active_task_id
+            model.verify_outcome.assert_not_awaited()
+            await asyncio.wait_for(started.wait(), 2)
+            await s._route_final_voice("给微信小陈回复下午见", between_tasks=True)
+            second = s._active_task_id
+            assert second and second != first
+            assert (await rt._active_task)["status"] == "executed"
+            await asyncio.wait_for(cancelled.wait(), 1)
+            await asyncio.wait_for(s._review_worker, 3)
+            rt.revise_voice_task.assert_not_awaited()
+            rt.reflector.evaluate.assert_not_awaited()
+            assert rt.executor.execute.await_count == 4
+            assert [c.kwargs["task_id"] for c in s.emit.await_args_list
+                    if c.args[0] == "task.review"] == [first, second]
+            assert "微信" not in str(model.verify_outcome.await_args_list[1])
+            assert not s._reviews and not rt.shelf.available()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_voice_corrections_while_acting_keep_one_goal(tmp_path, monkeypatch, planned):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Change(Fake):
+        async def interpret_task(self, turns, verifier):
+            return dict(single_gui=True, visible=False, artifact=None,
+                        acceptance=["在编辑器输入" + turns[-1][-1]])
+
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages))
+            if len(self.prompts) < 3:
+                self.waiting.set()
+                await self.allow.wait()
+                yield 'press enter\n'
+            elif len(self.prompts) == 3:
+                yield 'type "丙"\n'
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        model = Change()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        s.emit = AsyncMock()
+        rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
+        try:
+            await s._start_task("打开编辑器然后输入甲" if planned else "输入甲", source="voice")
+            tid = s._active_task_id
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            assert bool(rt.plan) == planned
+            for change in ("改成乙", "不对，改成丙"):
+                model.waiting.clear()
+                await s._route_final_voice(change)
+                assert s._active_task_id == tid and not rt.shelf.queue
+                if change.endswith("乙"):
+                    await asyncio.wait_for(model.waiting.wait(), 4)
+            plan = rt.plan
+            await rt._active_task
+            assert plan.steps == ["在编辑器输入丙"] and plan.compact
+            assert "在编辑器输入丙" in model.prompts[2]
+            assert "输入甲" not in model.prompts[2] and "改成乙" not in model.prompts[2]
+            assert [c.args[0].verb for c in rt.executor.execute.await_args_list] == ["type", "done"]
+        finally:
+            await rt.aclose()
+    asyncio.run(asyncio.wait_for(run(), 12))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_incomplete_correction_blocks_until_clarified_or_cancelled(tmp_path, monkeypatch, cancel):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        target = dict(visible=False, artifact=None, single_gui=True, acceptance=["输入原文"])
+        last = dict(target, revision="cancel" if cancel else "proceed", acceptance=["输入新内容"])
+        model.interpret_task = AsyncMock(side_effect=[
+            target, dict(target, revision="clarify", acceptance=["要改成什么？"]), last])
+        s = await session(tmp_path, model)
+        s.emit = AsyncMock()
+        rt = s.runtime
+        question = asyncio.Event()
+        rt.on_event(lambda e: question.set() if e.type == "assistant.reply" else None)
+        rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
+        try:
+            await s._start_task("打开编辑器然后输入原文", source="voice")
+            tid = s._active_task_id
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            await s._route_final_voice("不对，应该这样")
+            await asyncio.wait_for(question.wait(), 4)
+            assert s._active_task_id == tid
+            rt.executor.execute.assert_not_awaited()
+            await s._route_final_voice("不用输入了" if cancel else "换成新内容")
+            model.allow.set()
+            result = await asyncio.wait_for(rt._active_task, 4)
+            assert not rt.shelf.available()
+            if cancel:
+                rt.executor.execute.assert_not_awaited()
+                assert result["status"] == "stopped"
+            else:
+                assert result["goal"] == "输入新内容" and result["status"] == "completed"
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_unparsed_action_only_retries_format_once(tmp_path, monkeypatch, recover):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Malformed(Fake):
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages))
+            yield 'done "ok"\n' if recover and len(self.prompts) == 2 else '<unrecognized/>'
+
+    async def run():
+        model = Malformed()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
+        try:
+            await s._start_task("窗口放到正中央", source="voice")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result["status"] == ("completed" if recover else "paused")
+            assert len(model.prompts) == 2 and "No valid action" in model.prompts[-1]
+            assert rt.executor.execute.await_count == int(recover)
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_speech_pauses_last_done_without_merging_next_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    async def run():
+        model = Fake()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        s.client_capabilities.add("idle_review_v1")
+        model.verify_outcome = AsyncMock()
+        replies = iter(['click 5 6\n', 'done "结束"\n', 'say "回答"\ndone "结束"\n'])
+        async def action(messages):
+            reply = next(replies)
+            if reply.startswith("done"):
+                rt.set_soft_pause(True)
+            yield reply
+        async def capture(seq):
+            await asyncio.sleep(.02)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        model.stream_fast_action = action
+        rt._fresh_frame_provider = capture
+        rt.revise_voice_task = AsyncMock(wraps=rt.revise_voice_task)
+        try:
+            await s._start_task("移动窗口到中央", source="voice")
+            first = rt._active_task
+            for _ in range(200):
+                if rt.finishing:
+                    break
+                await asyncio.sleep(.01)
+            assert rt.finishing and not rt._resume_event.is_set()
+            await s._route_final_voice("现在几点了")
+            assert (await asyncio.wait_for(first, 2))["status"] == "executed"
+            for _ in range(200):
+                if rt._active_task is not first and rt.is_idle:
+                    break
+                await asyncio.sleep(.01)
+            assert [t["title"] for t in s._tasks.values()] == ["移动窗口到中央", "现在几点了"]
+            rt.revise_voice_task.assert_not_awaited()
+            s._interrupt_review(discard=True)
+            assert not s._reviews
+            model.verify_outcome.assert_not_awaited()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_voice_at_final_review_queues_instead_of_revising(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    async def run():
+        model = Fake()
+        model.allow.set()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.revise_voice_task = AsyncMock(wraps=rt.revise_voice_task)
+        entered, release = asyncio.Event(), asyncio.Event()
+        evaluate = rt.reflector.evaluate
+        async def hold(**kwargs):
+            entered.set()
+            await release.wait()
+            return await evaluate(**kwargs)
+        rt.reflector.evaluate = hold
+        try:
+            await s._start_task("对比两家酒店", source="voice")
+            first = rt._active_task
+            await asyncio.wait_for(entered.wait(), 3)
+            assert rt.finishing
+            await s._route_final_voice("帮我看一下天气")
+            rt.revise_voice_task.assert_not_awaited()
+            assert rt.shelf.queue[0]["goal"] == "帮我看一下天气" and rt._active_task is first
+            release.set()
+            await asyncio.wait_for(first, 3)
+            for _ in range(100):
+                if rt._active_task is not first and rt.is_idle:
+                    break
+                await asyncio.sleep(.02)
+            assert [t["title"] for t in s._tasks.values()] == ["对比两家酒店", "帮我看一下天气"]
+        finally:
+            await rt.aclose()
     asyncio.run(run())
 
 
@@ -270,6 +525,310 @@ def test_priority_rechecks_focus(tmp_path, monkeypatch):
         assert executed == ["click", "open_app", "done"]
         assert not rt.shelf.queue
         await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_single_outcome_continues_while_making_progress(tmp_path, monkeypatch, moving):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Navigate(Fake):
+        turns = 0
+
+        async def initial_task(self, inputs, verifier):
+            return dict(single_gui=True, visible=False, acceptance=inputs, artifact=None), inputs
+
+        async def stream_fast_action(self, messages):
+            self.turns += 1
+            yield f"click {self.turns} 8\n" if self.turns <= 7 else 'done "ok"\n'
+
+    async def run():
+        model = Navigate()
+        s = await session(tmp_path, model)
+        s.emit = AsyncMock()
+        rt = s.runtime
+        rt.defer_review = lambda *args: True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq if moving else 1).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开聊天窗口，找到小陈，发送指定的测试文字", source="voice")
+            result = await asyncio.wait_for(rt._active_task, 6)
+            timing = result["timing"]
+            assert 0 < timing["first_action_ms"] <= timing["elapsed_ms"]
+            assert timing["routes"][:3] == ["preflight", "interpret", "direct"]
+            phases = timing["phases"]
+            if moving:
+                assert result["status"] == "executed"
+                assert phases["action"]["count"] == 7 and phases["action_model"]["count"] == 8
+                assert "reflection" not in phases and "planner_model" not in phases
+            else:
+                assert phases["reflection"]["count"] == 1 and model.turns == 2
+            events = [json.loads(line) for line in rt.history.events_path.read_text(encoding="utf8").splitlines()]
+            trace, = [e for e in events if e["kind"] == "task_timing"]
+            assert trace["task_id"] and trace["phases"] == phases and "小陈" not in str(trace)
+            outcome, = [c.kwargs for c in s.emit.await_args_list if c.args[0] == "task.outcome"]
+            assert outcome["task_id"] == trace["task_id"] and outcome["timing"]["phases"] == phases
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_model_can_request_milestones_before_first_action(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Dependent(Fake):
+        async def initial_task(self, inputs, verifier):
+            assert inputs == ["比价后发最低价"]
+            return dict(visible=False, acceptance=inputs, artifact=None), ["比较", "发出结果"]
+
+        async def stream_fast_action(self, messages):
+            if not self.prompts:
+                assert 'escalate "reason"' in str(messages)
+                self.prompts.append("routed")
+                yield 'escalate "存在多个依赖，需要比较"\npress enter\n'
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        model = Dependent()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
+        try:
+            await s._start_task("比价后发最低价", source="voice")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            trace = result["timing"]
+            assert trace["routes"] == ["direct", "escalate", "interpret", "milestones"]
+            assert trace["first_action_ms"] is None and trace["phases"]["reflection"]["count"] == 1
+            assert [c.args[0].verb for c in rt.executor.execute.await_args_list] == ["escalate", "done"]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("stable", ["hotkey", "type", "done"]),
+    ("switched", ["hotkey", "done"]),
+    ("speech", ["hotkey", "done"]),
+    ("unknown", ["hotkey", "done"]),
+    ("newline", ["hotkey", "done"]),
+    ("click", ["click", "done"]),
+])
+def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario, expected):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    focus = None if scenario == "unknown" else (10, 20)
+    monkeypatch.setattr("skydive_agent.agent.runtime.edit_focus", lambda **_: focus)
+
+    class Edit(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected planner"))
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages))
+            if len(self.prompts) == 1:
+                yield "click 2 5\n" if scenario == "click" else "hotkey ctrl+a\n"
+                yield 'type "a\\nb"\n' if scenario == "newline" else 'type "new"\n'
+                yield 'press enter\nclick 1 2\n'
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        model = Edit()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        async def after(event):
+            nonlocal focus
+            if event.type == "action.result" and event.data["verb"] == "hotkey":
+                if scenario == "switched":
+                    focus = (10, 21)
+                if scenario == "speech":
+                    rt.set_soft_pause(True)
+                    rt.set_soft_pause(False)
+        rt.on_event(after)
+        try:
+            await s._start_task("打开编辑器然后替换文本", source="voice")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            model.initial_task.assert_not_awaited()
+            assert result["timing"]["routes"][-1] == "direct"
+            assert [cmd.verb for cmd in rt.executor.executed] == expected
+            assert "press enter" not in model.prompts[-1]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("decision", ["clarify", "plan", "finish"])
+def test_fused_decisions(tmp_path, monkeypatch, decision):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    class Route(Fake):
+        supports_action_routing = True
+        async def initial_task(self, turns, verifier):
+            return dict(visible=False, artifact=None, acceptance=turns), ["比较", "整理"]
+        async def stream_fast_action(self, messages):
+            if self.prompts:
+                yield 'done "ok"\n'
+                return
+            self.prompts.append(str(messages))
+            yield {"clarify": 'ask "请指定目标"\npress enter\n', "plan": 'escalate "compare"\n',
+                   "finish": 'drag 1 2 3 4\ndone "待核实"\npress enter\n'}[decision]
+
+    async def run():
+        s = await session(tmp_path, Route())
+        s.emit = AsyncMock()
+        rt = s.runtime
+        rt.defer_review = lambda *args: True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开窗口然后进行操作", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            trace = result["timing"]
+            assert "press" not in [cmd.verb for cmd in rt.executor.executed]
+            if decision == "clarify":
+                assert trace["routes"][-1] == "clarify" and result["status"] == "paused"
+                s.emit.assert_any_await("say", text="请指定目标")
+            elif decision == "plan":
+                assert trace["routes"][-3:] == ["escalate", "interpret", "milestones"]
+            else:
+                assert result["status"] == "executed" and trace["phases"]["action_model"]["count"] == 1
+                assert "interpret" not in trace["phases"]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["fresh", "old", "switch", "disabled"])
+def test_voice_capture_overlaps_asr_and_never_reuses_stale_frame(tmp_path, monkeypatch, state):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    async def run():
+        model = Fake()
+        model.allow.set()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        s.live_on = True
+        rt.cfg.agent.windows_duplex_voice = True
+        rt.cfg.agent.early_action_on_partial = state != "disabled"
+        s._local_windows_capture = lambda: True
+        window = "one"
+        monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: {"window": window})
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        def speculative(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            return ScreenFrame(b"preview", 4, 4, 1, ts=time.time() - (2 if state == "old" else 0))
+        s._capture_local_target = speculative
+        async def transcribe(*args):
+            nonlocal window
+            if state != "disabled":
+                await asyncio.wait_for(started.wait(), 2)
+                await asyncio.sleep(.03)
+            if state == "switch":
+                window = "two"
+            assert rt._latest_frame is None
+            return NS(text="请把窗口放到中间", elapsed_ms=40)
+        rt.asr = NS(transcribe=transcribe)
+        rt._fresh_frame_provider = AsyncMock(side_effect=lambda seq: ScreenFrame(b"foreground", 4, 4, seq))
+        try:
+            s._spawn_asr_job(b"synthetic")
+            await asyncio.gather(*s._asr_tasks)
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result["status"] == "completed"
+            assert started.is_set() == (state != "disabled")
+            assert ("capture_reuse" in result["timing"]["phases"]) == (state == "fresh")
+            assert rt._fresh_frame_provider.await_count == int(state != "fresh")
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action,terminal", [
+    ("wait 1", "review"), ("press enter", "review"),
+    ("click 2 3", "ask"), ("click 3 4", "escalate"),
+])
+def test_direct_boundaries_despite_motion(tmp_path, monkeypatch, action, terminal):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Moving(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected initial plan"))
+
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages[-1]))
+            if len(self.prompts) == 1:
+                yield action + "\n"
+            elif len(self.prompts) == 2:
+                yield (action if terminal == "review" else f'{terminal} "请确认目标"') + "\nclick 9 9\n"
+            else:
+                yield 'done "unexpected"\n'
+
+    async def run():
+        model = Moving()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开窗口然后提交已确认的内容", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert len(model.prompts) == 2
+            sent = [cmd.raw for cmd in rt.executor.executed]
+            assert "click 9 9" not in sent and sent.count("press enter") <= 1
+            if terminal == "ask":
+                assert result["status"] == "paused" and "reflection" not in result["timing"]["phases"]
+            else:
+                assert result["timing"]["phases"]["reflection"]["count"] == 1
+                if action == "press enter":
+                    assert sent[-1].startswith("escalate")
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch):
+    from skydive_agent import agent_skills, windows_skills
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    for name, app in (("chat", "聊天应用|ExampleChat"), ("other", "其他应用")):
+        folder = windows_skills.home() / "skills" / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f'---\nname: {name}\ndescription: test\nmetadata:\n  windows-apps: "{app}"\n---\nHINT-{name}', "utf8")
+        windows_skills.toggle(next(g for g in agent_skills.discover()[0] if g.folder == folder))
+
+    class Guided(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected initial plan"))
+
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages))
+            if len(self.prompts) == 1:
+                windows_skills.toggle(agent_skills.app_guides("examplechat")[0])
+                yield "click 3 5\n"
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        model = Guided()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.defer_review = lambda *args: True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开聊天应用然后选中第一个会话", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result["status"] == "executed", result.get("error")
+            assert "HINT-chat" in model.prompts[0] and "HINT-other" not in model.prompts[0]
+            assert "HINT-" not in model.prompts[1]
+            assert not {"interpret", "planner_model", "reflection"} & result["timing"]["phases"].keys()
+        finally:
+            await rt.aclose()
     asyncio.run(run())
 
 

@@ -175,7 +175,7 @@ class PetHUD:
 
     def finish(self, outcome):
         self.result = outcome
-        self.result_until = time.monotonic() + (2 if outcome == "completed" else 5)
+        self.result_until = time.monotonic() + (2 if outcome in ("completed", "executed") else 5)
 
     def wave_frame(self, now, dt):
         v = self.owner
@@ -230,6 +230,8 @@ class PetHUD:
                 return None
             if self.result == "completed":
                 return "已完成", MINT, 1
+            if self.result == "executed":
+                return "已执行", INK, 0
             if self.result in ("paused", "max_steps"):
                 return "已暂停", AMBER, 0, "pause"
             if self.result in ("cancelled", "stopped", "superseded"):

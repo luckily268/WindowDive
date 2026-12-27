@@ -68,7 +68,7 @@ async def run_task(tmp_path, model, executor=None):
 
 @pytest.fixture(autouse=True)
 def no_local_tools(monkeypatch):
-    monkeypatch.setattr(skills, "discover", lambda: ([], []))
+    monkeypatch.setattr(skills, "discover", lambda **_: ([], []))
 
 
 def test_repair_only_missing_deliverable(tmp_path):

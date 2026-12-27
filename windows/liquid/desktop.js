@@ -125,6 +125,23 @@
    ;['账户余额','本机今日请求','本机今日 Token'].forEach((label,i)=>add(row(label,el('span','mint',values[i]))))
  }
  pop.addEventListener('close',()=>delete pop.dataset.usage)
+ function timingRows(add,t){
+   const seconds=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(2)+' 秒'
+   const routes={local:'本地指令',direct:'直接执行',preflight:'检查环境',interpret:'理解目标',escalate:'升级',
+     milestones:'里程碑规划',replan:'重新规划',idle_review:'空闲核验',clarify:'等待补充',
+     cancel:'取消',skill:'技能',attachment:'附件分析'}
+   add(row('本轮前台耗时',el('span','mint',seconds(t.elapsed_ms))))
+   add(el('small','',(t.routes||[]).map(k=>routes[k]||k).join(' → ')))
+   if(t.first_action_ms!=null)add(row('首个操作等待',seconds(t.first_action_ms)))
+   const phases={interpret:'需求理解',planner_model:'规划模型',action_model:'执行模型',
+     capture:'截取画面',action:'桌面操作',settle:'等待界面更新',skill:'技能调用',
+     permission:'等待授权',reflection:'结果核验',delivery_review:'交付核验'}
+   for(const [k,label] of Object.entries(phases)){
+     const p=t.phases?.[k]
+     if(p)add(row(label+' · '+p.count+' 次',seconds(p.ms)))
+   }
+   add(el('small','','从最近一次请求或改口开始计时。部分阶段并行，耗时不能直接相加。'))
+ }
  function history(rows){
    const add=popup('对话历史')
    if(!rows.length)add(el('p','','还没有对话记录'))
@@ -133,6 +150,7 @@
        const showRow=popup(t.stamp+'  '+t.result)
        showRow(el('p','me',t.prompt))
        showRow(el('p','',[...t.replies,t.detail].filter(Boolean).join('\n')))
+       if(t.timing)timingRows(showRow,t.timing)
        showRow(btn('填入对话框',()=>{pop.close();nav(0);message.value=t.prompt;fitMessage()},'pill primary'))
      },'row')
      b.append(el('span','',t.prompt.slice(0,65)),el('small','',t.stamp));add(b)

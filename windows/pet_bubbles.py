@@ -62,7 +62,7 @@ class Stack:
                 self.update("task.plan", {"status": "已停止 · " + reason, "steps": []}, now)
             elif self.items and self.items[-1].key == self.current:
                 item = self.items[-1]
-                item.progress = "" if item.text else "已完成"
+                item.progress = "" if item.text else ("已执行" if data.get("outcome") == "executed" else "已完成")
             self.finish(now)
             return
         if kind == "task.plan":

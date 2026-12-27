@@ -261,7 +261,7 @@ class TaskControl:
         shelf = self.runtime.shelf
         if not shelf or not self._active_task_id:
             return
-        done = status == "completed"
+        done = status in ("completed", "executed")
         cancelled = status == "cancelled" and (
             reason in ("user_stop", "user_esc", "task.dismiss") or reason.startswith("nack:"))
         reason = {"shutdown": "程序退出或连接中断", "checkpoint": "已手动保存",

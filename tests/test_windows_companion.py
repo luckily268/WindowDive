@@ -401,6 +401,21 @@ def test_cancel_and_expired_outcome_do_not_complete_new_turn():
     assert chat.notice == FAILURE
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_idle_review_only_updates_original_turn(confirmed):
+    chat = Conversation(lambda: pytest.fail("background review should stay silent"))
+    chat.begin("移动窗口", "1")
+    original = chat.active
+    chat.receive("task.outcome", dict(task_id="1", outcome="executed"))
+    assert not chat.active and "未核实" in original.latest
+    chat.begin("下一条", "2")
+    chat.receive("task.review", dict(task_id="1", confirmed=confirmed))
+    assert chat.active.task == "2" and chat.active.prompt == "下一条"
+    assert original.result == ("已完成" if confirmed else "已执行 · 未核实")
+    if not confirmed:
+        assert "没有重试" in original.latest
+
+
 def test_limited_history_and_muted_alerts():
     chat = Conversation(lambda: pytest.fail("muted"))
     chat.sound = False

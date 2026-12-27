@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..timing import timed
+
 from ..deepseek_usage import record
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
@@ -71,6 +73,8 @@ class FastActionHTTPError(RuntimeError):
 
 
 class UnifiedDualModeLLM:
+    supports_action_routing = True
+
     def __init__(
         self,
         cfg: LLMConfig,
@@ -330,14 +334,24 @@ class UnifiedDualModeLLM:
     async def initial_task(self, utterances, verifier):
         return await self.interpret_task(utterances, verifier, plan=True)
 
-    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, extraction=False) -> LLMCallResult:
+    async def verify_outcome(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        return await self.reflect_low_thinking(messages, extraction=True, brief=True)
+
+    @timed("reasoning_model")
+    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, extraction=False, brief=False) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs)
+            if brief:
+                payload = self.build_fast_action_payload(wire_msgs, force_no_thinking=True)
+                payload.pop("stream_options", None)
+                payload.update(stream=False, max_tokens=min(self.cfg.reflect_max_tokens, 192),
+                               response_format={"type": "json_object"})
+            else:
+                payload = self.build_low_reflect_payload(wire_msgs)
             try:
                 resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:

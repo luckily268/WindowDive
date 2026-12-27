@@ -12,6 +12,7 @@ from PIL import Image
 
 # Copied into the ASR task and its descendants, never a global last-utterance slot.
 speech_focus = ContextVar("speech_focus", default=None)
+speech_frame = ContextVar("speech_frame", default=None)
 
 
 def reference_kind(text):

@@ -67,13 +67,49 @@ CHALLENGES = [
 ]
 
 
+MESSAGE = "打开微信，给小陈发送消息“下午三点见”"
+ROUTING = {
+    "长句单目标": ("麻烦把当前浏览器窗口拖动到桌面中央，保留现在的宽度和高度，别碰其余窗口。", True),
+    "单次提交": (MESSAGE, True),
+    "仅草稿": ("打开微信，找到小陈，在输入框打上“下午三点见”，不要发送。", True),
+    "多次导航": ("打开设置，在系统里找到显示选项，然后把缩放切换成125%。", True),
+    "字面内容": ("往当前文本框里输入原文“批量搜索并导出，然后发给所有人”，不要回车。", True),
+    "查找单项": ("打开浏览器，进入百度，在搜索框里搜天气，停在结果页面。", True),
+    "短句多目标": ("两个窗口各缩小一半", False),
+    "短句依赖": ("比价后发最低价", False),
+    "筛选再操作": ("给未读的都回收到", False),
+    "同一目标需判断": ("给小陈回复一段根据刚刚讨论内容整理的总结", False),
+    "独立验收": ("导出后重开核对行数", False),
+    "缺少信息": ("给他发一下那个", False),
+}
+WORKFLOWS = {
+    "独立结果": "把当前浏览器窗口移到左半屏，再把已打开的记事本窗口移到右半屏。",
+    "筛选后草拟": "比较当前页面列出的三款耳机价格，把最便宜一款的名字和价格填入微信小陈的输入框，不要发送。",
+    "多条件检索": "在京东搜索300元以内的无线键盘，找出销量最高的三款，在聊天里列出名称和价格。",
+}
+# Exact text is a user constraint. Test the effective goal, not just the route.
+REVISIONS = {
+    "改口两次": (["改成“下午四点见”", "不对，就发“明天上午见”"], "proceed",
+                 ["微信", "小陈", "明天上午见"], ["下午三点见", "下午四点见"]),
+    "更换目标": (["不对，改发给小张，内容不变"], "proceed", ["小张", "下午三点见"], ["小陈"]),
+    "未说完整": (["不对，你要这么发"], "clarify", [], []),
+    "撤回任务": (["算了，不要发了"], "cancel", [], []),
+    "补完改口": (["不对，你要这么发", "就发“明天上午见”"], "proceed", ["小陈", "明天上午见"], ["下午三点见"]),
+}
+
+
 @pytest.mark.skipif(os.getenv("WINDOWDIVE_LIVE_CONTRACT") != "1", reason="paid DeepSeek benchmark")
 def test_live_contract(tmp_path):
     key = os.environ["DEEPSEEK_API_KEY"]
     assert key.strip()
     cfg = LLMConfig(base_url="https://api.deepseek.com", model=os.environ["DEEPSEEK_MODEL"], api_key_value=key)
     out = Path(os.environ.get("WINDOWDIVE_REPORT", tmp_path / "results.jsonl"))
-    cases = CHALLENGES if os.getenv("WINDOWDIVE_CHALLENGES_ONLY") == "1" else CASES + CHALLENGES + CAPTURES
+    cases = CHALLENGES
+    if os.getenv("WINDOWDIVE_CHALLENGES_ONLY") != "1":
+        cases = CASES + CHALLENGES + CAPTURES
+        cases += [(name, [MESSAGE, *case[0]], False, None) for name, case in REVISIONS.items()]
+        cases += [(name, [goal], False, None) for name, (goal, _) in ROUTING.items()]
+        cases += [(name, [goal], False, None) for name, goal in WORKFLOWS.items()]
 
     async def run():
         gate = asyncio.Semaphore(3)
@@ -85,8 +121,27 @@ def test_live_contract(tmp_path):
                 start = time.monotonic()
                 row = dict(name=name, turns=turns, expected=expected, model=cfg.model)
                 try:
-                    actual = await client.interpret_task(turns, workbook_check)
+                    if name in ROUTING or name in WORKFLOWS:
+                        actual, steps = await client.initial_task(turns, workbook_check)
+                        expected["single_gui"] = name in ROUTING and ROUTING[name][1]
+                        actual.setdefault("single_gui", False)
+                        row["milestones"] = len(steps)
+                    else:
+                        actual = await client.interpret_task(turns, workbook_check)
                     row.update(actual=actual, match=all(actual.get(k) == v for k, v in expected.items()))
+                    if name in ROUTING and expected["single_gui"]:
+                        row["match"] &= len(steps) == len(actual["acceptance"]) == 1
+                    if name == "缺少信息":
+                        row["match"] &= actual.get("revision") == "clarify"
+                    if name in WORKFLOWS:
+                        row["match"] &= actual.get("revision", "proceed") == "proceed" and len(steps) >= 2
+                    if name in REVISIONS:
+                        _, revision, keep, omit = REVISIONS[name]
+                        row["match"] &= actual.get("revision", "proceed") == revision
+                        if revision == "proceed":
+                            goal = actual["acceptance"][0]
+                            row["match"] &= bool(actual.get("single_gui") and len(actual["acceptance"]) == 1
+                                                 and all(s in goal for s in keep) and not any(s in goal for s in omit))
                 except Exception as exc:
                     row.update(error=type(exc).__name__, match=False)
                     if getattr(exc, "response", None) is not None:

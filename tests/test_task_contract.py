@@ -39,6 +39,15 @@ def setup_runtime(monkeypatch, tmp_path, replies, tools=("workbook_check",)):
     return rt
 
 
+def test_empty_acceptance_only_valid_on_cancel():
+    from skydive_agent.agent.contract import validate
+    value = dict(visible=False, acceptance=[], artifact=None)
+    for revision in ("proceed", "clarify"):
+        with pytest.raises(ValueError):
+            validate(dict(value, revision=revision), None, [])
+    assert validate(dict(value, revision="cancel"), None, [])["revision"] == "cancel"
+
+
 def test_first_plan_fuses_only_user_input(monkeypatch, tmp_path):
     fields = dict(visible=True, acceptance=["整理报价"], artifact=artifact(budget="5000.00"))
     rt = setup_runtime(monkeypatch, tmp_path, [
@@ -52,6 +61,31 @@ def test_first_plan_fuses_only_user_input(monkeypatch, tmp_path):
     assert "steps" not in plan.contract
     asyncio.run(plan.advance(rt, evidence="已采集"))
     assert rt.llm.reflect_low_thinking.await_count == 2 and plan.steps == ["核验"]
+
+
+def test_corrections_replace_the_goal_until_scope_expands(monkeypatch, tmp_path):
+    fields = dict(visible=False, single_gui=True, artifact=None)
+    rt = setup_runtime(monkeypatch, tmp_path, [
+        response(**fields, acceptance=["在编辑器输入甲"], steps=["打开", "输入", "检查"]),
+        response(**fields, acceptance=["在编辑器输入乙"]),
+        response(**fields, acceptance=["在编辑器输入丙"]),
+        response(visible=False, artifact=None, acceptance=["输入丙", "另做摘要"]),
+        response(steps=["输入丙", "另做摘要"], completed=0)])
+    rt.policy = NS(automatic=True)
+    type(rt.llm).initial_task = UnifiedDualModeLLM.initial_task
+    plan = Plan("在编辑器输入甲")
+    for index, content in enumerate("甲乙丙"):
+        if index:
+            plan.supplement("改成" + content)
+        asyncio.run(plan.advance(rt))
+        assert plan.steps == ["在编辑器输入" + content] and plan.single_gui_outcome()
+        assert rt.llm.reflect_low_thinking.await_count == index + 1
+        assert rt._emit.await_args.kwargs["updates"] == []
+        assert all(old not in plan.context() + plan.guidance() for old in "甲乙丙"[:index])
+    plan.supplement("另外做一份摘要")
+    asyncio.run(plan.advance(rt))
+    assert not plan.single_gui_outcome() and plan.steps == ["输入丙", "另做摘要"]
+    assert rt.llm.reflect_low_thinking.await_count == 5
 
 
 def test_first_plan_rejects_extra_commands(monkeypatch, tmp_path):

@@ -1,6 +1,9 @@
 ---
 name: skill-template
 description: 说明适用的用户意图、预期产物及不适用的情形。
+# 可选。启用后，自动模式可在用户点名应用时参考不超过 500 字符的正文。
+# metadata:
+#   windows-apps: "应用名|英文别名"
 ---
 
 ## 适用条件

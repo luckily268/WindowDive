@@ -65,6 +65,11 @@ class TaskPolicy:
         self.tool_progress = 0
         return True
 
+    def direct_limit(self):
+        # A high initial complexity estimate should not force a checkpoint after
+        # just six clicks on a single target. The total task cap still applies.
+        return max(self.burst, MODES["standard"].burst) if self.automatic else self.burst
+
     def observe(self, failed, repeated, stale):
         trouble = failed or repeated or stale
         self.clean = 0 if trouble else self.clean + 1
