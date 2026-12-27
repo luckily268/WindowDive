@@ -45,3 +45,5 @@ dialog{overscroll-behavior:contain}
 .attachments small{width:100%}
 .attachments button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #log .me{white-space:pre-wrap;overflow-wrap:anywhere}
+.skill-item span{min-width:0;overflow-wrap:anywhere;white-space:normal}
+.skill-item>small{flex-shrink:0}

@@ -208,7 +208,7 @@ function choose(i){
  refresh()
 }
 function quickMode(){options('推理模式',modes,state.mode,choose)}
-const names=['模型配置','推理模式','语音与控制','屏幕与画面','MCP 技能','记忆管理','外观与桌宠','通用设置','关于 MiniSkydive']
+const names=['模型配置','推理模式','语音与控制','屏幕与画面','技能与工具','记忆管理','外观与桌宠','通用设置','关于 MiniSkydive']
 function refresh(){
  $('#provider').textContent=providers[state.provider][0];$('#provider').append(svg('down'))
  const sub=[providers[state.provider][3],modes[state.mode][0],state.asr?'远程识别':'本地识别',state.edge+' px',skills.filter(s=>s.enabled).length+' 项启用',state.memory?'已开启':'已关闭',pets[state.pet],'','离线预览']

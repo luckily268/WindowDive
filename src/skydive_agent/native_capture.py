@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -78,9 +79,15 @@ def _window_bounds():
     return hwnd.value, (left, top, right-left, bottom-top)
 
 
-def capture(mode='primary', *, cancelled=None) -> Image.Image:
+def window_target():
+    return str(_window_bounds()[0])
+
+
+def capture(mode='primary', *, cancelled=None, expected_window=None) -> Image.Image:
     if mode == 'window':
         target, bounds = _window_bounds()
+        if expected_window is not None and str(target) != expected_window:
+            raise InputError('授权后前台窗口已变化，未保存截图。')
         image = win.capture_windows_image(bounds)
         if (target, bounds) != _window_bounds():
             raise InputError('前台窗口已变化，请重新截图。')
@@ -163,6 +170,44 @@ def deliver(image, clipboard=False):
     path = desktop() / f'MiniSkydive_{datetime.now():%Y%m%d_%H%M%S_%f}.png'
     save_png(image, path)
     return f'截图已保存到桌面：{path.name}（{size}）。'
+
+
+CAPTURE_FILE = r'MiniSkydive_[0-9]{8}_[0-9]{6}_[0-9]{6}\.png'
+
+
+def capture_receipt(result, target):
+    """Only the bundled native tool can supply a receipt. Never accept a model path."""
+    match = re.fullmatch(rf'截图已保存到桌面：({CAPTURE_FILE})（([0-9]+)×([0-9]+)）。',
+                         result.strip())
+    if not match:
+        raise InputError("截图回执无效")
+    return _file_receipt(match[1], target, [int(match[2]), int(match[3])])
+
+
+def _file_receipt(filename, target, size):
+    path = desktop() / filename
+    if path.is_symlink():
+        raise InputError("截图文件已替换")
+    with path.open("rb") as stream:
+        with Image.open(stream, formats=["PNG"]) as image:
+            if list(image.size) != size:
+                raise InputError("截图尺寸已变化")
+            image.verify()
+        stream.seek(0)
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return dict(target=target, file=filename, size=size, sha256=digest.hexdigest())
+
+
+def verify_receipt(receipt, target):
+    if (not isinstance(receipt, dict) or receipt.get("target") != target
+            or not isinstance(receipt.get("file"), str) or not re.fullmatch(CAPTURE_FILE, receipt["file"])):
+        return False
+    try:
+        return receipt == _file_receipt(receipt["file"], target, receipt.get("size"))
+    except (InputError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
 
 
 def annotated_image(image, notes):

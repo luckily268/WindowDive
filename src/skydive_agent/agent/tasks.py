@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from ..context.layers import _PRIVATE
+from .delivery import capture_name, capture_session
 
 WEEK = 7 * 86400
 # The service can have several connected desktop clients. Never offer a live job.
@@ -20,9 +21,19 @@ def clean(value):
     if isinstance(value, list):
         return [clean(v) for v in value]
     if isinstance(value, dict):
-        return {k: v if k in ("sha256", "来源", "url_digest") and isinstance(v, str)
+        return {k: v if k in ("sha256", "来源", "url_digest", "采集摘要") and isinstance(v, str)
                 and re.fullmatch("[a-f0-9]{64}", v) else clean(v) for k, v in value.items()}
     return value
+
+
+def clean_captures(records):
+    cleaned = clean(records)
+    for original, saved in zip(records, cleaned):
+        if capture_name(original.get("file")):
+            saved["file"] = original["file"]
+            if capture_session(original.get("capture_session")):
+                saved["capture_session"] = original["capture_session"]
+    return cleaned
 
 
 def resume_number(text):
@@ -49,9 +60,19 @@ class TaskShelf:
 
     def put(self, job):
         with self.db:
+            payload = {k: v if k in ("id", "handled", "pending_key") else clean(v)
+                       for k, v in job.items() if k != "evidence"}
+            if "evidence" in job:
+                payload["evidence"] = clean_captures(job["evidence"])
+            receipt = job.get("desktop_receipt")
+            if isinstance(receipt, dict):
+                from ..native_capture import CAPTURE_FILE
+                # Preserve only the generated PNG basename, never arbitrary tool text.
+                name = receipt.get("file")
+                if isinstance(name, str) and re.fullmatch(CAPTURE_FILE, name):
+                    payload["desktop_receipt"]["file"] = name
             self.db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?)",
-                            (job["id"], time.time(), json.dumps({k: v if k in ("id", "handled", "pending_key") else clean(v)
-                                         for k, v in job.items()}, ensure_ascii=False)))
+                            (job["id"], time.time(), json.dumps(payload, ensure_ascii=False)))
 
     def make(self, goal, mode, queued=False):
         job = dict(id=uuid4().hex, goal=goal, mode=mode, created=time.time(), reason="等待执行" if queued else "运行中断",
@@ -93,7 +114,12 @@ class TaskShelf:
             return
         if plan and not plan.direct:
             job.update(steps=plan.steps, completed=plan.completed, facts=plan.facts,
-                       review_required=plan.review_required,
+                       contract=plan.contract, contract_verifier=plan.contract_verifier,
+                       desktop_receipt=plan.desktop_receipt,
+                       review_required=plan.review_required, evidence_page=plan.evidence_page,
+                       review_feedback=plan.review_feedback, review_progress=plan.review_progress,
+                       review_retries=plan.review_retries, repairs=plan.repairs, repair_gaps=plan.repair_gaps,
+                       pending_recheck=plan.pending_recheck, prior_facts=plan.prior_facts,
                        control_scan_done=plan.control_scan_done, controls_unavailable=plan.controls_unavailable,
                        verification_issue=plan.failed_check(), results=plan.results[-6:], checks=plan.checks, evidence=plan.evidence,
                        updates=plan.updates, calls=plan.calls,

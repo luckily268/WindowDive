@@ -198,6 +198,8 @@
      summary.append(row(p.status||v.phase,el('small','mint',list.length?done+' / '+list.length:'')))
      summary.append(el('h2','',p.goal||v.turns.at(-1)?.prompt||'当前任务'))
      if(p.acceptance)summary.append(el('p','mint','验收要求 · '+p.acceptance))
+     if(p.receipt)summary.append(el('p','mint','文件核验通过 · '+p.receipt))
+     if(p.guides?.length)summary.append(el('small','mint','参考技能 · '+p.guides.join('、')))
      if(p.screenshots)summary.append(el('small','','已登记网页截图 '+p.screenshots+' 张'))
      if(v.busy&&p.pending){
        const answer=allow=>post('permission',allow,{task:id,generation:v.generation})
@@ -352,12 +354,45 @@
      skills.forEach(s=>toggle(s.name,s,'enabled'))
      detail.append(el('small','','仅模拟开关，不安装或调用技能。'));return
    }
-   detail.append(row(btn('示例',()=>post('directory','examples')),btn('技能目录',()=>post('directory')),btn('刷新',()=>post('skills'))))
+   detail.append(row(btn('模板',()=>post('directory','examples')),btn('技能目录',()=>post('directory')),btn('刷新',()=>post('skills'))))
    if(current.installing)detail.append(el('p','mint','正在安装 · '+current.installing))
-   for(const s of current.skills){
-     const b=btn('',()=>post('skill',s.id),'row')
-     const label=el('span','',s.name);label.append(el('small','',s.desc))
-     b.append(svg('grid'),label,el('small',s.enabled?'mint':'',s.enabled?'停用':'启用'));detail.append(b)
+   for(const guide of [true,false]){
+     const items=current.skills.filter(s=>s.id.startsWith('guide:')===guide)
+     detail.append(el('h2','',guide?'规划技能':'MCP 工具'))
+     if(!guide)detail.append(btn('＋ 添加 MCP 服务',()=>{
+       const add=popup('添加本地 MCP 服务')
+       add(el('p','','通过对话安装 PyPI 的同名 stdio 服务。填写包名和固定版本，确认后才会下载并运行。'))
+       const pkg=el('input')
+       pkg.placeholder='包名==版本号'
+       add(pkg)
+       const prepare=text=>{
+         if(current.busy||files.length||message.value.trim())return notify('请先完成当前任务或处理对话草稿')
+         pop.close();nav(0);message.value=text;message.focus()
+       }
+       add(btn('填入安装指令',()=>{
+         if(!/^[a-z][a-z0-9-]{1,55}==\d+(?:\.\d+){1,3}$/.test(pkg.value.trim()))return notify('请填写包名和固定版本号')
+         prepare('安装 MCP '+pkg.value.trim())
+       },'row'))
+       add(btn('填入 Excel MCP 安装指令',()=>prepare('安装 Excel MCP'),'row'))
+     },'row'))
+     if(guide)detail.append(el('small','','成功的多步任务可生成本地草稿。请在技能目录审阅后启用，选中时才将正文交给模型。'))
+     for(const s of items){
+       const b=btn('',()=>post('skill',s.id),'row skill-item')
+       b.dataset.skill=s.id
+       const label=el('span','',s.name);label.append(el('small','',s.desc))
+       b.append(svg(guide?'star':'grid'),label,el('small',s.enabled?'mint':'',s.enabled?'停用':'启用'));detail.append(b)
+       if(s.enabled&&s.canCheck){
+         const [status,names]=current.mcpStatus[s.id]||['',[]]
+         const test=btn(current.checkingMcp===s.id?'检测中…':'测试连接',()=>post('checkMcp',s.id))
+         test.disabled=!!current.checkingMcp
+         const line=row(test,el('small',names.length?'mint':'',status))
+         if(names.length)line.append(btn('清单',()=>{
+           const add=popup(s.name)
+           names.forEach(name=>add(el('p','',name)))
+         }))
+         detail.append(line)
+       }
+     }
    }
    for(const error of current.errors)detail.append(el('p','warn',error))
  }

@@ -162,26 +162,86 @@ def test_install_and_dispatch(monkeypatch):
         assert "1 个工具" in await skill_install.install(rt, pkg)
         item = next(i for i in skills.discover()[0] if i.folder == pkg.folder)
         assert item.enabled and "count" in skills.managed_tools(item)
+        assert await skills.check_service(item) == ["count"]
         query = json.dumps(dict(name="count", arguments={"text":"hello"}))
         with pytest.raises(skills.SkillError):
             await skills.run_skill((item, query), None)
         result, _ = await skills.run_skill((item, query), None, confirmed=True)
         assert "英文 1 词" in result
+        with pytest.raises(skills.SkillError, match="type"):
+            await skills.run_skill((item, json.dumps({"name":"count", "arguments":{"text":42}})),
+                                   None, confirmed=True)
         plan = Plan("测试 Excel MCP")
         plan.confirm = AsyncMock(return_value=True)
         rt._resume_event = asyncio.Event()
         rt._resume_event.set()
         rt.llm = NS(reflect_low_thinking=AsyncMock(side_effect=[
             LLMCallResult('{"steps":["统计","报告"],"completed":0,"tool":1,"query":"count"}'),
+            LLMCallResult('{"text":42}'),
             LLMCallResult('{"text":"hello world"}'),
             LLMCallResult('{"steps":["统计","报告"],"completed":1}')]))
         await plan.advance(rt)
         assert plan.completed == 1 and "英文 2 词" in plan.results[0]["result"]
         plan.confirm.assert_awaited_once()
+        assert plan.calls == 1 and rt.llm.reflect_low_thinking.await_count == 4
+        blocked = Plan("统计")
+        blocked.confirm = AsyncMock(return_value=True)
+        rt.llm.reflect_low_thinking = AsyncMock(side_effect=[
+            LLMCallResult('{"steps":["统计"],"completed":0,"tool":1,"query":"count"}'),
+            LLMCallResult('{"text":42}'), LLMCallResult('{"text":false}')])
+        await blocked.advance(rt)
+        assert blocked.denied and blocked.calls == 0
+        blocked.confirm.assert_not_awaited()
+        assert rt.llm.reflect_low_thinking.await_count == 3
+        original = skills.managed_tools
+        monkeypatch.setattr(skills, "managed_tools", lambda i: {**original(i), "extra": {}})
+        with pytest.raises(skills.SkillError, match="已变化"):
+            await skills.check_service(item)
+        with pytest.raises(skills.SkillError, match="已变化"):
+            await skills.run_skill((item, query), None, confirmed=True)
         with pytest.raises(skills.SkillError):
             await skill_install.install(rt, pkg)
     asyncio.run(run())
 
+
+
+@pytest.mark.parametrize("persistent,dry,expected", [(True, False, 1), (False, False, 0), (True, True, 0)])
+def test_completed_plan_learns_locally(tmp_path, persistent, dry, expected):
+    from skydive_agent import agent_skills
+
+    class Model:
+        last_usage = {}
+        last_ttft_ms = 0
+
+        async def stream_fast_action(self, messages):
+            yield 'done "checked"\n'
+
+        async def reflect_low_thinking(self, messages):
+            return LLMCallResult('{"task_completed":true,"should_continue":false,"next_action_plan":""}')
+
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.context.persistent_desktop_memory = persistent
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.dry_run = dry
+        cfg.agent.device_target = "windows"
+        rt = SkyDiveRuntime(cfg, llm=Model(), asr=MockASR(), executor=DryRunExecutor())
+        goal = "搜索并比较价格"
+        try:
+            await rt.begin_policy(TaskPolicy("standard", goal, True), goal)
+            plan = rt.plan = Plan(goal)
+            plan.advance = AsyncMock()
+            plan.steps = ["搜索", "比较"]
+            plan.operations = ["find_items", "compare_items"]
+            result = await rt.submit_text(goal, wait=True)
+            assert result["status"] == "completed"
+            found, errors = agent_skills.discover()
+            assert not errors and len(found) == expected
+            assert not agent_skills.discover(enabled_only=True)[0]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
 
 
 def test_invalid_reflection_rechecks_without_replaying(tmp_path):

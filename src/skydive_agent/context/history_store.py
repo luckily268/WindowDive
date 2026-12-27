@@ -415,6 +415,16 @@ class HistoryStore:
             decision=decision.model_dump(),
         )
 
+    def log_task_outcome(self, status, stage, steps, plan, reflection_retries):
+        """Record the actual verdict after file checks and milestone review, without task content."""
+        self._append_event(
+            "task_outcome", status=status, stage=stage, steps=steps,
+            tools=plan.calls, captures=len(plan.evidence), checks=len(plan.checks),
+            milestones=len(plan.steps), completed=plan.completed,
+            planner_fallbacks=plan.planner_fallbacks, reflection_retries=reflection_retries,
+            repairs=plan.repairs,
+        )
+
     def log_eviction(self, dropped: int, kept: int, est_tokens: int) -> None:
         self._append_line(
             f"[{format_ts()}] [CONTEXT_32K_SLIDE] evicted={dropped} kept={kept} est_tokens={est_tokens}"

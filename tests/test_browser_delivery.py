@@ -4,6 +4,9 @@ from contextlib import AsyncExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
+import shutil
+import sys
+from pathlib import Path
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,9 +14,10 @@ from threading import Thread
 
 import pytest
 
-from skydive_agent.agent.browser import Browser
+from skydive_agent.agent.browser import Browser, progress_key
 from skydive_agent.windows_skills import SkillError
-from skydive_agent.agent.planner import Plan
+from skydive_agent.agent.planner import Plan, complex_request
+from skydive_agent.agent.policy import TaskPolicy
 from skydive_agent.desktop_skills import workbook_check
 from skydive_agent.agent.tasks import TaskShelf, review
 from skydive_agent import windows_skills as skills
@@ -23,6 +27,92 @@ def verified_plan(goal):
     plan = Plan(goal)
     plan.bind_verifier(workbook_check)
     return plan
+
+
+def resumed_captures(root, evidence):
+    plan = verified_plan("汇总五款5000元以内的电脑到Excel，含理由和对应截图")
+    plan.evidence = evidence
+    plan.results = [{"result": str(i)} for i in range(15)]
+    shelf = TaskShelf(root / "resume.db")
+    try:
+        shelf.make(plan.goal, "deep")
+        shelf.snapshot(plan, None)
+        shelf.finish(False, "暂停")
+        resumed = verified_plan(plan.goal)
+        resumed.restore(shelf.available()[0])
+        resumed.capture_root = root
+        return json.loads(resumed.context())["evidence"]
+    finally:
+        shelf.close()
+
+
+@pytest.mark.parametrize("session", ["desktop", "s_1234567890abcdef", "20260101-120000-abcdef"])
+def test_capture_context_survives_tool_window_and_checkpoint(tmp_path, session):
+    records = [dict(file=f"{i:024x}.png", capture_session=session, source=f"https://example.org/{i}",
+                    prices=[f"{4000+i}.00"], private="密码 12345678") for i in range(5)]
+    records.append(dict(file="../123456789.png", source="密码 12345678", capture_session=session))
+    records.append(dict(file="legacy.png", source="https://example.org"))
+    captures = resumed_captures(tmp_path, records)
+    for i, item in enumerate(captures[:5]):
+        assert item["file"] == str(tmp_path / session / "evidence" / records[i]["file"])
+        assert item["observations"]["candidate_prices"] == records[i]["prices"]
+    assert "12345678" not in json.dumps(captures[-2])
+    assert all("private" not in item for item in captures)
+    assert captures[-1]["file"] == "legacy.png"
+
+
+def test_planner_pages_without_dropping_progress(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    plan = Plan("整理全部资料")
+    plan.facts = ["已有资料"]
+    plan.evidence = [dict(source=f"https://example.org/{i}", file=f"{i}.png") for i in range(45)]
+    pages = []
+    async def plan_page(messages):
+        state, _ = json.JSONDecoder().raw_decode(messages[1]["content"])
+        pages.append([i["file"] for i in state["evidence"]])
+        assert state["verified_facts"] == plan.facts == ["已有资料"]
+        return SimpleNamespace(content=json.dumps(dict(steps=["整理"], completed=0,
+                                    evidence_page=[1, 2, 0][len(pages)-1])))
+    rt = SimpleNamespace(llm=SimpleNamespace(reflect_low_thinking=plan_page), _emit=AsyncMock())
+    asyncio.run(plan.advance(rt))
+    assert not plan.denied and not plan.planner_fallbacks and plan.calls == 0
+    assert [len(page) for page in pages] == [5, 20, 20]
+    assert pages[1] + pages[2] + pages[0] == [item["file"] for item in plan.evidence]
+    shelf = TaskShelf(tmp_path / "pages.db")
+    try:
+        shelf.make(plan.goal, "deep")
+        shelf.snapshot(plan, None)
+        shelf.finish(False, "暂停")
+        resumed = Plan(plan.goal)
+        resumed.restore(shelf.available()[0])
+        assert json.loads(resumed.context())["evidence_index"] == {"page": 2, "pages": 3, "total": 45}
+    finally:
+        shelf.close()
+
+
+def test_image_handoff_is_task_bound_and_temporary(tmp_path):
+    from hashlib import sha256
+    from skydive_agent.agent.delivery import workbook_image
+    workspace = tmp_path / "workbooks"
+    workspace.mkdir()
+    source = tmp_path / "desktop" / "evidence" / ("a" * 24 + ".png")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"\x89PNG\r\n\x1a\ncontent")
+    record = dict(file=source.name, capture_session="desktop", sha256=sha256(source.read_bytes()).hexdigest())
+    query = json.dumps(dict(name="insert_image", arguments=dict(image_path=str(source))))
+    with pytest.raises(SkillError):
+        with workbook_image(query, [], tmp_path, workspace):
+            pytest.fail("unregistered capture")
+    with pytest.raises(RuntimeError, match="cancel"):
+        with workbook_image(query, [record], tmp_path, workspace) as request:
+            staged = Path(json.loads(request)["arguments"]["image_path"])
+            assert staged.is_relative_to(workspace) and staged.read_bytes() == source.read_bytes()
+            raise RuntimeError("cancel")
+    assert not staged.exists() and source.exists()
+    source.write_bytes(source.read_bytes() + b"tampered")
+    with pytest.raises(SkillError):
+        with workbook_image(query, [record], tmp_path, workspace):
+            pytest.fail("modified capture")
 
 
 def test_no_implicit_task_policy():
@@ -106,6 +196,126 @@ def test_planner_boundary(tmp_path, monkeypatch, tool, approve):
         assert runtime.memory._format_message.call_args.args[-1] is frame
 
 
+def test_repeated_pages_do_not_buy_more_tool_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "playwright"))
+    goal = "查找折扣条款并截图"
+    policy = TaskPolicy("auto", goal, complex_request(goal))
+    assert policy.plan
+    plan = Plan(goal)
+    plan.confirm = AsyncMock(return_value=True)
+    browser = Browser(None, tmp_path)
+    pages = iter(["列表", "详情", "列表", "详情", "列表", "不应访问"])
+
+    async def snapshot(tool, args):
+        page = next(pages)
+        return f'- Page URL: https://example.org/{page}\n- heading "{page}" [ref=e{plan.calls}]'
+
+    browser.call = snapshot
+    reply = SimpleNamespace(content=json.dumps(dict(steps=["查找", "截图"], completed=0, tool=1, query="快照")))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _emit=AsyncMock(), _task_browser=browser,
+                         policy=policy, llm=SimpleNamespace(reflect_low_thinking=AsyncMock(return_value=reply)))
+    rt._resume_event.set()
+    asyncio.run(plan.advance(rt))
+    assert plan.denied and plan.calls == 5 and policy.tool_progress == 2
+    assert next(pages) == "不应访问"
+    plan.supplement("改查退货规定")
+    assert not plan.stagnant and not plan.recent_views
+
+
+def test_capture_progress_depends_on_image_and_content():
+    first = "已登记网页截图：a.png\n12abcdef:e1 价格 15 [ref=e1]"
+    second = "已登记网页截图：b.png\n98abcdef:e7 价格 15 [ref=e7]"
+    key = progress_key(first, "url", "image")
+    assert key == progress_key(second, "url", "image")
+    assert key != progress_key(second, "url", "changed")
+    assert key != progress_key(second.replace("15", "16"), "url", "image")
+
+
+def test_private_browser_actions_become_local_guide(tmp_path, monkeypatch):
+    from skydive_agent import agent_skills
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "playwright"))
+    plan = Plan("查找内部编号并截图")
+    plan.confirm = AsyncMock(return_value=True)
+    queries = ["打开 https://internal.example/records", "查找 ABC789", "截图 8765abcd:e4", ""]
+    replies = [SimpleNamespace(content=json.dumps(dict(steps=["查找", "截图"], completed=0,
+                                                        tool=int(bool(q)), query=q))) for q in queries]
+    browser = SimpleNamespace(revision="", run=AsyncMock(side_effect=["首页", "ABC789", "已截图"]))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _emit=AsyncMock(), _task_browser=browser,
+                         llm=SimpleNamespace(reflect_low_thinking=AsyncMock(side_effect=replies)))
+    rt._resume_event.set()
+    asyncio.run(plan.advance(rt))
+    assert not plan.denied and plan.calls == 3
+    folder = agent_skills.learn(plan, "completed")
+    raw = (folder / "SKILL.md").read_text("utf8")
+    assert "playwright.navigate → playwright.find → playwright.capture_element" in raw
+    assert all(token not in raw for token in ("internal.example", "ABC789", "8765abcd", "内部编号"))
+
+
+def test_target_change_before_capture(tmp_path):
+    async def run():
+        browser = Browser(None, tmp_path)
+        responses = [f'- Page URL: https://example.org\n- heading "商品 ¥{n}" [ref=e2]' for n in (100, 200)]
+        browser.call = AsyncMock(side_effect=responses)
+        evidence = []
+        view = await browser.run("查找 商品", evidence)
+        ref = view.splitlines()[1].split()[0]
+        with pytest.raises(SkillError, match="目标已变化"):
+            await browser.run("截图 " + ref, evidence)
+        assert not evidence
+        assert all(call.args[0] == "browser_snapshot" for call in browser.call.await_args_list)
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.getenv("WINDOWDIVE_LONG_PAGE") != "1", reason="requires Chrome and Playwright MCP")
+def test_long_page_target_capture(tmp_path):
+    """Find an item below the initial snapshot and collect just its own price."""
+    from PIL import Image
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text('<meta charset="utf-8">' + ''.join(
+        f'<h2>Item {i} &yen;{4000+i}</h2>' for i in range(45)), encoding="utf8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
+    Thread(target=server.serve_forever, daemon=True).start()
+
+    async def collect():
+        evidence = []
+        async with AsyncExitStack() as stack:
+            cli = Path(sys.prefix) / "browser-host/node_modules/@playwright/mcp/cli.js"
+            params = StdioServerParameters(command=shutil.which("node"), args=[
+                str(cli), "--browser", "chrome", "--headless", "--isolated",
+                "--image-responses", "omit", "--output-dir", str(tmp_path)], cwd=tmp_path)
+            streams = await stack.enter_async_context(stdio_client(params))
+            browser = Browser(stack, tmp_path)
+            browser.client = await stack.enter_async_context(ClientSession(*streams))
+            await browser.client.initialize()
+            first = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/", evidence)
+            assert "Item 42" not in first and "查找" in first
+            for i in (42, 43):
+                view = await browser.run(f"查找 item {i}", evidence)
+                ref = next(line.split()[0] for line in view.splitlines() if f"Item {i}" in line)
+                await browser.run("截图 " + ref, evidence, workbook_check.observe)
+                assert evidence[-1]["prices"] == [f"{4000+i}.00"]
+                with pytest.raises(SkillError):
+                    await browser.run("截图 " + ref, evidence)
+            await browser.run("整页截图", evidence)
+            assert len(evidence) == 3
+            assert evidence[0]["sha256"] != evidence[1]["sha256"]
+            with Image.open(tmp_path / evidence[0]["file"]) as element, Image.open(
+                    tmp_path / evidence[2]["file"]) as full:
+                assert full.height > element.height * 40
+
+    try:
+        asyncio.run(collect())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.skipif(os.getenv("MINISKYDIVE_BROWSER_TEST") != "1", reason="requires headed Chrome and official MCP")
 def test_local_delivery(tmp_path):
     from openpyxl import Workbook
@@ -113,37 +323,15 @@ def test_local_delivery(tmp_path):
     from skydive_agent.desktop_skills.workbook_check import audit
     from skydive_agent.desktop_skills.workbook_check import requirements, verify
 
-    site = tmp_path / "site"
-    site.mkdir()
-    for i in range(6):
-        (site / f"{i}.html").write_text(f'<h1>Model {i} &yen;{4000+i}</h1><a href="{i+1}.html">Next</a>')
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
-    Thread(target=server.serve_forever, daemon=True).start()
-    evidence = []
-    async def collect():
-        async with AsyncExitStack() as stack:
-            browser = Browser(stack, tmp_path / "shots")
-            view = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/0.html", evidence)
-            for i in range(1, 6):
-                ref = next(line.split()[0] for line in view.splitlines() if 'link "Next"' in line)
-                view = await browser.run("点击 " + ref, evidence)
-                assert f"Model {i} " in view, view
-                with pytest.raises(SkillError):
-                    await browser.run("点击 " + ref, evidence)
-                await browser.run("截图", evidence, workbook_check.observe)
-                assert evidence[-1]["source"].endswith(f"/{i}.html")
-                view = await browser.run("快照", evidence)
-    try:
-        asyncio.run(collect())
-    finally:
-        server.shutdown()
-        server.server_close()
+    evidence = collect_product_pages(tmp_path)
     book = Workbook()
     ws = book.active
     ws.append(["型号", "价格", "理由", "来源", "截图"])
-    for i, item in enumerate(evidence, 1):
-        ws.append([f"Model {i}", 4000+i, "test", item["source"]])
-        ws.add_image(Image(tmp_path / "shots" / item["file"]), f"E{i+1}")
+    for i, item in enumerate(resumed_captures(tmp_path, evidence), 1):
+        prices = item["observations"]["candidate_prices"]
+        assert prices == [f"{4000+i}.00"]
+        ws.append([f"Model {i}", float(prices[0]), "test", item["source"]])
+        ws.add_image(Image(item["file"]), f"E{i+1}")
     file = tmp_path / "demo.xlsx"
     book.save(file)
     criteria = requirements("汇总五款5000元以内的电脑到Excel，含理由和对应截图")
@@ -165,3 +353,163 @@ def test_local_delivery(tmp_path):
     ws["B2"] = 5001
     book.save(file)
     assert "重新核验" in check()
+
+
+def test_snapshot_exposes_only_current_click_token(tmp_path):
+    browser = Browser(None, tmp_path)
+    browser.call = AsyncMock(return_value='- Page URL: https://example.org/\n- link "Next" [ref=e3]')
+    first = asyncio.run(browser.snapshot())
+    token = first.splitlines()[-1].split()[0]
+    assert token.endswith(":e3") and "[ref=" not in first
+    asyncio.run(browser.snapshot())
+    for stale in ("e3", token):
+        with pytest.raises(SkillError):
+            asyncio.run(browser.run("点击 " + stale, []))
+    assert browser.call.await_count == 2
+
+
+def collect_product_pages(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    for i in range(6):
+        (site / f"{i}.html").write_text(f'<h1>Model {i} &yen;{4000+i}</h1><a href="{i+1}.html">Next</a>')
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
+    Thread(target=server.serve_forever, daemon=True).start()
+    evidence = []
+    async def collect():
+        async with AsyncExitStack() as stack:
+            browser = Browser(stack, tmp_path / "desktop" / "evidence")
+            view = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/0.html", evidence)
+            for i in range(1, 6):
+                ref = next(line.split()[0] for line in view.splitlines() if 'link "Next"' in line)
+                view = await browser.run("点击 " + ref, evidence)
+                assert f"Model {i} " in view, view
+                with pytest.raises(SkillError):
+                    await browser.run("点击 " + ref, evidence)
+                await browser.run("截图", evidence, workbook_check.observe)
+                assert evidence[-1]["source"].endswith(f"/{i}.html")
+                view = await browser.run("快照", evidence)
+    try:
+        asyncio.run(collect())
+    finally:
+        server.shutdown()
+        server.server_close()
+    return evidence
+
+
+@pytest.mark.parametrize("count,suffix", [
+    (20, ""),
+    (21, ""), (100, ""), (1, "?sku=blue"), (1, "#details"),
+])
+def test_delivery_using_visible_sources(count, suffix, tmp_path, monkeypatch):
+    from hashlib import sha256
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as PILImage
+    from skydive_agent.agent.delivery import public_source
+
+    plan = verified_plan(f"汇总{count}款5000元以内的电脑到Excel，含理由和对应截图")
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["型号", "价格", "理由", "来源", "截图"])
+    for i in range(count):
+        url = f"https://example.org/{i}{suffix}"
+        image = BytesIO()
+        PILImage.new("RGB", (48, 48), (i, 22, 5)).save(image, "PNG")
+        plan.evidence.append(dict(file=f"{i}.png", source=public_source(url),
+                                  url_digest=sha256(url.encode()).hexdigest(),
+                                  sha256=sha256(image.getvalue()).hexdigest(), prices=["4200.00"]))
+        sheet.append([f"Model {i}", 4200, "符合预算", public_source(url)])
+        sheet.add_image(Image(image), f"E{i+2}")
+    output = BytesIO()
+    book.save(output)
+    report = workbook_check.audit(output.getvalue(), count, 5000, True)
+    if count == 100 and sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        folder = skills.home() / "workbooks"
+        folder.mkdir(parents=True)
+        (folder / "large-evidence.xlsx").write_bytes(output.getvalue())
+        skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "workbook_check"))
+        checker = next(i for i in skills.discover()[0] if i.enabled)
+        text, _ = asyncio.run(skills.run_skill((checker, "large-evidence.xlsx|100|5000|配图"),
+                                             None, confirmed=True))
+        assert len(text) > 16000
+        assert json.loads(text)["逐行证据"] == report["逐行证据"]
+    if not report["通过"]:
+        pytest.fail(str(report["问题"]))
+    plan.checks[f"test.xlsx|{count}|5000|配图"] = report
+    assert not plan.failed_check(), plan.failed_check()
+    if suffix:
+        from copy import deepcopy
+        duplicate = deepcopy(plan.evidence[0])
+        duplicate.update(file="other.png", url_digest=sha256(b"https://example.org/0?sku=red").hexdigest(),
+                         sha256="a" * 64)
+        plan.evidence.append(duplicate)
+        assert "不匹配" in plan.failed_check()
+        proof = report["逐行证据"][0]
+        proof["采集摘要"] = sha256(b"other.png").hexdigest()
+        assert "不匹配" in plan.failed_check()
+        proof["采集摘要"] = sha256(b"0.png").hexdigest()
+        assert not plan.failed_check()
+    if count > 20:
+        report["逐行证据"][-1]["价格"] = "1.00"
+        assert "报价" in plan.failed_check()
+
+
+async def check_browser_to_excel(tmp_path, excel, checker):
+    """Compare direct access with approved planner-mediated image handoff."""
+    from uuid import uuid4
+    evidence = await asyncio.to_thread(collect_product_pages, tmp_path)
+    items = resumed_captures(tmp_path, evidence)
+    folder = skills.home() / "workbooks"
+    path = folder / (uuid4().hex + ".xlsx")
+
+    async def call(op, **values):
+        request = {"name": op, "arguments": dict(path=str(path), **values)}
+        await skills.run_skill((excel, json.dumps(request)), None, confirmed=True)
+
+    await call("create_workbook", sheets=["Report"])
+    rows = [["型号", "价格", "理由", "来源", "截图"]]
+    for i, item in enumerate(items, 1):
+        price, = item["observations"]["candidate_prices"]
+        rows.append([f"Model {i}", float(price), "符合预算", item["source"]])
+    await call("write_range", sheet="Report", at="A1", rows=rows)
+    with pytest.raises(SkillError):
+        await call("insert_image", sheet="Report", at="E2", image_path=items[0]["file"])
+    plan = verified_plan("汇总五款5000元以内的电脑到Excel，含理由和对应截图")
+    plan.evidence = evidence
+    plan.confirm = AsyncMock(return_value=True)
+    replies = []
+    for row, item in enumerate(items, 2):
+        replies.extend([dict(steps=["插图", "核验"], completed=0, tool=2, query="insert_image"),
+                        dict(path=str(path), sheet="Report", at=f"E{row}", image_path=item["file"])])
+    replies.append(dict(steps=["插图", "核验"], completed=1))
+    rt = SimpleNamespace(history=SimpleNamespace(session_dir=tmp_path / "desktop"), _emit=AsyncMock(),
+                         _resume_event=asyncio.Event(), llm=SimpleNamespace(reflect_low_thinking=AsyncMock(
+                             side_effect=[SimpleNamespace(content=json.dumps(v)) for v in replies])))
+    rt._resume_event.set()
+    await plan.advance(rt)
+    assert not plan.denied and plan.calls == plan.confirm.await_count == 5, plan.status
+    assert not list(folder.glob("capture-*"))
+    query = path.name + "|5|5000|配图"
+    report, _ = await skills.run_skill((checker, query), None, confirmed=True)
+    plan.record_check(query, report)
+    assert not plan.final_check(), plan.final_check()
+    assert len(plan.checks[query]["逐行证据"]) == 5
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("WINDOWDIVE_LIVE_MCP") != "1"
+                    or os.getenv("MINISKYDIVE_BROWSER_TEST") != "1", reason="requires both live MCP suites")
+def test_browser_to_excel(tmp_path, monkeypatch):
+    from skydive_agent import skill_install
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        rt = SimpleNamespace(plan=Plan("安装 Excel MCP"), _emit=AsyncMock())
+        rt.plan.confirm = AsyncMock(return_value=True)
+        await skill_install.install(rt, skill_install.requested(rt.plan.goal))
+        skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "workbook_check"))
+        checker, excel = [i for i in skills.discover()[0] if i.enabled]
+        await check_browser_to_excel(tmp_path, excel, checker)
+    asyncio.run(run())

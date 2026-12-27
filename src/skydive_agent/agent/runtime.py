@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 import inspect
 import io
 import math
@@ -1273,6 +1274,8 @@ class SkyDiveRuntime:
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
+        stage = "planning"
+        reflection_retries = 0
         stop_detail = ""
         acted_any = (not proactive_watch) and (not early_partial)
 
@@ -1284,9 +1287,20 @@ class SkyDiveRuntime:
             return 0
 
         try:
+            reference_issue = ""
+            if self._resolved_target() == "windows" and (plan or policy):
+                request = plan.updates[-1] if plan and plan.updates else goal
+                reference_issue = self.layers.desktop.resolve(
+                    request, initial_frame, self.cfg.agent.coord_space,
+                    amendment=bool(plan and plan.updates),
+                    voice=source in ("voice", "voice_revision"))
             if plan:
-                if plan.recovery and self._fresh_frame_provider and initial_frame is None:
+                if reference_issue:
                     plan.denied = True
+                    await plan.show(self, reference_issue)
+                elif plan.recovery and self._fresh_frame_provider and initial_frame is None:
+                    plan.denied = True
+                    stage = "capture"
                     await plan.show(self, "未能获取当前画面，请检查窗口后恢复")
                 else:
                     await plan.advance(self, "Resume: verify prior actions against the current screen."
@@ -1295,8 +1309,13 @@ class SkyDiveRuntime:
                     initial_frame, fresh = await self._capture_post_action_frame("after_skill", fresh_after=time.time() - .02)
                     if plan.refresh_for_mouse and (not fresh or initial_frame is None):
                         plan.denied = True
+                        stage = "capture"
                         await plan.show(self, "控件不可用，未获取到新画面，请检查窗口后继续。")
             while limit <= 0 or step + offset < limit:
+                if reference_issue:
+                    final_status, stop_detail = "paused", reference_issue
+                    stage = "reference"
+                    break
                 if plan and plan.denied:
                     final_status = "paused"
                     break
@@ -1492,9 +1511,9 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
-                visible = self._resolved_target() == "windows" and visible_steps(goal)
+                visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
                 if self._resolved_target() == "windows":
-                    hints = desktop_guidance(goal)
+                    hints = plan.guidance() if plan else desktop_guidance(goal, visible=visible)
                     if hints:
                         fast_user_text += "\n" + hints
                 if plan:
@@ -1556,10 +1575,13 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = self.memory.messages()
-                    if policy:
+                    if policy or plan:
                         live = self.layers.current(latest_attached)
-                        if live and isinstance(action_messages[-1]["content"], list):
-                            action_messages[-1]["content"].append({"type": "text", "text": live})
+                        if live:
+                            last = action_messages[-1]
+                            content = last["content"]
+                            content = [*content, {"type": "text", "text": live}] if isinstance(content, list) else content + live
+                            action_messages = [*action_messages[:-1], {**last, "content": content}]
 
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1639,6 +1661,8 @@ class SkyDiveRuntime:
                             if track:
                                 shelf.after(action + (" 成功" if res.ok else " 未确认"))
                         step_results.append(res)
+                        if (plan or policy) and res.ok and cmd.verb in ("pen", "marker", "label"):
+                            self.layers.desktop.remember_mark(cmd, latest_attached)
                         if policy:
                             self.layers.record(res)
                         await self._emit("action.result", step=step, **res.to_dict())
@@ -1796,6 +1820,7 @@ class SkyDiveRuntime:
                 if (visible and had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run
                         and (not post_frame_fresh or post_frame is None)):
                     stop_detail = "无法确认操作后的新画面，已暂停以避免重复点击。请检查屏幕捕获权限或窗口状态。"
+                    stage = "capture"
                     final_status = "paused"
                     break
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
@@ -2047,6 +2072,7 @@ class SkyDiveRuntime:
                         session_index=self.history.session_index() if archive else None,
                     )
                     if report.decision.next_action_plan.startswith("invalid reflection JSON:"):
+                        reflection_retries += 1
                         # Retry only the judgement, never the desktop action.
                         if plan:
                             await plan.show(self, "复盘格式异常，正在重新核验")
@@ -2083,7 +2109,7 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
-                        if visible_steps(goal) and parse_bash_directive(decision.next_action_plan):
+                        if (plan.visible() if plan else visible_steps(goal)) and parse_bash_directive(decision.next_action_plan):
                             decision.next_action_plan = "继续使用可见桌面操作，先检查当前窗口，不运行后台命令。"
                             break
                         if recall_req and not archive:
@@ -2201,12 +2227,17 @@ class SkyDiveRuntime:
                                 think_captured_frames.append(saved_end)
                 post_think_frames = think_captured_frames
 
+                stage = "reflection"
                 if plan and decision.task_completed:
-                    issue = plan.failed_check()
+                    stage = "file_check"
+                    issue = await plan.verify_completion(self)
                     retry = False
                     if issue:
-                        issue = "交付核验未通过，修正并用原条件重新核验。" + issue
+                        repair = await plan.request_repair(self, issue) if limit <= 0 or step + offset < limit else ""
+                        retry = bool(repair)
+                        issue = repair or "交付未确认。" + issue
                     elif plan.needs_review():
+                        stage = "milestone_review"
                         latest = post_think_frames[-1] if post_think_frames else post_frame
                         if latest is None or not post_frame_fresh:
                             latest = None
@@ -2221,6 +2252,7 @@ class SkyDiveRuntime:
                         decision = ReflectionDecision(task_completed=False, should_continue=retry,
                                                       next_action_plan=issue)
                 if attempts >= 3 and not decision.task_completed and decision.should_continue:
+                    stage = "no_progress"
                     decision = ReflectionDecision(task_completed=False, should_continue=False,
                                                   next_action_plan="连续四轮执行相同操作，画面和任务进度没有变化。请检查当前窗口或补充要求后继续。")
                 self._last_reflection = decision
@@ -2247,6 +2279,7 @@ class SkyDiveRuntime:
 
                 if policy and policy.failures >= {"basic": 2, "standard": 4, "enhanced": 6}[policy.mode.correction] and not decision.task_completed:
                     stop_detail = "连续多次操作未能验证成功，已暂停，请检查当前窗口。"
+                    stage = "execution"
                     final_status = "paused"
                     break
                 if (policy and policy.automatic and not decision.task_completed and decision.should_continue
@@ -2272,11 +2305,13 @@ class SkyDiveRuntime:
                 if plan and not decision.task_completed and decision.should_continue and (limit <= 0 or step + offset < limit):
                     await plan.advance(self, evidence, suggestion=decision.next_action_plan)
                     if plan.denied:
+                        stage = "planning"
                         final_status = "paused"
                         break
                     if plan.changed_desktop or plan.refresh_for_mouse:
                         fresh, confirmed = await self._capture_post_action_frame("after_skill", fresh_after=time.time() - .02)
                         if plan.refresh_for_mouse and (not confirmed or fresh is None):
+                            stage = "capture"
                             final_status = "paused"
                             stop_detail = "控件不可用，未获取到新画面，请检查窗口后继续。"
                             break
@@ -2305,6 +2340,7 @@ class SkyDiveRuntime:
                 if not decision.should_continue:
                     stop_detail = (decision.next_action_plan or "").strip()[:220] or "模型未给出可继续执行的操作，请补充要求。"
                     if stop_detail.startswith("invalid reflection JSON:"):
+                        stage = "reflection_format"
                         stop_detail = "模型未返回有效的复盘结果，无法判断操作是否成功。请检查当前窗口后继续。"
                     final_status = "paused"
                     break
@@ -2341,17 +2377,31 @@ class SkyDiveRuntime:
                 result["total_steps"] = policy.steps
                 result["reasoning_mode"] = policy.key
                 if final_status == "completed":
-                    facts = plan.facts if plan and not plan.recheck_facts else ()
-                    await asyncio.to_thread(self.layers.save, goal, facts)
+                    from ..context.layers import private_request
+                    if not plan or not any(map(private_request, plan.updates)):
+                        facts = plan.facts if plan and not plan.recheck_facts else ()
+                        await asyncio.to_thread(self.layers.save, goal, facts)
+                    if plan and self.layers.path and not self.cfg.agent.dry_run and not self._cancel_event.is_set():
+                        from ..agent_skills import learn
+                        await asyncio.to_thread(learn, plan, final_status, tuple(self.layers.actions))
             if final_status == "max_steps":
                 stop_detail = f"已达到 {limit} 步上限，请切换到更长的模式后继续。"
             elif plan and plan.denied:
                 stop_detail = plan.status
             if plan and not plan.denied:
+                receipt = ""
                 if final_status == "completed":
                     plan.completed = len(plan.steps)
-                await plan.show(self, "已完成" if final_status == "completed" else stop_detail or "已暂停")
+                    if plan.verifier and plan.checks:
+                        receipt = plan.verifier.receipt(plan.checks)
+                await plan.show(self, "已完成" if final_status == "completed" else stop_detail or "已暂停",
+                                receipt=receipt)
             if acted_any:
+                if plan:
+                    result["outcome_stage"] = stage if final_status == "paused" else final_status
+                    with suppress(OSError):
+                        self.history.log_task_outcome(final_status, result["outcome_stage"],
+                                                      step + offset, plan, reflection_retries)
                 await self._emit("task.completed", status=final_status, goal=goal, total_steps=step + offset, detail=stop_detail)
             return result
         except asyncio.CancelledError:
@@ -2369,6 +2419,9 @@ class SkyDiveRuntime:
                 stage = "context_length"
             await self._emit("error", stage=stage, message=message, goal=goal, step=step)
             if acted_any:
+                if plan:
+                    with suppress(OSError):
+                        self.history.log_task_outcome("error", stage, step + offset, plan, reflection_retries)
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
             return {
                 "status": "error",

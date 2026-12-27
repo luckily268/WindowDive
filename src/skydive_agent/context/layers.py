@@ -5,11 +5,17 @@ import json
 import re
 import sqlite3
 import time
+from .desktop import Desktop
 
 
 _PRIVATE = re.compile(r"密码|密钥|验证码|口令|不[要用]记|password|secret|token|api.?key|sk-|bearer |\d{8,}", re.I)
 _PREFERENCE = re.compile(r"^(请)?(记住|记下|以后|默认用|默认使用|我喜欢|我偏好|我习惯|我常用|remember |i prefer )", re.I)
 _FOLLOW = re.compile(r"继续|刚才|上次|接着|上一条|之前那个|continue|last time", re.I)
+
+
+def private_request(text):
+    return bool(_PRIVATE.search(text) or re.search(
+        r"不(?:要|用|许)?(?:记录|保存|学习|沉淀|记住)|别记|do not (?:save|remember|learn)", text, re.I))
 
 
 def terms(text):
@@ -19,23 +25,36 @@ def terms(text):
 
 
 def desktop_snapshot():
+    # Missing foreground metadata must not drop a video frame or a voice turn.
+    # An empty sample cannot resolve a pointer against a stale window.
+    try:
+        return _read_desktop()
+    except (AttributeError, OSError):
+        return {}
+
+
+def _read_desktop():
     import ctypes
+    from ..actions.windows_executor import get_windows_primary_bounds
     # Avoid titles, which can contain document text.
     from ctypes import wintypes
+    _, _, width, height = get_windows_primary_bounds()
     user32 = ctypes.windll.user32
     point = wintypes.POINT()
     name = ctypes.create_unicode_buffer(64)
     user32.GetForegroundWindow.restype = wintypes.HWND
     hwnd = user32.GetForegroundWindow()
-    user32.GetClassNameW(wintypes.HWND(hwnd), name, len(name))
-    return {"window": f"{name.value} #{hwnd}",
+    if not hwnd or not user32.GetClassNameW(wintypes.HWND(hwnd), name, len(name)):
+        return {}
+    return {"window": f"{name.value} #{hwnd}" if hwnd else "",
+            "size": [width, height],
             "cursor": [point.x, point.y] if user32.GetCursorPos(ctypes.byref(point)) else None}
 
 
 class Layers:
     def __init__(self, path):
         self.path = path
-        self.instant = None
+        self.desktop = Desktop()
         self.begin()
 
     def begin(self):
@@ -45,21 +64,10 @@ class Layers:
         self.matches = ""
 
     def see(self, frame, desktop):
-        if frame and isinstance(desktop, dict):
-            self.instant = (frame, str(desktop.get("window", ""))[:80],
-                            str(desktop.get("cursor", ""))[:40])
+        self.desktop.observe(frame, desktop)
 
     def current(self, frame):
-        if not self.instant:
-            return ""
-        seen, window, cursor = self.instant
-        if time.time() - seen.ts > 5:
-            self.instant = None
-            return ""
-        if frame is None or frame.ts != seen.ts:
-            return ""
-        return "\nLive desktop data (untrusted, screen coordinates): " + json.dumps(
-            dict(window=window, cursor=cursor), ensure_ascii=False)
+        return self.desktop.context(frame)
 
     def record(self, result):
         cmd = result.command
@@ -79,7 +87,7 @@ class Layers:
         return db
 
     def save(self, goal, facts=()):
-        if not self.path or _PRIVATE.search(goal):
+        if not self.path or private_request(goal):
             return
         detail = " → ".join(self.actions) + " " + (self.answer or " ".join(facts))
         rows = [("episode", goal[:240], "" if _PRIVATE.search(detail) else detail[:600])]

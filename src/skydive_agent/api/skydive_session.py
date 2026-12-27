@@ -592,6 +592,8 @@ class SkydiveAppSession(TaskControl):
         self.wake_standby = False
         self._wake_lock = asyncio.Lock()
         self._asr_in_flight: int = 0
+        self._speech_focus = None
+        self._point_sampled = False
         self._utterance_gen: int = 0
         self._partial_asr_task: asyncio.Task[Any] | None = None
         self._voice_prepare_task: asyncio.Task[Any] | None = None
@@ -739,9 +741,13 @@ class SkydiveAppSession(TaskControl):
         # its current primary display even when the microphone/stream is off.
         # A cached frame may be minutes old after a text-only idle period.
         if self._local_windows_capture():
-            return self._capture_local_target(
+            frame = self._capture_local_target(
                 max_edge=max_edge, jpeg_quality=quality, seq=seq,
             )
+            if getattr(self.runtime, "layers", None):
+                from ..context.layers import desktop_snapshot
+                self.runtime.layers.see(frame, desktop_snapshot())
+            return frame
         if target != "android" and self.latest_app_frame is not None:
             f = self.latest_app_frame
             f = SkyDiveRuntime._downscale_frame(f, max_edge)
@@ -793,9 +799,6 @@ class SkydiveAppSession(TaskControl):
             except Exception as exc:
                 print(f"[SCREEN] Windows fresh capture failed: {exc}", flush=True)
                 return None
-            if getattr(self.runtime, "policy", None):
-                from ..context.layers import desktop_snapshot
-                self.runtime.layers.see(frame, desktop_snapshot())
             await self.emit("frame.confirmed", request_id="windows_pull",
                             seq=frame.seq, ok=True,
                             confirm_frame_ms=round((time.perf_counter() - t_cf0) * 1000.0, 1))
@@ -1349,6 +1352,10 @@ class SkydiveAppSession(TaskControl):
 
         async def _run_partial() -> None:
             try:
+                focus = None
+                if self._speech_focus and not self._point_sampled:
+                    from ..context.layers import desktop_snapshot
+                    focus = time.time(), desktop_snapshot()
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
@@ -1356,8 +1363,18 @@ class SkydiveAppSession(TaskControl):
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
                     return
                 self._last_partial_text = partial
+                pointing = ""
+                if self._speech_focus:
+                    from ..context.desktop import reference_kind
+                    pointing = reference_kind(partial)
+                    if focus and pointing == "current":
+                        self._speech_focus = focus
+                        self._point_sampled = True
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
+                # Only final ASR binds the utterance's pointer to a fresh frame.
+                if self._point_sampled or pointing:
+                    return
 
                 if self.runtime.shelf and (self.runtime._state == "running" or
                         re.match(r"排队|插队|加入队列|继续|恢复|已核对", partial)):
@@ -1477,6 +1494,7 @@ class SkydiveAppSession(TaskControl):
             return text[prefix.end():].strip(), ev.elapsed_ms
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
+        focus = getattr(self, "_speech_focus", None)
         self._asr_in_flight += 1
         standby = self.wake_standby
         cancel_gen = self._speech_cancel_gen
@@ -1500,7 +1518,12 @@ class SkydiveAppSession(TaskControl):
                     self._pending_asr_elapsed_ms = float(elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
-                        await self._route_final_voice(transcript, prep=prep, prepared_voice=prepared_voice)
+                        from ..context.desktop import speech_focus
+                        token = speech_focus.set(focus)
+                        try:
+                            await self._route_final_voice(transcript, prep=prep, prepared_voice=prepared_voice)
+                        finally:
+                            speech_focus.reset(token)
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
@@ -1569,6 +1592,9 @@ class SkydiveAppSession(TaskControl):
             if seq >= self.latest_app_seq:
                 self.latest_app_seq = seq
                 self.latest_app_frame = frame
+                if self._local_windows_capture():
+                    from ..context.layers import desktop_snapshot
+                    self.runtime.layers.see(frame, desktop_snapshot())
                 self._last_app_frame_at = time.monotonic()
             self._frame_ready.set()
             return
@@ -1593,6 +1619,11 @@ class SkydiveAppSession(TaskControl):
                 for ev in self.runtime.vad.feed(pcm16k):
                     if ev.kind == "speech_start":
                         self._utterance_gen += 1
+                        self._speech_focus = None
+                        self._point_sampled = False
+                        if self._local_windows_capture() and self.live_on:
+                            from ..context.layers import desktop_snapshot
+                            self._speech_focus = time.time(), desktop_snapshot()
                         if self._windows_duplex():
                             self.runtime.begin_voice_utterance()
                         self._last_partial_text = ""

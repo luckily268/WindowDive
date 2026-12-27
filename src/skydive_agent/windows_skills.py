@@ -102,6 +102,11 @@ class Skill:
     def key(self):
         return str(self.folder.resolve())
 
+    @property
+    def panel_id(self):
+        # Older installations all use the same manifest id.
+        return "mcp:" + hashlib.sha256(self.key.encode()).hexdigest()
+
 
 def approvals():
     try:
@@ -282,16 +287,62 @@ async def _rpc(proc, number, method, params):
     raise ValueError
 
 
+def tool_catalog(items):
+    schemas = {}
+    for item in items:
+        name = item.get("name") if isinstance(item, dict) else None
+        if (not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,100}", name)
+                or name in schemas or not isinstance(item.get("inputSchema"), dict)):
+            raise SkillError("MCP 工具名称重复或参数定义无效。")
+        schemas[name] = item["inputSchema"]
+    if not schemas or len(json.dumps(schemas, ensure_ascii=False).encode()) > 1024 * 1024:
+        raise SkillError("工具清单为空或过大。")
+    return schemas
+
+
+async def check_service(skill):
+    """Inspect an approved stdio service without invoking any operation."""
+    await _check_approval(skill)
+    expected = managed_tools(skill)
+    async with asyncio.timeout(min(skill.manifest.timeout, 30)):
+        live = tool_catalog(await _exchange(skill, None))
+    if skill.manifest.tool == "managed_dispatch":
+        if live != expected:
+            raise SkillError("工具清单已变化，请复核并重新安装。")
+    elif skill.manifest.tool not in live:
+        raise SkillError("服务未提供配置的工具。")
+    return sorted(live)
+
+
 def managed_tools(skill):
     if skill.manifest.tool != "managed_dispatch":
         return {}
     path = skill.folder / "tools.json"
     try:
         if path.stat().st_size <= 1024 * 1024:
-            return json.loads(path.read_bytes())
-    except (OSError, ValueError):
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict):
+                return tool_catalog([{"name": k, "inputSchema": v} for k, v in data.items()])
+    except (OSError, ValueError, SkillError):
         pass
     return {}
+
+
+def validate_arguments(schema, values):
+    """Validate against the approved MCP inputSchema without remote resolution."""
+    from jsonschema.validators import validator_for
+    from referencing import Registry
+
+    if not isinstance(schema, dict) or not isinstance(values, dict):
+        raise SkillError("工具参数必须是 JSON 对象。")
+    try:
+        validator = validator_for(schema)
+        validator.check_schema(schema)
+        error = next(validator(schema, registry=Registry()).iter_errors(values), None)
+    except Exception as exc:
+        raise SkillError("无法在本地验证工具参数定义。") from exc
+    if error is not None:
+        raise SkillError(f"工具参数不符合要求（{error.validator}）。")
 
 
 async def _check_approval(skill: Skill):
@@ -330,12 +381,12 @@ async def _exchange(skill, arguments, *, confirmed=False):
     spec = skill.manifest
     tool = spec.tool
     if arguments is not None and tool == "managed_dispatch":
+        expected = managed_tools(skill)
         try:
             request = json.loads(arguments["request"])
             tool = request["name"]
             arguments = request["arguments"]
-            if not isinstance(arguments, dict) or tool not in managed_tools(skill):
-                raise ValueError
+            validate_arguments(expected[tool], arguments)
         except (TypeError, KeyError, ValueError):
             raise SkillError("MCP 参数无效，请用标准或深度模式描述具体需求。")
     entry = str(skill.folder / spec.command)
@@ -345,6 +396,9 @@ async def _exchange(skill, arguments, *, confirmed=False):
     }}
     if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "uia":
         env["MINISKYDIVE_UIA_TARGET"] = confirmed.target
+    if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "screenshot":
+        confirmed.consume()
+        env["WINDOWDIVE_CAPTURE_WINDOW"] = confirmed.target
     if confirmed and skill.folder == bundled() / "hands":
         env["MINISKYDIVE_CAMERA_APPROVED"] = "1"
     if skill.folder == bundled() / "reader":
@@ -373,10 +427,14 @@ async def _exchange(skill, arguments, *, confirmed=False):
         discovered = []
         for page in range(8):
             listing = await _rpc(proc, 2 + page, "tools/list", params)
-            if arguments is None:
+            if arguments is None or spec.tool == "managed_dispatch":
                 discovered.extend(listing["tools"])
                 if not listing.get("nextCursor"):
-                    return discovered
+                    if arguments is None:
+                        return discovered
+                    if tool_catalog(discovered) != expected:
+                        raise SkillError("工具清单已变化，已阻止调用，请重新核验。")
+                    break
             elif any(t.get("name") == tool for t in listing["tools"]):
                 break
             if not listing.get("nextCursor"):
@@ -494,10 +552,14 @@ async def run_skill(match_result, llm, *, confirmed=False):
         args = {k: values.get(v, v) if isinstance(v, str) else v for k, v in spec.arguments.items()}
         result = await call_tool(skill, args, confirmed=confirmed)
         if spec.output == "text":
-            text = "\n".join(x["text"] for x in result["content"] if x.get("type") == "text")
+            text = "\n".join(x["text"] for x in result.get("content", []) if x.get("type") == "text")
+            if not text.strip() and isinstance(result.get("structuredContent"), dict):
+                text = json.dumps(result["structuredContent"], ensure_ascii=False)
             if not text.strip():
                 raise SkillError("该工具没有返回文本。")
-            return text[:16000 if capability(skill) == "verify" else 4000], []
+            # A verifier returns structured JSON within the MCP transport limit.
+            # Only the compact summary goes to the model, never slice the proof array.
+            return (text if capability(skill) == "verify" else text[:4000]), []
         data = result.get("structuredContent")
         if data is None:
             data = json.loads(result["content"][0]["text"])

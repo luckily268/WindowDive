@@ -5,9 +5,49 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 import re
+import unicodedata
+from urllib.parse import urlsplit
 from zipfile import ZipFile
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import InputError
+
+
+constraint_prompt = (
+    'For creating or editing an Excel workbook return artifact with ALL fields: '
+    '{"filename":"","rows":0,"budget":"","pictures":false,"desktop":false,"reason":false,'
+    '"distinct":false,"sources":false}. Use literal user-supplied .xlsx basename only, otherwise empty. '
+    'rows is the requested exact number of data rows, 0 if unknown. budget is a decimal string for the '
+    'maximum unit price, empty if absent. pictures means an embedded picture per row. desktop means '
+    'save to Desktop. reason means reasons required per row. distinct means different entities (e.g. '
+    'several products); put the identifying name or model in the first column. sources means web sources '
+    'required or explicitly requested online research with corresponding screenshots. Pictures alone '
+    'do not require source URLs. For other tasks return null.'
+)
+
+
+class Requirements(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    filename: str = Field(max_length=120)
+    rows: int = Field(ge=0, le=5000)
+    budget: str = Field(pattern=r"^(?:[0-9]{1,10}(?:\.[0-9]{1,2})?)?$")
+    pictures: bool
+    desktop: bool
+    reason: bool
+    distinct: bool
+    sources: bool
+
+
+def validate_constraints(value, utterances):
+    spec = Requirements.model_validate(value)
+    if spec.budget:
+        spec.budget = format(Decimal(spec.budget).normalize(), "f")
+    name = spec.filename
+    if name and (not any(name in text for text in utterances) or not name.lower().endswith(".xlsx")
+                 or PureWindowsPath(name).name != name or PureWindowsPath(name).is_reserved()
+                 or not name.isprintable() or any(c in name for c in ':*?"<>|')):
+        raise ValueError("Invalid target")
+    return spec.model_dump()
 
 
 def roots():
@@ -31,6 +71,19 @@ def locate(name):
     if len(found) != 1:
         raise InputError("未找到唯一工作簿，请检查文件名及桌面与应用工作簿目录中的重名文件。")
     return found[0]
+
+
+def _web_source(value):
+    try:
+        url = urlsplit(str(value).strip())
+        return bool(url.scheme in ("http", "https") and url.hostname and not url.username
+                    and not url.password and not any(c.isspace() for c in url.netloc))
+    except ValueError:
+        return False
+
+
+def _normalized(value):
+    return " ".join(unicodedata.normalize("NFKC", str(value if value is not None else "")).split()).casefold()
 
 
 def audit(data, count=None, budget=None, pictures=False):
@@ -57,6 +110,7 @@ def audit(data, count=None, budget=None, pictures=False):
         if budget is not None and price is None:
             errors.append("缺少价格列")
         link = next((i for i, h in enumerate(columns) if re.search(r"来源|链接|网址|url", h, re.I)), None)
+        reference = next((i for i, h in enumerate(columns) if h == "采集编号"), None)
         anchors, seen, proofs = set(), {}, []
         # openpyxl exposes existing drawings through Worksheet._images.
         for image in sheet._images:
@@ -67,16 +121,35 @@ def audit(data, count=None, budget=None, pictures=False):
             anchors.add(n)
             if pictures:
                 digest = sha256(image._data()).hexdigest()
-                if len(proofs) < 20:
-                    cell = sheet.cell(n, link + 1) if link is not None else None
-                    url = (cell.hyperlink.target if cell.hyperlink else cell.value) if cell else ""
-                    proofs.append({"行": n, "sha256": digest,
-                                   "来源": sha256(str(url).strip().encode()).hexdigest() if url else ""})
+                cell = sheet.cell(n, link + 1) if link is not None else None
+                url = (cell.hyperlink.target if cell.hyperlink else cell.value) if cell else ""
+                proof = {"行": n, "sha256": digest,
+                         "来源": sha256(str(url).strip().encode()).hexdigest() if url else ""}
+                if reference is not None:
+                    ref = str(rows[n][reference]).strip()
+                    proof["采集摘要"] = sha256(ref.encode()).hexdigest()
+                proofs.append(proof)
                 if digest in seen and seen[digest] != n:
                     errors.append(f"第{seen[digest]}、{n}行图片重复")
                 seen[digest] = n
         amounts = {}
+        identities = {}
+        duplicates, missing_ids, invalid_links = [], [], []
+        reasons = set()
         for n, row in rows.items():
+            identity = _normalized(row[0])
+            if not identity:
+                missing_ids.append(n)
+            elif identity in identities:
+                duplicates.append((identities[identity], n))
+            else:
+                identities[identity] = n
+            if reason is not None and _normalized(row[reason]):
+                reasons.add(_normalized(row[reason]))
+            if link is not None:
+                cell = sheet.cell(n, link + 1)
+                if not _web_source(cell.hyperlink.target if cell.hyperlink else cell.value):
+                    invalid_links.append(n)
             if budget is not None and price is not None:
                 value = str(row[price]).strip()
                 m = re.fullmatch(r"[¥￥]?\s*(\d{1,10}(?:\.\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?)\s*元?", value)
@@ -87,12 +160,34 @@ def audit(data, count=None, budget=None, pictures=False):
             if pictures and n not in anchors:
                 errors.append(f"第{n}行缺少嵌入图片")
         return {"通过": not errors, "数据行": len(rows), "配图行": len(anchors),
+                "标识缺失行": missing_ids[:10], "重复标识行": duplicates[:10],
+                "有效来源行": len(rows) - len(invalid_links) if link is not None else 0,
+                "来源异常行": invalid_links[:10], "不同理由数": len(reasons),
                 "理由完整": reason is not None and all(str(r[reason] or "").strip() for r in rows.values()),
                 "逐行证据": [dict(p, 价格=amounts.get(p["行"])) for p in proofs],
                 "问题总数": len(errors), "问题": errors[:15], "文件摘要": sha256(data).hexdigest()[:16],
                 "范围": "首表，图片按左上角锚点定位。未验证网页价格真实性或图片内容。"}
     finally:
         book.close()
+
+
+def read_workbook(name):
+    from ..windows_skills import home
+    path = locate(name)
+    with path.open("rb") as f:
+        data = f.read(24 * 1024**2 + 1)
+    if len(data) > 24 * 1024**2:
+        raise InputError("只支持不超过 24 MB 的工作簿。")
+    return data, "应用工作簿目录" if path.parent == home() / "workbooks" else "桌面"
+
+
+def unchanged(query, report):
+    """Check the previously authorized artifact without parsing or exporting its contents."""
+    try:
+        data, location = read_workbook(query.split("|", 1)[0].strip())
+    except (InputError, OSError):
+        return False
+    return location == report.get("位置") and sha256(data).hexdigest()[:16] == report.get("文件摘要")
 
 
 def workbook_check(query):
@@ -103,14 +198,9 @@ def workbook_check(query):
     if ((count and not re.fullmatch(r"[1-9]\d{0,3}", count)) or
             (budget and not re.fullmatch(r"\d{1,10}(?:\.\d{1,2})?", budget)) or pictures not in ("", "配图")):
         raise InputError("格式：文件名.xlsx|数据行数|价格上限|配图")
-    path = locate(name)
-    with path.open("rb") as f:
-        data = f.read(24 * 1024**2 + 1)
-    if len(data) > 24 * 1024**2:
-        raise InputError("只支持不超过 24 MB 的工作簿。")
+    data, location = read_workbook(name)
     report = audit(data, int(count) if count else None, Decimal(budget) if budget else None, bool(pictures))
-    from ..windows_skills import home
-    report["位置"] = "应用工作簿目录" if path.parent == home() / "workbooks" else "桌面"
+    report["位置"] = location
     return report
 
 
@@ -146,6 +236,54 @@ def requirements(goal, updates=()):
             "reason": bool(re.search("理由|原因", text))}
 
 
+def repair_gap(criteria, query, report):
+    """Only additive changes to an identified workbook. Never suggest deleting excess rows."""
+    if (not criteria or not matches(criteria, query) or report.get("stale")
+            or not report.get("文件摘要") or (criteria["desktop"] and report.get("位置") != "桌面")):
+        return ""
+    rows = report.get("数据行")
+    if type(rows) is not int or rows < 0 or (criteria["rows"] and rows > criteria["rows"]):
+        return ""
+    issues = report.get("问题", [])
+    if len(issues) != report.get("问题总数") or any(
+            not re.fullmatch(r"没有数据行|应有\d+行，实际\d+行|第\d+行缺少嵌入图片", s) for s in issues):
+        return ""
+    gaps = []
+    if rows < criteria["rows"]:
+        gaps.append(f"已有{rows}行，还需补充{criteria['rows'] - rows}行")
+    if criteria["pictures"] and report.get("配图行", 0) < rows:
+        gaps.append("补齐缺失的行内图片")
+    if criteria["reason"] and rows and report.get("理由完整") is False:
+        gaps.append("补齐缺失的理由")
+    return "，".join(gaps)
+
+
+def pending_query(criteria, checks, goal, updates):
+    """Only inspect an explicit, unambiguous target or one previously checked."""
+    if not criteria or any(r.get("通过") is not True and not (updates and r.get("stale"))
+                           for r in checks.values()):
+        return ""
+    if any(not r.get("stale") and matches(criteria, q) for q, r in checks.items()):
+        return ""
+    names = {q.partition("|")[0].strip().casefold() for q in checks}
+    name = criteria["filename"]
+    if name:
+        mentions = "\n".join([goal, *updates])
+        if mentions.lower().count(".xlsx") != 1 or names - {name.casefold()}:
+            return ""
+        # A path supplied for a different folder must not become a desktop lookup.
+        if re.search(r'[/\\]' + re.escape(name), mentions, re.I):
+            return ""
+    elif len(names) == 1:
+        name = next(iter(checks)).partition("|")[0].strip()
+    path = PureWindowsPath(name)
+    if (not name or path.name != name or path.suffix.lower() != ".xlsx" or path.is_reserved()
+            or not name.isprintable() or any(c in name for c in ':*?"<>|')):
+        return ""
+    return "|".join([name, str(criteria["rows"] or ""), criteria["budget"],
+                     "配图" if criteria["pictures"] else ""]).rstrip("|")
+
+
 def matches(criteria, query):
     values = [s.strip() for s in query.split("|")]
     if len(values) > 4:
@@ -167,7 +305,8 @@ def describe(criteria):
         "桌面" if criteria["desktop"] else "",
         f"{criteria['rows']} 行" if criteria["rows"] else "",
         f"单价 ≤ {criteria['budget']} 元" if criteria["budget"] else "",
-        "逐行理由" if criteria["reason"] else "", "逐行配图" if criteria["pictures"] else ""]))
+        "逐行理由" if criteria["reason"] else "", "逐行配图" if criteria["pictures"] else "",
+        "首列标识唯一" if criteria.get("distinct") else "", "逐行网页来源" if criteria.get("sources") else ""]))
 
 
 def verify(criteria, checks, evidence):
@@ -182,27 +321,56 @@ def verify(criteria, checks, evidence):
             return "尚未核实文件保存在桌面"
         if criteria["rows"] and criteria["rows"] != report.get("数据行"):
             return "数据行数未核实"
+        if criteria.get("distinct"):
+            if report.get("标识缺失行") != []:
+                return "首列标识缺失或未核验，请填写名称或型号"
+            if report.get("重复标识行") != []:
+                return "首列标识重复或未核验，请检查行号：" + str(report.get("重复标识行"))
+        if criteria.get("sources"):
+            if report.get("有效来源行") != report.get("数据行"):
+                return "网页来源缺失或无效，请检查来源列：" + str(report.get("来源异常行", []))
+            if criteria["pictures"] and not evidence:
+                return "缺少可与来源逐行比对的网页截图采集记录"
         if criteria["pictures"] and (not report.get("配图行") or report["配图行"] != report.get("数据行")):
             return "逐行配图未核实"
         if criteria["reason"] and not report.get("理由完整"):
             return "未核实每行推荐理由"
+        if (criteria.get("distinct") and criteria["reason"] and report["数据行"] > 1
+                and report.get("不同理由数", 0) < 2):
+            return "各行理由完全相同，未核实每项的具体理由"
         if criteria["pictures"] and evidence:
-            by_hash = {item["sha256"]: item for item in evidence}
+            by_hash, variants = {}, {}
+            for item in evidence:
+                by_hash.setdefault(item["sha256"], []).append(item)
+                variants.setdefault(item.get("source"), set()).add(item["url_digest"])
             rows = report.get("逐行证据", [])
             if not rows or len(rows) != report.get("数据行") or len({r["行"] for r in rows}) != len(rows):
                 return "逐行图片证据不完整"
             for row in rows:
-                source = by_hash.get(row["sha256"])
-                if not source or not row["来源"] or row["来源"] != source["url_digest"]:
+                candidates = []
+                for item in by_hash.get(row["sha256"], []):
+                    public = item.get("source", "")
+                    if not row["来源"]:
+                        continue
+                    if row.get("采集摘要") and row["采集摘要"] != sha256(item["file"].encode()).hexdigest():
+                        continue
+                    if row["来源"] == item["url_digest"]:
+                        candidates.append(item)
+                    elif public and row["来源"] == sha256(public.encode()).hexdigest():
+                        if len(variants[public]) == 1 or row.get("采集摘要"):
+                            candidates.append(item)
+                if not candidates:
                     return f"第{row['行']}行图片与采集记录不匹配"
-                if criteria["budget"] and row.get("价格") not in source.get("prices", []):
+                if criteria["budget"] and not any(row.get("价格") in s.get("prices", []) for s in candidates):
                     return f"第{row['行']}行报价无法在采集的页面中核实"
         return ""
     return "缺少匹配的工作簿核验结果：" + describe(criteria) + "。请启用 Excel 交付核验并按原要求检查。"
 
 
 guidance = ("按用户指定的字段制作工作簿，保存后用 workbook_check 核验。"
-            "只有要求逐行配图时才插入图片。使用独立浏览器截图时插入原始 PNG 并在来源列填写完整网址。")
+            "要求不同条目时，首列填写可区分的名称或型号，不用序号代替。每项理由应有具体依据。"
+            "只有要求逐行配图时才插入图片。使用独立浏览器截图时插入原始 PNG，来源列填写采集记录提供的公开网址。"
+            "另加采集编号列，逐行填写截图文件名（含 .png，不含目录），用于区分同一公开网址的不同商品。")
 
 
 def replaces(criteria, previous, query):
@@ -212,6 +380,23 @@ def replaces(criteria, previous, query):
 
 def summary(report):
     return {k: v for k, v in report.items() if k != "逐行证据"}
+
+
+def receipt(checks):
+    """Show measured values only. Never include file paths or per-row evidence."""
+    rows = sum(report["数据行"] for report in checks.values())
+    images = sum(report["配图行"] for report in checks.values())
+    parts = [f"{len(checks)} 份工作簿", f"{rows} 行数据"]
+    if images:
+        parts.append(f"{images} 行含图")
+    locations = {report.get("位置") for report in checks.values()}
+    if len(locations) == 1 and locations <= {"应用工作簿目录", "桌面"}:
+        parts.append(locations.pop())
+    return " · ".join(parts)
+
+
+def capture_summary(record):
+    return {"candidate_prices": record.get("prices", [])[:12]}
 
 
 def observe(before, after):
