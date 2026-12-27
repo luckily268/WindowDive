@@ -1502,9 +1502,9 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
-                visible = self._resolved_target() == "windows" and visible_steps(goal)
+                visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
                 if self._resolved_target() == "windows":
-                    hints = desktop_guidance(goal)
+                    hints = plan.guidance() if plan else desktop_guidance(goal, visible=visible)
                     if hints:
                         fast_user_text += "\n" + hints
                 if plan:
@@ -2100,7 +2100,7 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
-                        if visible_steps(goal) and parse_bash_directive(decision.next_action_plan):
+                        if (plan.visible() if plan else visible_steps(goal)) and parse_bash_directive(decision.next_action_plan):
                             decision.next_action_plan = "继续使用可见桌面操作，先检查当前窗口，不运行后台命令。"
                             break
                         if recall_req and not archive:

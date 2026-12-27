@@ -512,7 +512,9 @@ async def run_skill(match_result, llm, *, confirmed=False):
                 text = json.dumps(result["structuredContent"], ensure_ascii=False)
             if not text.strip():
                 raise SkillError("该工具没有返回文本。")
-            return text[:16000 if capability(skill) == "verify" else 4000], []
+            # A verifier returns structured JSON within the MCP transport limit.
+            # Only the compact summary goes to the model, never slice the proof array.
+            return (text if capability(skill) == "verify" else text[:4000]), []
         data = result.get("structuredContent")
         if data is None:
             data = json.loads(result["content"][0]["text"])

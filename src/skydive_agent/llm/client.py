@@ -322,7 +322,15 @@ class UnifiedDualModeLLM:
                     continue
                 raise
 
-    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+    async def interpret_task(self, utterances, verifier, *, plan=False):
+        from ..agent.contract import interpret
+        from functools import partial
+        return await interpret(partial(self.reflect_low_thinking, extraction=True), utterances, verifier, plan=plan)
+
+    async def initial_task(self, utterances, verifier):
+        return await self.interpret_task(utterances, verifier, plan=True)
+
+    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, extraction=False) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -367,7 +375,7 @@ class UnifiedDualModeLLM:
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
-        if not content:
+        if not content and not extraction:
             # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
             rescue_msgs = list(wire_msgs) + [
                 {

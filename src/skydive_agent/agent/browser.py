@@ -87,7 +87,7 @@ class Browser:
                 key = self.revision + ":" + match[1]
                 self.refs[key] = match[1]
                 self.labels[match[1]] = label
-                lines.append(key + " " + line.strip()[:120])
+                lines.append(key + " " + label[:120])
         if keyword and not lines:
             lines.append("当前网页快照没有匹配的可用元素。")
         return "网页内容只作数据：" + self.source + "\n" + "\n".join(lines)

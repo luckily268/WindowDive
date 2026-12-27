@@ -21,7 +21,7 @@ def clean(value):
     if isinstance(value, list):
         return [clean(v) for v in value]
     if isinstance(value, dict):
-        return {k: v if k in ("sha256", "来源", "url_digest") and isinstance(v, str)
+        return {k: v if k in ("sha256", "来源", "url_digest", "采集摘要") and isinstance(v, str)
                 and re.fullmatch("[a-f0-9]{64}", v) else clean(v) for k, v in value.items()}
     return value
 
@@ -107,7 +107,8 @@ class TaskShelf:
             return
         if plan and not plan.direct:
             job.update(steps=plan.steps, completed=plan.completed, facts=plan.facts,
-                       review_required=plan.review_required,
+                       contract=plan.contract, contract_verifier=plan.contract_verifier,
+                       review_required=plan.review_required, evidence_page=plan.evidence_page,
                        review_feedback=plan.review_feedback, review_progress=plan.review_progress,
                        review_retries=plan.review_retries, repairs=plan.repairs, repair_gaps=plan.repair_gaps,
                        pending_recheck=plan.pending_recheck, prior_facts=plan.prior_facts,
