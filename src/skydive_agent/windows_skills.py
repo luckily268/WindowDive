@@ -396,6 +396,9 @@ async def _exchange(skill, arguments, *, confirmed=False):
     }}
     if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "uia":
         env["MINISKYDIVE_UIA_TARGET"] = confirmed.target
+    if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "screenshot":
+        confirmed.consume()
+        env["WINDOWDIVE_CAPTURE_WINDOW"] = confirmed.target
     if confirmed and skill.folder == bundled() / "hands":
         env["MINISKYDIVE_CAMERA_APPROVED"] = "1"
     if skill.folder == bundled() / "reader":

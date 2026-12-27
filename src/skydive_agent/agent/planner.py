@@ -71,7 +71,7 @@ def visible_steps(text):
     return bool(re.search(r"每一?步.{0,35}(展示|显示|可见|看到|看得见)|全程可见|展示.{0,8}(过程|每一步)|show every step", text, re.I))
 
 
-def desktop_guidance(text, *, visible=None, infer_capture=True):
+def desktop_guidance(text, *, visible=None, infer_capture=True, desktop_capture=None):
     rules = []
     if re.search(r"微信|聊天框|发消息|发送消息|发给|wechat", text, re.I):
         rules.append("在当前可见窗口用鼠标和键盘操作。发送前核对会话对象和消息正文，"
@@ -80,8 +80,9 @@ def desktop_guidance(text, *, visible=None, infer_capture=True):
         visible = visible_steps(text)
     if visible:
         rules.append("全程在前台可见窗口操作，每轮只输出一个界面操作，逐步点击、输入、滚动，每次界面变化后先看新画面。禁止后台脚本、隐藏浏览器和静默写文件。")
-    if infer_capture and re.search(r"截图|截屏|截取|screenshot", text, re.I):
-        rules.append("当前可见内容用已启用的 screenshot 工具截图；不可用时提示用户直接说「全屏截图」。"
+    if desktop_capture or (infer_capture and re.search(r"截图|截屏|截取|screenshot", text, re.I)):
+        fallback = "窗口截图" if desktop_capture == "window" else "全屏截图"
+        rules.append(f"当前可见内容用已启用的 screenshot 工具截图；不可用时提示用户直接说「{fallback}」。"
                      "不要打开系统截图工具、模拟截图快捷键或点击、拖选来截屏。"
                      "只有明确要求网页整页时才用 Edge 等浏览器的整页截图功能，不要用桌面截图替代。"
                      "模型观察帧不是交付物。按要求复制粘贴或另存，在目标处核验真实图片，禁止重复截图冒充不同页面。")
@@ -119,6 +120,7 @@ class Plan:
         self.check_tool = None
         self.criteria = {}
         self.evidence = []
+        self.desktop_receipt = None
         self.evidence_page = 0
         self.capture_root = None
         self.planner_fallbacks = 0
@@ -169,7 +171,8 @@ class Plan:
         if self.contract is None:
             return desktop_guidance(text)
         # Only active requirements may trigger procedural hints after an amendment.
-        rules = desktop_guidance(text, visible=self.visible(), infer_capture=False)
+        rules = desktop_guidance(text, visible=self.visible(), infer_capture=False,
+                                 desktop_capture=self.contract.get("desktop_capture"))
         return rules + "\n当前验收要求（已合并用户补充，以最新要求为准）：" + "；".join(self.contract["acceptance"])
 
     async def resolve_contract(self, runtime, verifier):
@@ -232,7 +235,8 @@ class Plan:
         self.contract_verifier = job.get("contract_verifier")
         for attr in ("steps", "completed", "facts", "updates", "results", "calls", "checks", "evidence",
                      "control_scan_done", "controls_unavailable", "review_feedback", "review_progress",
-                     "review_retries", "repairs", "repair_gaps", "pending_recheck", "prior_facts", "evidence_page"):
+                     "review_retries", "repairs", "repair_gaps", "pending_recheck", "prior_facts", "evidence_page",
+                     "desktop_receipt"):
             setattr(self, attr, job.get(attr, getattr(self, attr)))
         self.resume_recheck = bool(self.pending_recheck)
         self.bind_verifier(self.verifier)
@@ -354,6 +358,11 @@ class Plan:
         return self.verifier.verify(self.criteria, self.checks, self.evidence) if self.verifier else ""
 
     def final_check(self):
+        target = (self.contract or {}).get("desktop_capture")
+        if target:
+            from ..native_capture import verify_receipt
+            if not verify_receipt(self.desktop_receipt, target):
+                return "未找到与要求一致的原生截图，或截图文件已变化，请核对桌面文件。"
         issue = self.failed_check()
         if issue or not self.checks:
             return issue
@@ -468,7 +477,15 @@ class Plan:
                 return skills.ControlApproval(preview["target"])
             return False
         spec = item.manifest
-        details = {"screenshot": "将指定屏幕或窗口的可见像素保存到桌面 PNG，可能包含其他窗口；返回文件名和尺寸",
+        capture_window = item.folder == skills.bundled() / "screenshot" and query.strip() == "窗口"
+        if capture_window:
+            from ..native_capture import window_target
+            from ..desktop_skills import InputError
+            try:
+                target = await asyncio.to_thread(window_target)
+            except InputError as exc:
+                raise skills.SkillError(str(exc)) from exc
+        details = {"screenshot": "将指定屏幕或窗口的原图保存到桌面 PNG，不打码，可能包含其他窗口。需要遮挡隐私请拒绝并使用「隐私截图」。仅返回文件名和尺寸",
                    "browser_view": "只读当前浏览器可见网页的控件名称和位置，不读取输入框值",
                    "playwright": "独立 Chrome，可联网或点击。截图保存到本机任务目录",
                    "workbook_check": "只读指定工作簿，返回行数、配图数量、文件摘要与问题行号",
@@ -482,7 +499,10 @@ class Plan:
             prompt += "\n工具结果会提供给当前模型。"
         if spec.screen:
             prompt += "\n传入主屏截图"
-        return await self.confirm(runtime, prompt)
+        approved = await self.confirm(runtime, prompt)
+        if capture_window and approved:
+            return skills.ControlApproval(target)
+        return approved
 
     async def confirm(self, runtime, prompt):
         code = "".join(secrets.choice("123456789") for _ in range(3))
@@ -564,11 +584,14 @@ class Plan:
         native = not self.controls_unavailable and control_request(preference)
         page = not self.controls_unavailable and not self.control_scan_done and page_controls_requested(preference)
         bundled = skills.bundled()
+        capture = bundled / "screenshot"
+        capture_target = {"window": "窗口", "primary": "主屏"}.get((self.contract or {}).get("desktop_capture"))
         catalog = [s for s in catalog if (native or s.folder != bundled / "uia")
+                   and (capture_target or s.folder != capture)
                    and (page or s.folder != bundled / "browser_view")]
         if self.visible():
             catalog = [s for s in catalog if skills.capability(s) in ("observe", "verify")
-                       or s.folder == bundled / "playwright"]
+                       or s.folder in (bundled / "playwright", capture)]
         tools = [{"number": i, "name": s.manifest.name, "tool": s.manifest.tool, "role": skills.capability(s),
                   "description": s.manifest.description, "examples": s.manifest.prefixes,
                   "accepts_query": "$input" in s.manifest.arguments.values(), "screen": s.manifest.screen}
@@ -751,6 +774,10 @@ class Plan:
                 return
             await runtime._resume_event.wait()
             query = proposal.query
+            if item.folder == capture and query.strip() != capture_target:
+                self.denied = True
+                await self.show(runtime, "截图范围与用户要求不一致，已暂停")
+                return
             if item == ui and query.strip() == "查看":
                 return
             if item.folder == bundled / "browser_view":
@@ -835,6 +862,10 @@ class Plan:
                         text, notes = await skills.run_skill((item, staged), runtime.llm, confirmed=approval)
                 else:
                     text, notes = await skills.run_skill((item, query), runtime.llm, confirmed=approval)
+                    if item.folder == capture:
+                        from ..native_capture import capture_receipt
+                        self.desktop_receipt = await asyncio.to_thread(
+                            capture_receipt, text, self.contract["desktop_capture"])
                 if not reading and skills.capability(item) == "act":
                     self.changed_desktop = True
                     planning_frame = None

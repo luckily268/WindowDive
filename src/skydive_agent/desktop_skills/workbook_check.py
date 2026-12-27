@@ -21,7 +21,8 @@ constraint_prompt = (
     'maximum unit price, empty if absent. pictures means an embedded picture per row. desktop means '
     'save to Desktop. reason means reasons required per row. distinct means different entities (e.g. '
     'several products); put the identifying name or model in the first column. sources means web sources '
-    'required or online research with corresponding screenshots. For other tasks return null.'
+    'required or explicitly requested online research with corresponding screenshots. Pictures alone '
+    'do not require source URLs. For other tasks return null.'
 )
 
 

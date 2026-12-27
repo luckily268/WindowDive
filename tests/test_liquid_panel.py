@@ -213,7 +213,9 @@ def test_right_click_raises_menu_over_topmost_window(tmp_path, monkeypatch, tk_h
             blocker, front_window(), cover.winfo_geometry(), cover.winfo_ismapped(), x, y)
         view.canvas.event_generate("<Button-3>", x=20, y=20)
         host = view.liquid
-        assert host and wait_for(menu_on_top, 15)
+        assert host and wait_for(menu_on_top, 15), (
+            view.anchor, (x, y), front_window(), blocker, host and host.ready,
+            host and host.process.poll(), view.tab, view.liquid is host)
         # A second right click raises the same panel without switching tabs.
         view.layout("设置")
         assert user.SetWindowPos(blocker, -1, x-120, y-85, 240, 170, 0x40)

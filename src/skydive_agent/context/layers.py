@@ -25,6 +25,15 @@ def terms(text):
 
 
 def desktop_snapshot():
+    # Missing foreground metadata must not drop a video frame or a voice turn.
+    # An empty sample cannot resolve a pointer against a stale window.
+    try:
+        return _read_desktop()
+    except (AttributeError, OSError):
+        return {}
+
+
+def _read_desktop():
     import ctypes
     from ..actions.windows_executor import get_windows_primary_bounds
     # Avoid titles, which can contain document text.
@@ -35,7 +44,8 @@ def desktop_snapshot():
     name = ctypes.create_unicode_buffer(64)
     user32.GetForegroundWindow.restype = wintypes.HWND
     hwnd = user32.GetForegroundWindow()
-    user32.GetClassNameW(wintypes.HWND(hwnd), name, len(name))
+    if not hwnd or not user32.GetClassNameW(wintypes.HWND(hwnd), name, len(name)):
+        return {}
     return {"window": f"{name.value} #{hwnd}" if hwnd else "",
             "size": [width, height],
             "cursor": [point.x, point.y] if user32.GetCursorPos(ctypes.byref(point)) else None}

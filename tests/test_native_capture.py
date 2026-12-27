@@ -303,6 +303,15 @@ def test_planner_skill_requires_approval_and_rejects_arbitrary_destination(tmp_p
         asyncio.run(skills.run_skill(skills.match('/screenshot /tmp/arbitrary.png'), None, confirmed=True))
 
 
+def test_changed_window_after_confirmation_never_captures(monkeypatch):
+    grab = Mock()
+    monkeypatch.setattr(cap.win, "capture_windows_image", grab)
+    monkeypatch.setattr(cap, "_window_bounds", lambda: (82, (0, 0, 30, 20)))
+    with pytest.raises(InputError, match="授权后"):
+        cap.capture("window", expected_window="81")
+    grab.assert_not_called()
+
+
 def test_private_capture_only_delivers_masked_pixels(tmp_path, monkeypatch):
     monkeypatch.setattr(cap, 'desktop', lambda: tmp_path)
     monkeypatch.setattr(cap.win, 'capture_windows_image', lambda: Image.new('RGB', (100, 50), 'white'))

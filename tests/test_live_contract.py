@@ -19,6 +19,14 @@ def sheet(rows=0, budget="", **changes):
 
 GOAL = "帮我去网上搜索五款5000元以内的适合大学生的电脑，汇总到桌面的Excel表格，并填入价格、理由、以及对应界面截图等，我需要你每一步点击、滑动、操作都在电脑上展示出来"
 FULL = sheet(5, "5000", desktop=True, pictures=True, reason=True, distinct=True, sources=True)
+CAPTURES = [
+    ("当前窗口", ["先打开记事本，再截一下当前窗口保存到桌面"], False, None, "window"),
+    ("主屏", ["等页面打开后把主屏幕截图存到桌面，全程展示操作"], True, None, "primary"),
+    ("取消截图", ["保存一张主屏截图", "算了，不要截图了，只告诉我几点"], False, None, None),
+    ("整页", ["保存整个网页的长截图，包括滚动条下方"], False, None, None),
+    ("隐私", ["截一下当前窗口，打码后保存"], False, None, None),
+    ("观察", ["看看当前窗口写了什么，只读给我听"], False, None, None),
+]
 CASES = [
     ("原始请求", [GOAL], True, FULL),
     ("预算改口", [GOAL, "预算改成4000元，不需要理由，不需要截图，保留网页来源"], True,
@@ -65,20 +73,20 @@ def test_live_contract(tmp_path):
     assert key.strip()
     cfg = LLMConfig(base_url="https://api.deepseek.com", model=os.environ["DEEPSEEK_MODEL"], api_key_value=key)
     out = Path(os.environ.get("WINDOWDIVE_REPORT", tmp_path / "results.jsonl"))
-    cases = CHALLENGES if os.getenv("WINDOWDIVE_CHALLENGES_ONLY") == "1" else CASES + CHALLENGES
+    cases = CHALLENGES if os.getenv("WINDOWDIVE_CHALLENGES_ONLY") == "1" else CASES + CHALLENGES + CAPTURES
 
     async def run():
         gate = asyncio.Semaphore(3)
         async def evaluate(case):
-            name, turns, visible, artifact = case
-            expected = dict(visible=visible, artifact=artifact)
+            name, turns, visible, artifact, *target = case
+            expected = dict(visible=visible, artifact=artifact, desktop_capture=target[0] if target else None)
             async with gate:
                 client = UnifiedDualModeLLM(cfg)
                 start = time.monotonic()
                 row = dict(name=name, turns=turns, expected=expected, model=cfg.model)
                 try:
                     actual = await client.interpret_task(turns, workbook_check)
-                    row.update(actual=actual, match=all(actual[k] == v for k, v in expected.items()))
+                    row.update(actual=actual, match=all(actual.get(k) == v for k, v in expected.items()))
                 except Exception as exc:
                     row.update(error=type(exc).__name__, match=False)
                     if getattr(exc, "response", None) is not None:

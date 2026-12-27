@@ -64,6 +64,13 @@ class TaskShelf:
                        for k, v in job.items() if k != "evidence"}
             if "evidence" in job:
                 payload["evidence"] = clean_captures(job["evidence"])
+            receipt = job.get("desktop_receipt")
+            if isinstance(receipt, dict):
+                from ..native_capture import CAPTURE_FILE
+                # Preserve only the generated PNG basename, never arbitrary tool text.
+                name = receipt.get("file")
+                if isinstance(name, str) and re.fullmatch(CAPTURE_FILE, name):
+                    payload["desktop_receipt"]["file"] = name
             self.db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?)",
                             (job["id"], time.time(), json.dumps(payload, ensure_ascii=False)))
 
@@ -108,6 +115,7 @@ class TaskShelf:
         if plan and not plan.direct:
             job.update(steps=plan.steps, completed=plan.completed, facts=plan.facts,
                        contract=plan.contract, contract_verifier=plan.contract_verifier,
+                       desktop_receipt=plan.desktop_receipt,
                        review_required=plan.review_required, evidence_page=plan.evidence_page,
                        review_feedback=plan.review_feedback, review_progress=plan.review_progress,
                        review_retries=plan.review_retries, repairs=plan.repairs, repair_gaps=plan.repair_gaps,

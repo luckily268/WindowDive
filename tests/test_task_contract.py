@@ -134,6 +134,57 @@ def test_visible_catalog_and_approval(tmp_path, monkeypatch, approve):
     assert rt._task_browser.run.await_count == int(approve)
 
 
+@pytest.mark.parametrize("query,approve", [("窗口", True), ("窗口", False), ("主屏", True)])
+def test_native_capture_scope_and_receipt(tmp_path, monkeypatch, query, approve):
+    from PIL import Image
+    from skydive_agent import native_capture
+    monkeypatch.setattr(native_capture, "desktop", lambda: tmp_path)
+    monkeypatch.setattr(native_capture, "window_target", lambda: "123")
+    rt = setup_runtime(monkeypatch, tmp_path, [
+        response(visible=True, acceptance=["保存窗口截图"], artifact=None, desktop_capture="window"),
+        response(steps=["保存"], completed=0, tool=1, query=query),
+        response(steps=["核验"], completed=0),
+    ], ("screenshot", "clipboard"))
+    plan = Plan("全程展示操作，然后把窗口截图保存到桌面")
+    plan.confirm = AsyncMock(return_value=approve)
+    async def save(item, llm, *, confirmed):
+        assert confirmed.target == "123" and item[0].manifest.tool == "screenshot" and item[1] == "窗口"
+        return native_capture.deliver(Image.new("RGB", (40, 30))), []
+    monkeypatch.setattr(skills, "run_skill", save)
+    asyncio.run(plan.advance(rt))
+    assert "窗口截图" in plan.guidance() and "全屏截图" not in plan.guidance()
+    assert plan.confirm.await_count == int(query == "窗口")
+    if query != "窗口" or not approve:
+        assert plan.denied and plan.final_check() and not list(tmp_path.glob("*.png"))
+        return
+    assert not plan.denied and plan.desktop_receipt and not plan.final_check()
+    resumed = Plan(plan.goal)
+    shelf = TaskShelf(tmp_path / "capture.db")
+    try:
+        shelf.make(plan.goal, "auto")
+        shelf.snapshot(plan, None)
+        shelf.finish(False, "暂停")
+        resumed.restore(shelf.available()[0])
+    finally:
+        shelf.close()
+    assert not resumed.final_check()
+    path, = tmp_path.glob("*.png")
+    Image.new("RGB", (40, 30), "red").save(path)
+    assert resumed.final_check()
+
+
+def test_cancelled_capture_is_not_offered(tmp_path, monkeypatch):
+    rt = setup_runtime(monkeypatch, tmp_path, [
+        response(visible=False, acceptance=["只看"], artifact=None),
+        response(steps=["查看"], completed=0)], ("screenshot",))
+    plan = Plan("截一下主屏")
+    plan.supplement("不用截图了，只看")
+    asyncio.run(plan.advance(rt))
+    prompt = rt.llm.reflect_low_thinking.await_args_list[1].args[0][1]["content"]
+    assert json.loads(prompt.split("\nMCP: ")[1]) == []
+    assert "screenshot" not in plan.guidance() and not plan.final_check()
+
+
 @pytest.mark.parametrize("names,reasons,links,expected", [
     (["A", "Ａ "], ["轻", "快"], ["https://a.org", "https://b.org"], "重复"),
     (["A", "B"], ["轻", "快"], ["https://a.org", None], "来源"),
