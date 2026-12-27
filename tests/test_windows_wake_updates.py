@@ -158,6 +158,9 @@ def test_check_stable_release(monkeypatch, tag, expected):
     response = io.BytesIO(json.dumps({"tag_name": tag}).encode())
     monkeypatch.setattr(updates.urllib.request, "urlopen", Mock(return_value=response))
     assert updates.check_release() == expected
+    assert updates.urllib.request.urlopen.call_args.args[0].full_url == (
+        "https://api.github.com/repos/luckily268/WindowDive/releases/latest"
+    )
 
 
 def test_update_rate_limit_and_untrusted_redirect(monkeypatch):

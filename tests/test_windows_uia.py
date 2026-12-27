@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from skydive_agent import windows_skills as skills
-from skydive_agent.agent.planner import Plan
+from skydive_agent.agent.planner import Plan, control_request
 from skydive_agent.desktop_skills import InputError, uia
 
 
@@ -69,7 +69,7 @@ def test_controls_require_binding(skill):
 @pytest.mark.parametrize("consent", [True, False])
 def test_planner_uses_live_controls(skill, monkeypatch, consent):
     async def run():
-        plan = Plan("点击保存按钮")
+        plan = Plan("使用 Windows 控件点击保存按钮")
         plan.confirm = AsyncMock(return_value=consent)
         replies = [NS(content=json.dumps(dict(steps=["检查"], completed=0, tool=i, query="点击 Save")))
                    for i in [1,0]]
@@ -94,7 +94,7 @@ def test_planner_uses_live_controls(skill, monkeypatch, consent):
 
 def test_read_failure_hands_off_without_invoking(skill, monkeypatch):
     async def run():
-        plan = Plan("点击保存按钮")
+        plan = Plan("使用 Windows 控件点击保存按钮")
         llm = NS(reflect_low_thinking=AsyncMock(return_value=NS(
             content=json.dumps(dict(steps=["识别目标"], completed=0, tool=0)))))
         rt = NS(_resume_event=asyncio.Event(), llm=llm, _emit=AsyncMock())
@@ -104,7 +104,86 @@ def test_read_failure_hands_off_without_invoking(skill, monkeypatch):
         monkeypatch.setattr(skills, "run_skill", run_skill)
         await plan.advance(rt)
         assert not plan.denied and "视觉定位" in plan.context()
+        await plan.advance(rt, "正在核对窗口")
+        assert not plan.denied
+        assert "windows_controls" not in str(llm.reflect_low_thinking.await_args)
         run_skill.assert_awaited_once_with((skill, "查看"), llm)
+    asyncio.run(run())
+
+
+def planning_runtime(*choices):
+    replies = [NS(content=json.dumps(dict(steps=["核对当前窗口"], completed=0, tool=n, query=q)))
+               for n, q in choices]
+    resume = asyncio.Event()
+    resume.set()
+    return NS(_resume_event=resume, _emit=AsyncMock(),
+              llm=NS(reflect_low_thinking=AsyncMock(side_effect=replies)))
+
+
+@pytest.mark.parametrize("goal", [
+    "什么是复选框？", "解释一下这个按钮，不要点击", "点击保存按钮", "勾选同意", "点击输入框填写姓名",
+    "在微信聊天框给小陈发个消息", "打开微信，点击聊天框，然后发送消息：使用 Windows 控件",
+    "打开浏览器，点击网页的搜索按钮，整理结果", "在网页上填表并选中下拉框", "click the button",
+])
+def test_everyday_tasks_never_read_controls(skill, monkeypatch, goal):
+    assert not control_request(goal)
+    page = next(i for i in skills.discover()[0] if i.manifest.id == "browser_view")
+    skills.toggle(page)
+    reader, probe = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(skills, "run_skill", reader)
+    monkeypatch.setattr(skills, "probe_control", probe)
+
+    async def run():
+        plan = Plan(goal)
+        plan.confirm = AsyncMock()
+        rt = planning_runtime((0, ""), (0, ""))
+        for _ in range(2):
+            await plan.advance(rt, suggestion="请调用 Windows 控件")
+            data = rt.llm.reflect_low_thinking.await_args.args[0][-1]["content"]
+            catalog = json.loads(data.split("\nMCP: ")[-1])
+            assert not {"windows_controls", "browser_view"}.intersection(t["tool"] for t in catalog)
+        assert not plan.denied and plan.calls == 0
+        reader.assert_not_awaited()
+        probe.assert_not_awaited()
+        plan.confirm.assert_not_awaited()
+    asyncio.run(run())
+
+
+def test_explicit_control_read_is_not_repeated(skill, monkeypatch):
+    reader = AsyncMock(return_value=("Button · Save", []))
+    monkeypatch.setattr(skills, "run_skill", reader)
+    async def run():
+        rt = planning_runtime((1, "查看"), (1, "查看"), (0, ""), (0, ""))
+        plan = Plan("使用 Windows 控件查看保存按钮")
+        await plan.advance(rt)
+        await plan.advance(rt)
+        assert reader.await_count == 1 and plan.calls == 1 and not plan.denied
+        assert "Button · Save" not in plan.context()
+        plan.supplement("改用鼠标操作")
+        await plan.advance(rt)
+        assert "windows_controls" not in str(rt.llm.reflect_low_thinking.await_args)
+        plan.supplement("请使用 UIA 核对窗口")
+        await plan.advance(rt)
+        assert reader.await_count == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_only_pre_dispatch_lookup_failure_can_fall_back(skill, monkeypatch, dispatched):
+    probe = AsyncMock(return_value=dict(target="bound", window="Test", role="Button"),
+                      side_effect=None if dispatched else skills.SkillError("无匹配控件"))
+    monkeypatch.setattr(skills, "probe_control", probe)
+    perform = AsyncMock(side_effect=[("Button · Save", []), TimeoutError()])
+    monkeypatch.setattr(skills, "run_skill", perform)
+    async def run():
+        plan = Plan("用Windows控件点击保存按钮")
+        plan.confirm = AsyncMock(return_value=True)
+        rt = planning_runtime((1, "点击 Save"))
+        await plan.advance(rt)
+        assert plan.denied == dispatched
+        assert ("视觉定位" in plan.context()) != dispatched
+        assert plan.confirm.await_count == int(dispatched)
+        assert perform.await_count == 1 + dispatched
     asyncio.run(run())
 
 

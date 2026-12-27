@@ -656,9 +656,12 @@ class Companion:
     def open_panel(self):
         if not self.tab:
             self.layout("对话")
+        elif self.liquid:
+            self.liquid.bring_to_front()
         if self.liquid:
             return
         self.root.deiconify()
+        self.root.attributes("-topmost", True)
         self.root.lift()
 
     def check_updates(self):
@@ -905,15 +908,28 @@ class Companion:
         else:
             self.choose("page", "外观" if self.page == "面板" else "首页")
 
+    def can_amend(self):
+        active = self.chat.active
+        task = self.plan.get("task_id")
+        return bool(active and task and (not active.task or active.task == str(task))
+                    and self.task_control and not self.preview and not self.plan.get("code")
+                    and self.plan.get("amendable", True))
+
     def submit(self, _event=None):
         text = self.entry.get().strip()
-        if self.tab == "任务" and self.chat.active and self.plan and text:
-            if self.task_control and self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]}):
+        if self.tab == "任务" and self.chat.active and text:
+            if self.can_amend() and self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]}):
                 self.entry.delete(0, "end")
             return
         if text and self.chat.active and self.task_control and not self.preview:
-            if self.task_control("input.text.append", {"text": text}):
+            if len(self.queued_tasks) >= 32 and text.strip(" 。！") not in ("暂停并保存", "保存进度", "保存并暂停"):
+                self.chat.notice = "队列已满，请先完成或移除任务。文字已保留。"
+            elif self.task_control("input.text.append", {"text": text}):
                 self.entry.delete(0, "end")
+                self.chat.notice = ""
+            else:
+                self.chat.notice = "发送失败，文字已保留，请检查连接。"
+            self.draw()
             return
         if not text or self.chat.active:
             return
@@ -927,6 +943,7 @@ class Companion:
             if not self.preview and self.task_control and text.startswith(("继续","恢复","已核对","插队","排队","加入队列")):
                 self.entry.delete(0, "end")
                 return
+            self.plan = {}
             self.chat.begin(text)
             self.pet.begin()
             self.entry.delete(0, "end")
@@ -979,6 +996,10 @@ class Companion:
                     self.bubbles.update("say", notice, time.monotonic())
             self.draw()
             return
+        if kind == "task.plan":
+            active = self.chat.active
+            if not active or (active.task and active.task != str(value.get("task_id"))):
+                return  # Late events must not replace a newer task or reopen an old approval.
         if self.native and kind == "task.outcome" and self.bubbles.current == str(value["task_id"]):
             self.hud.finish(value.get("outcome", "error"))
         if self.native and kind == "error" and value != "audio" and self.chat.active:
@@ -986,12 +1007,16 @@ class Companion:
         if not self.preview and not (kind == "error" and value == "audio") and not (self.native and kind == "task.plan"):
             event = "offline" if kind == "status" and value == "Offline" else kind
             self.bubbles.update(event, TASK_ERRORS.get(value, "") if kind == "error" else value, time.monotonic())
-        if kind == "error" and value != "audio" and self.plan and self.chat.active:
-            self.plan["status"] = TASK_ERRORS.get(value, "执行异常，任务已停止")
+        if self.plan and ((kind == "error" and value != "audio" and self.chat.active)
+                          or (kind == "status" and value == "Offline" and self.chat.active)):
+            self.plan.pop("code", None)
+            self.plan.pop("permission", None)
+            self.plan["status"] = ("连接已断开，请重连后检查任务" if kind == "status" else
+                                   TASK_ERRORS.get(value, "执行异常，任务已停止"))
         if kind == "say.preview":
             return
         if kind == "task.plan":
-            self.plan = value
+            self.plan = dict(value)
             if value.get("code"):
                 self.layout("任务")
                 if not self.liquid:
@@ -1004,13 +1029,18 @@ class Companion:
             self.plan = {}
         if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             self.plan.pop("code", None)
-            if value.get("outcome") == "paused" and value.get("reason"):
-                self.plan["status"] = value["reason"]
-            if value.get("outcome") not in ("completed", "paused"):
-                if value.get("outcome") == "max_steps":
-                    self.plan["status"] = value.get("reason") or "已达到步数上限"
-                elif value.get("outcome") != "error":
-                    self.plan["status"] = "已停止"
+            self.plan.pop("permission", None)
+            outcome, reason = value.get("outcome"), value.get("reason")
+            if outcome == "completed":
+                self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
+            elif outcome in ("paused", "max_steps", "error"):
+                fallback = {"paused": "已暂停", "max_steps": "已达到步数上限", "error": "执行失败"}
+                if reason and reason != outcome:
+                    self.plan["status"] = reason
+                elif self.chat.active or outcome != "error":
+                    self.plan["status"] = fallback[outcome]
+            else:
+                self.plan["status"] = "已停止"
         if kind == "pet_action":
             self.pet.start(value)
             return
@@ -1315,7 +1345,7 @@ class Companion:
             if name == self.tab:
                 self.box(x + 6, 89, 32, 3, AQUA, 1)
         if busy and self.tab != "对话":
-            if self.tab == "任务" and self.task_control and self.plan.get("steps") and not self.plan.get("code"):
+            if self.tab == "任务" and self.can_amend() and self.plan.get("steps"):
                 self.button(238, 56, 45, 29, "暂存", lambda: self.task_control(
                     "task.checkpoint", {"task_id": self.plan["task_id"]}), AQUA)
             self.button(286, 56, 66, 29, "停止", self.stop, RED, "#402836")
@@ -1329,14 +1359,14 @@ class Companion:
             self.body.place(x=p(20), y=p(108), width=p(328), height=p(self.h-198))
             self.fill_body()
             self.entry.place_forget()
-            if not self.classic and busy and self.task_control and self.plan.get("steps") and not self.plan.get("code"):
+            if not self.classic and self.can_amend() and self.plan.get("steps"):
                 self.button(285, self.h-90, 65, 27, "暂存", lambda: self.task_control(
                     "task.checkpoint", {"task_id": self.plan["task_id"]}), AQUA)
             if busy and self.plan.get("code"):
                 self.text(19, self.h-73, "语音说「授权 " + " ".join(self.plan["code"]) + "」或「拒绝」", AQUA, 13)
                 self.button(18, self.h-52, 155, 34, "拒绝", lambda: self.reply_permission(False), RED)
                 self.button(184, self.h-52, 166, 34, "仅允许本次", lambda: self.reply_permission(True), BG, AQUA)
-            elif busy and self.plan.get("steps"):
+            elif self.can_amend() and self.plan.get("steps"):
                 self.text(19, self.h-76, "补充要求后将重新核对已有结果", MUTED, 12)
                 self.box(15, self.h-56, 338, 42, CARD, 13, EDGE)
                 self.entry.place(x=p(25), y=p(self.h-49), width=p(218), height=p(28))
@@ -1863,7 +1893,8 @@ class Companion:
     @staticmethod
     def open_repository():
         import webbrowser
-        webbrowser.open("https://github.com/luckily268/MiniSkydive")
+        from skydive_agent.windows_updates import REPO
+        webbrowser.open(f"https://github.com/{REPO}")
 
     def menu_option(self, key, value):
         if self.save_menu and not self.save_menu({key: value}):

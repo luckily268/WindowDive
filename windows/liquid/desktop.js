@@ -8,9 +8,30 @@
  const voices = ['deepseek','openai_realtime','gemini_live']
  const skins = ['orb','black','ragdoll','orange-tabby','calico','tuxedo','siamese','dafeiyu']
  const keyboard = ['65','98','108','macbook']
- const message = $('#msg'), log = $('#log'), task = $('#tasks')
+ const log = $('#log'), task = $('#tasks'), form = $('form')
+ const message=el('textarea')
+ message.id='msg'
+ message.rows=1
+ message.autocomplete='off'
+ message.setAttribute('aria-label','输入要求，Enter 发送，Shift + Enter 换行')
+ $('#msg').replaceWith(message)
+ function fitMessage(){
+   message.style.height='auto'
+   message.style.height=Math.min(112,message.scrollHeight)+'px'
+ }
+ message.oninput=fitMessage
+ message.onkeydown=e=>{
+   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){
+     e.preventDefault()
+     if(!e.repeat)form.requestSubmit()
+   }
+ }
  const notice = el('button'); notice.id='notice'
- $('form').before(notice)
+ const toolbar=el('div','task-shortcuts')
+ const quick=btn('补充当前任务',()=>amend(message,current.plan.task_id),'pill')
+ quick.id='amend-current'
+ toolbar.append(notice,quick)
+ form.before(toolbar)
  const more = btn('',menu,'')
  more.title='历史与账户'; more.append(svg('list')); more.type='button'
  $('#mic').before(more)
@@ -25,7 +46,7 @@
  let files=[],reading=false
  function showFiles(){
    tray.replaceChildren()
-   attach.disabled=reading
+   updateButtons()
    if(reading)tray.append(el('small','','正在读取附件…'))
    if(files.length)tray.append(el('small','','发送后交给当前模型分析 · 点击文件移除'))
    files.forEach((name,i)=>{
@@ -34,35 +55,62 @@
    })
  }
  const originalShow=show, originalChoose=choose, originalRefresh=refresh, originalOpen=openPage
- let current, first=true, lastTurn='', pending=''
+ let current, first=true, lastTurn='', pending=null
+ function updateButtons(){
+   const busy=!!current?.busy
+   const blocked=reading||!!pending
+   attach.disabled=blocked
+   quick.hidden=!current?.plan.amendable||!!files.length||reading
+   quick.disabled=blocked
+   $('#send').disabled=blocked
+   $('#send').title=busy?'加入下一项任务':'发送 · Enter，换行 · Shift + Enter'
+   $('#send').setAttribute('aria-label',$('#send').title)
+   message.placeholder=busy?'Enter 排队，点上方按钮补充当前任务':'输入要求，Shift + Enter 换行'
+   if(busy&&quick.hidden)message.placeholder='输入下一项任务…'
+ }
+ function amend(field,id){
+   if(pending)return
+   const value=field.value
+   if(!value.trim()){field.focus();return notify('先输入要补充的要求')}
+   if(value.length>16000)return notify('请将要求缩短至 16000 字以内')
+   pending={kind:'amended',field,value}
+   updateButtons()
+   post('amend',value,{task:id})
+ }
  const activeTab=()=>all('section').findIndex(s=>!s.hidden)
  const setConfig=values=>post('save',values)
  function nav(i){
    originalShow(i)
    post('tab',tabs[i])
-   if(i===0) message.focus()
+   if(i===0){fitMessage();message.focus()}
  }
  all('nav button').forEach((b,i)=>b.onclick=()=>nav(i))
  $('#drag').onpointerdown=e=>{if(!e.target.closest('button')&&e.button===0)bridge.postMessage('drag')}
- $('#fold').onclick=()=>post('fold',message.value)
+ function foldPanel(){
+   if(pending){pending.fold=true;return}
+   post('fold',message.value)
+ }
+ $('#fold').onclick=foldPanel
  document.onkeydown=e=>{
    if(e.key!=='Escape'||pop.open||e.isComposing)return
    if(current.busy)post('stop')
    else if(activeTab()===2&&page>=0)rootSettings()
-   else post('fold',message.value)
+   else foldPanel()
  }
  $('#provider').onclick=()=>{nav(2);openPage(0)}
  $('#voice').onclick=$('#mic').onclick=()=>post('voice')
- $('#reset').onclick=()=>{if(current.busy)post('stop');else{message.value='';post('reset')}}
+ $('#reset').onclick=()=>{if(current.busy)post('stop');else if(!pending){message.value='';fitMessage();post('reset')}}
  const prompts=['框选翻译第一段','整理下载文件夹，先列出计划','总结当前网页的主要内容']
- all('#ideas button').forEach((b,i)=>b.onclick=()=>{message.value+=(message.value?' ':'')+prompts[i];message.focus()})
+ all('#ideas button').forEach((b,i)=>b.onclick=()=>{message.value+=(message.value?' ':'')+prompts[i];fitMessage();message.focus()})
  $('form').onsubmit=e=>{
    e.preventDefault()
-   if(reading||(!message.value.trim()&&!files.length))return
+   if(pending||reading||(!message.value.trim()&&!files.length))return
+   if(files.length&&current.busy)return notify('请等当前任务完成后再发送附件')
    if(files.length&&!message.value.trim())message.value='请分析附件'
    if(message.value.length>16000)return notify('请将要求缩短至 16000 字以内')
-   pending=message.value
-   post('submit',pending)
+   pending={kind:'submitted',field:message,value:message.value}
+   updateButtons()
+   post('submit',message.value,{queued:current.busy})
  }
  notice.onclick=()=>nav(1)
  function menu(){
@@ -85,7 +133,7 @@
        const showRow=popup(t.stamp+'  '+t.result)
        showRow(el('p','me',t.prompt))
        showRow(el('p','',[...t.replies,t.detail].filter(Boolean).join('\n')))
-       showRow(btn('填入对话框',()=>{pop.close();nav(0);message.value=t.prompt},'pill primary'))
+       showRow(btn('填入对话框',()=>{pop.close();nav(0);message.value=t.prompt;fitMessage()},'pill primary'))
      },'row')
      b.append(el('span','',t.prompt.slice(0,65)),el('small','',t.stamp));add(b)
    }
@@ -118,8 +166,12 @@
    $('#reset').innerHTML=v.busy?'<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/></svg>':icon('plus')
    $('#reset').classList.toggle('running',v.busy)
    $('#reset').title=v.busy?'停止任务':'清空当前视图，保留历史'
-   message.placeholder=v.busy?'输入下一项任务…':'输入你的要求…'
-   const badge=v.plan.pending?'任务等待授权':v.busy?'查看任务进度':v.saved.length?v.saved.length+' 项任务待恢复':''
+   updateButtons()
+   const total=v.plan.steps?.length||0
+   const progress=total?'进度 '+(v.plan.completed||0)+'/'+total:'查看任务进度'
+   const queue=v.queued.length?'排队 '+v.queued.length:''
+   const badge=v.plan.pending?'任务等待授权':v.busy?[progress,queue].filter(Boolean).join(' · '):
+     [queue,v.saved.length?v.saved.length+' 项待恢复':''].filter(Boolean).join(' · ')
    notice.textContent=badge
    all('nav button')[1].classList.toggle('dot',!!badge)
    all('nav button')[2].classList.toggle('dot',!!v.newVersion)
@@ -130,33 +182,41 @@
  render=()=>{
    if(!current)return
    const v=current, p=v.plan, id=p.task_id
-   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.confirm])
+   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.confirm,p.status||v.phase,p.goal||v.turns.at(-1)?.prompt])
    if(taskKey===key)return
    taskKey=key
-   const y=task.scrollTop,focus=document.activeElement===extra
-   task.replaceChildren()
-   if(v.shelf)task.append(el('p','mint',v.shelf))
+   const y=task.scrollTop
+   // Retain the input node across progress events so IME composition survives.
+   const keepInput=p.amendable&&extra.isConnected&&extra.dataset.task===String(id)
+   const composer=keepInput?extra.parentElement:null
+   for(const child of Array.from(task.children))if(child!==composer)child.remove()
+   const summary=el('div')
+   task.prepend(summary)
+   if(v.shelf)summary.append(el('p','mint',v.shelf))
    if(v.busy||p.goal){
      const list=p.steps||[],done=p.completed||0
-     task.append(row(p.status||v.phase,el('small','mint',list.length?done+' / '+list.length:'')))
-     task.append(el('h2','',p.goal||v.turns.at(-1)?.prompt||'当前任务'))
-     if(p.acceptance)task.append(el('p','mint','验收要求 · '+p.acceptance))
-     if(p.screenshots)task.append(el('small','','已登记网页截图 '+p.screenshots+' 张'))
+     summary.append(row(p.status||v.phase,el('small','mint',list.length?done+' / '+list.length:'')))
+     summary.append(el('h2','',p.goal||v.turns.at(-1)?.prompt||'当前任务'))
+     if(p.acceptance)summary.append(el('p','mint','验收要求 · '+p.acceptance))
+     if(p.screenshots)summary.append(el('small','','已登记网页截图 '+p.screenshots+' 张'))
      if(v.busy&&p.pending){
        const answer=allow=>post('permission',allow,{task:id,generation:v.generation})
-       task.append(el('p','',p.permission||'操作需要确认'),el('small','mint',p.voice||'请确认本次操作'),row(btn('拒绝',()=>answer(false)),btn('仅允许本次',()=>answer(true),'pill primary')))
+       summary.append(el('p','',p.permission||'操作需要确认'),el('small','mint',p.voice||'请确认本次操作'),row(btn('拒绝',()=>answer(false)),btn('仅允许本次',()=>answer(true),'pill primary')))
      }
      if(list.length){
        const bar=el('progress');bar.max=list.length;bar.value=done
        const ol=el('ol');ol.id='steps'
        list.forEach((s,i)=>{const li=el('li',i===done?'mint':'');li.append(i<done?svg('check'):i===done?svg('star'):String(i+1),s);ol.append(li)})
-       task.append(bar,ol)
+       summary.append(bar,ol)
      }
-     for(const change of p.updates||[])task.append(el('p','mint','补充 · '+change))
-     if(v.busy&&!p.pending&&id&&!v.preview){
-       const amend=()=>{if(extra.value.trim())post('amend',extra.value,{task:id})}
-       extra.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)amend()}
-       task.append(row(extra,btn('补充要求',amend)),btn('暂存任务',()=>post('pause',null,{task:id})))
+     for(const change of p.updates||[])summary.append(el('p','mint','补充 · '+change))
+     if(p.amendable){
+       if(!keepInput){
+         extra.dataset.task=String(id)
+         extra.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&!e.repeat)amend(extra,id)}
+         task.append(row(extra,btn('补充要求',()=>amend(extra,id))))
+       }
+       if(list.length)task.append(btn('暂存任务',()=>post('pause',null,{task:id})))
      }
    }
    for(const [title,rows] of [['排队中',v.queued],['待恢复',v.saved]]){
@@ -176,10 +236,9 @@
        task.append(controls)
      }
    }
-   if(!task.childElementCount)task.append(el('h2','','暂无任务'),el('p','','在对话中提交任务后，可以在这里查看进度和补充要求。'))
+   if(!summary.childElementCount&&task.childElementCount===1)task.append(el('h2','','暂无任务'),el('p','','在对话中提交任务后，可以在这里查看进度和补充要求。'))
    task.append(btn('返回对话',()=>nav(0),'row'))
    task.scrollTop=p.pending?0:y
-   if(focus&&extra.isConnected)extra.focus()
  }
  refresh=()=>{
    originalRefresh()
@@ -347,6 +406,8 @@
  function update(v,route){
    const old=current
    current=v
+   if(old?.plan.task_id!==v.plan.task_id||!v.busy)extra.value=''
+   if(v.shelf&&v.shelf!==old?.shelf&&v.busy)notify(v.shelf)
    const c=v.config
    Object.assign(state,{asr:+(c.asr_mode==='http'),wake:c.wake_word==='1',target:+(c.device_target==='android'),cursor:c.virtual_cursor==='1',
       edge:Number(c.capture_max_edge),quality:Number(c.capture_jpeg_quality),sound:v.sound,update:c.auto_update_check==='1',
@@ -380,7 +441,7 @@
    }
  }
  bridge.addEventListener('message',({data})=>{
-   if(data.fold)return post('fold',message.value)
+   if(data.fold)return foldPanel()
    if(data.park){
      if(pop.open)pop.close()
      $('#detail').replaceChildren()
@@ -388,7 +449,7 @@
      files=[]
      reading=false
      showFiles()
-     extra.value=pending=''
+     pending=null
      first=true
      return
    }
@@ -401,7 +462,14 @@
    if(data.state)update(data.state,data.route)
    if(data.history)history(data.history)
    if(data.message)notify(data.message)
-   if(data.submitted&&message.value===pending)message.value=''
-   if(data.amended)extra.value=''
+   if(pending&&typeof data[pending.kind]==='boolean'){
+     const {field,value,kind,fold}=pending
+     pending=null
+     if(data[kind]&&field.value===value)field.value=''
+     updateButtons()
+     fitMessage()
+     if(fold)foldPanel()
+   }
+   if(data.route&&activeTab()===0)fitMessage()
  })
 })()

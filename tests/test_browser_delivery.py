@@ -86,7 +86,7 @@ def test_planner_boundary(tmp_path, monkeypatch, tool, approve):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     item = next(s for s in skills.discover()[0] if s.manifest.id == tool)
     skills.toggle(item)
-    plan = Plan("使用技能查看页面")
+    plan = Plan("读取网页控件并核对页面" if tool == "browser_view" else "使用技能查看页面")
     plan.confirm = AsyncMock(return_value=approve)
     frame = object()
     browser = SimpleNamespace(revision="", run=AsyncMock(return_value="成功"))
