@@ -1,7 +1,5 @@
 name: Windows installer
 on:
-  push:
-    branches: [dev, main]
   workflow_dispatch:
     inputs:
       publish:
@@ -99,8 +97,8 @@ jobs:
     if: >-
       github.repository == 'luckily268/WindowDive' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish == true
     concurrency:
       group: windows-stable-release
       cancel-in-progress: false

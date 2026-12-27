@@ -505,7 +505,8 @@ def test_pet_notice_pause_resume_and_stop(tk_host):
         import time
         view.set_live(True)
         view.receive("pet.transcript", ("补充说明", False))
-        view.hud.tick(view.native.rect, time.monotonic())
+        # Exercise the first live frame within the same Windows clock tick.
+        view.hud.tick(view.native.rect, view.hud.last)
         root.update()
         assert not view.wave.summary.winfo_ismapped() and not view.wave.win.winfo_ismapped()
         assert view.hud.voice.visible and view.hud.task.visible
@@ -514,10 +515,11 @@ def test_pet_notice_pause_resume_and_stop(tk_host):
         task = view.hud.task
         style = ctypes.windll.user32.GetWindowLongW(task.surface.hwnd, -20)
         assert style & 0x20  # WS_EX_TRANSPARENT
-        before = view.hud.task_state(time.monotonic())
+        now = time.monotonic()
+        before = view.hud.task_state(now)
         task.win.event_generate("<Enter>")
-        view.hud.tick(view.native.rect, time.monotonic())
-        assert view.hud.task_state(time.monotonic()) == before
+        view.hud.tick(view.native.rect, now)
+        assert view.hud.task_state(now) == before
         assert not task.win.bind("<ButtonRelease-1>")
         assert not task.win.bind("<Button-3>")
         assert view.chat.active

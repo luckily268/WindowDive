@@ -16,7 +16,12 @@
 
 ### 打包与正式发布
 
-推送到 `dev` 会自动测试并构建 Windows 测试包。Fork 仓库仅构建测试包，不发布正式版。推送到 `luckily268/MiniSkydive` 的 `main` 后，Windows installer 工作流会在测试、打包和校验通过后自动创建正式标签，上传安装程序、ZIP 和 SHA-256 校验文件，并设为最新正式版。已有版本不会被覆盖。也可以在 GitHub Actions 中手动运行该工作流，选择 `main` 并勾选 `publish` 才会发布。
+推送代码或合并 PR 不会触发 Windows 安装包构建，也不会发布 Release。日常自动测试由独立的 CI 工作流负责。
+
+在 GitHub 的 [Actions → Windows installer](https://github.com/luckily268/WindowDive/actions/workflows/windows-package.yml) 中点击 **Run workflow**，选择分支后手动运行。
+
+- 只打包时，保持 `publish` 未勾选。构建成功后可在该次运行的 Artifacts 中下载安装包、ZIP 和 SHA-256 校验文件，保留 14 天。
+- 发布正式版时，选择 `luckily268/WindowDive` 的 `main` 并勾选 `publish`。测试和校验通过后，工作流会创建版本标签并上传上述文件，设为最新正式版。其他分支或 Fork 无法发布正式版，已有版本不会被覆盖。
 
 版本取最新正式标签的下一个补丁号和源码版本两者中的较大值，跳过预发布标签。未发布的 CI 重建会沿用同一候选版本，用工作流运行编号区分。打包时只写入暂存副本，不会自动提交源码。若要升级主版本或次版本，请同步调整 pyproject.toml 和 src/skydive_agent/__init__.py。发布说明优先读取 docs/releases/vX.Y.Z.md，缺失时由 GitHub 生成。
 

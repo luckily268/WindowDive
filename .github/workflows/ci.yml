@@ -100,7 +100,12 @@ jobs:
           pip install -e ".[dev]"
           pip install --no-deps silero-vad
 
+      - name: Install the pinned OCR skill in its isolated directory
+        run: python -c "from skydive_agent.desktop_skills import install; install('ocr')"
+
       - name: Run full pytest suite on Windows
+        env:
+          WINDOWDIVE_TEST_OCR: rapidocr
         run: pytest -q
 
       - name: Build MiniSkydive.exe & verify Windows Go launcher + port-conflict live boot
