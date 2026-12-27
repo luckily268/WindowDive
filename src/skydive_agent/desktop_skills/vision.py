@@ -29,19 +29,47 @@ def recognize(image):
     return lines
 
 
-def select_region():
+def select_region(image=None, *, cancelled=None, prompt="拖动框选区域   ·   Esc 取消"):
     import tkinter as tk
     from ..actions.windows_executor import enable_windows_dpi_awareness
     enable_windows_dpi_awareness()
+    # Tk must be released on its creating thread. In particular, don't send
+    # a traceback retaining the window or PhotoImage back through to_thread.
     root = tk.Tk()
+    try:
+        result = _select_region(root, image, cancelled, prompt)
+    except tk.TclError:
+        result = False
+    finally:
+        root.destroy()
+        del root
+    if result is False:
+        raise InputError("无法显示框选窗口，请重新截图。")
+    if result is None:
+        raise InputError("屏幕尺寸已变化，请重新截图。")
+    if not result:
+        raise InputError("已取消框选。")
+    return result
+
+
+def _select_region(root, image, cancelled, prompt):
+    import tkinter as tk
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.attributes("-alpha", .32)
     w, h = root.winfo_screenwidth(), root.winfo_screenheight()
+    if image is not None and image.size != (w, h):
+        return None
     root.geometry(f"{w}x{h}+0+0")
     canvas = tk.Canvas(root, bg="#07182a", cursor="crosshair", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
-    canvas.create_text(w//2, 44, fill="white", text="拖动框选区域   ·   Esc 取消",
+    if image is None:
+        root.attributes("-alpha", .32)
+    else:
+        from PIL import ImageTk
+        photo = ImageTk.PhotoImage(image, master=root)
+        canvas.create_image(0, 0, image=photo, anchor="nw")
+        canvas.create_rectangle(w//2-250, 15, w//2+250, 73, fill="#07182a")
+    canvas.create_text(w//2, 44, fill="white", text=prompt,
                        font=("Microsoft YaHei UI", 17, "bold"))
     rect = canvas.create_rectangle(0, 0, 0, 0, outline="#44ffe1", width=4)
     start = []
@@ -60,17 +88,28 @@ def select_region():
             l, t, r, b = rectangle([start, (e.x, e.y)], w, h)
             if r-l > 5 and b-t > 5:
                 result.extend([l/w, t/h, r/w, b/h])
-                root.destroy()
+                root.quit()
 
     canvas.bind("<ButtonPress-1>", begin)
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
-    root.bind("<Escape>", lambda e: root.destroy())
-    root.after(60000, root.destroy)
+    root.bind("<Escape>", lambda e: root.quit())
+    root.protocol("WM_DELETE_WINDOW", root.quit)
+
+    def poll_cancel():
+        if cancelled.is_set():
+            root.quit()
+        else:
+            root.after(100, poll_cancel)
+
+    if cancelled is not None:
+        root.after(100, poll_cancel)
+    root.after(60000, root.quit)
     root.focus_force()
-    root.mainloop()
-    if not result:
-        raise InputError("已取消框选。")
+    try:
+        root.mainloop()
+    finally:
+        del poll_cancel  # break the recursive closure's reference to root
     return result
 
 

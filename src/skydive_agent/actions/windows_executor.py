@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import json
 import math
 import os
 import re
@@ -735,14 +736,60 @@ def primary_capture_region(monitors, bounds):
     return region
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+class CaptureMaskError(RuntimeError):
+    """Safe to display; never include the contents of a user's mask file."""
+
+
+def _mask_primary_regions(image: Image.Image, left: int, top: int) -> None:
+    """Apply configured physical primary-screen redactions *before* any resize.
+
+    This also works for a foreground window straddling two monitors. Never
+    silently return unmasked pixels if the configuration no longer matches.
+    """
+    from ..windows_skills import home
+    path = home() / "capture-masks.json"
+    try:
+        with path.open("rb") as f:
+            raw = f.read(16385)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CaptureMaskError("无法读取 capture-masks.json 截图遮罩，已停止截图。") from exc
+    try:
+        if len(raw) > 16384:
+            raise ValueError
+        config = json.loads(raw)
+        x, y, w, h = get_windows_primary_bounds()
+        if (not isinstance(config, dict) or config.get("size") != [w, h]
+                or any(type(v) is not int for v in config["size"])):
+            raise ValueError
+        boxes = config.get("boxes")
+        if not isinstance(boxes, list) or not 1 <= len(boxes) <= 32:
+            raise ValueError
+        for box in boxes:
+            if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int for v in box):
+                raise ValueError
+            l, t, r, b = box
+            if not (0 <= l < r <= w and 0 <= t < b <= h):
+                raise ValueError
+            # Pillow clips the rectangle to the captured image, including negative offsets.
+            image.paste((0, 0, 0), (x+l-left, y+t-top, x+r-left, y+b-top))
+    except (ValueError, RecursionError) as exc:
+        raise CaptureMaskError("截图遮罩无效，请检查 capture-masks.json 和主屏分辨率。已停止截图。") from exc
+
+
+def capture_windows_image(bounds: tuple[int, int, int, int] | None = None) -> Image.Image:
+    """Native RGB pixels, before any model-specific scaling or lossy encoding.
+
+    Explicit bounds are physical desktop (left, top, width, height), not a
+    replacement for the primary monitor used for model coordinate mapping.
+    """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
     rgb: Image.Image | None = None
-    ox, oy, w, h = get_windows_primary_bounds()
+    ox, oy, w, h = bounds or get_windows_primary_bounds()
     try:
         import mss  # type: ignore[import-not-found]
 
@@ -750,14 +797,16 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             # MSS enumerates physical displays in an arbitrary order, which
             # can put a secondary monitor at index 1. Capture precisely the
             # same bounds used by map_windows_coords and the desktop executor.
-            mon = primary_capture_region(sct.monitors, (ox, oy, w, h))
+            mon = (primary_capture_region(sct.monitors, (ox, oy, w, h)) if bounds is None
+                   else dict(left=ox, top=oy, width=w, height=h))
             raw = sct.grab(mon)
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 
     if rgb is None:
-        ox, oy, w, h = get_windows_primary_bounds()
+        if bounds is None:
+            ox, oy, w, h = get_windows_primary_bounds()
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
         hdc_screen = user32.GetDC(0)
@@ -798,19 +847,29 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(0, hdc_screen)
 
-    pw, ph = rgb.size
-    longest = max(pw, ph)
-    if max_edge > 0 and longest > max_edge:
-        scale = max_edge / float(longest)
-        out_w = max(2, int(round(pw * scale)))
-        out_h = max(2, int(round(ph * scale)))
-        rgb = rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
-    else:
-        out_w, out_h = pw, ph
+    _mask_primary_regions(rgb, ox, oy)
+    return rgb
 
+
+def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
+    return encode_windows_frame(capture_windows_image(), max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+
+
+def encode_windows_frame(rgb: Image.Image, *, max_edge: int, jpeg_quality: int, seq: int = 0) -> ScreenFrame:
+    """Encode a bounded observation without modifying the original deliverable.
+
+    High-quality skills (OCR, reader, annotation) need chroma detail on thin
+    colored glyphs. Keep the fast path for ordinary low-bandwidth observations.
+    """
+    quality = max(20, min(95, int(jpeg_quality)))
+    detail = quality >= 90
+    if max_edge > 0 and max(rgb.size) > max_edge:
+        scale = max_edge / max(rgb.size)
+        size = tuple(max(1, round(n * scale)) for n in rgb.size)
+        rgb = rgb.resize(size, Image.Resampling.LANCZOS if detail else Image.Resampling.BILINEAR)
     out_buf = io.BytesIO()
-    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
+    rgb.save(out_buf, format="JPEG", quality=quality, subsampling=0 if detail else 2, optimize=True)
+    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq)
 
 
 def map_windows_coords(
