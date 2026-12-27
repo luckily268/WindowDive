@@ -22,8 +22,9 @@ def test_voice_revision_in_history():
     assert transcript(chat.turns)[0]["prompt"] == "帮我搜索电脑\n" + more
 
 
-def test_screenshot_shortcut_only_for_simple_requests():
-    assert match_windows_command("帮我截图").args["keys"] == ["win", "shift", "s"]
+def test_screenshot_shortcut_only_for_explicit_tool_requests():
+    assert match_windows_command("打开系统截图工具").args["keys"] == ["win", "shift", "s"]
+    assert match_windows_command("帮我截图") is None
     assert match_windows_command("不要截图") is None
     assert match_windows_command("帮我截图然后保存到桌面") is None
 

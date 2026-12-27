@@ -297,6 +297,10 @@ class PetHUD:
         if not rect:
             self.hide()
             return rect
+        # Two consecutive ticks can have the same timestamp on Windows. Show the
+        # first voice frame immediately without accelerating later animation.
+        if v.live and not self.progress:
+            dt = max(dt, 1 / 60)
         self.progress = max(0,min(1,self.progress + (1 if v.live else -1)*dt/.18))
         wave = self.wave_frame(now,dt) if self.progress else None
         status = self.task_state(now)

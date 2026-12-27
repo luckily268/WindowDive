@@ -81,8 +81,9 @@ def desktop_guidance(text, *, visible=None, infer_capture=True):
     if visible:
         rules.append("全程在前台可见窗口操作，每轮只输出一个界面操作，逐步点击、输入、滚动，每次界面变化后先看新画面。禁止后台脚本、隐藏浏览器和静默写文件。")
     if infer_capture and re.search(r"截图|截屏|截取|screenshot", text, re.I):
-        rules.append("先确认窗口和页面。Edge 优先点右上角… → 截图，按需求选择区域或整页。"
-                     "菜单没有截图项时用 Windows 的 press win+shift+s 并拖选区域。"
+        rules.append("当前可见内容用已启用的 screenshot 工具截图；不可用时提示用户直接说「全屏截图」。"
+                     "不要打开系统截图工具、模拟截图快捷键或点击、拖选来截屏。"
+                     "只有明确要求网页整页时才用 Edge 等浏览器的整页截图功能，不要用桌面截图替代。"
                      "模型观察帧不是交付物。按要求复制粘贴或另存，在目标处核验真实图片，禁止重复截图冒充不同页面。")
     return "\n".join(rules)
 
@@ -467,7 +468,8 @@ class Plan:
                 return skills.ControlApproval(preview["target"])
             return False
         spec = item.manifest
-        details = {"browser_view": "只读当前浏览器可见网页的控件名称和位置，不读取输入框值",
+        details = {"screenshot": "将指定屏幕或窗口的可见像素保存到桌面 PNG，可能包含其他窗口；返回文件名和尺寸",
+                   "browser_view": "只读当前浏览器可见网页的控件名称和位置，不读取输入框值",
                    "playwright": "独立 Chrome，可联网或点击。截图保存到本机任务目录",
                    "workbook_check": "只读指定工作簿，返回行数、配图数量、文件摘要与问题行号",
                    "hands": "默认摄像头及滚动 60 秒", "clipboard": "读取并可能替换剪贴板",

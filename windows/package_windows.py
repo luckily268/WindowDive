@@ -84,10 +84,11 @@ def build(uv: Path, models: Path) -> None:
                      "src/skydive_agent/agent/tasks.py", "src/skydive_agent/agent/policy.py", "src/skydive_agent/context/layers.py",
                      "src/skydive_agent/desktop_skills/uia_region.py",
                      "src/skydive_agent/agent/browser.py", "src/skydive_agent/agent/delivery.py",
+                     "src/skydive_agent/native_capture.py",
                      "windows/install_browser.ps1", "plugin/windows-skills/playwright/package.json",
                      "plugin/windows-skills/playwright/package-lock.json", "src/skydive_agent/skill_install.py"):
             copy(ROOT / name, pkg / name)
-        for feature in ("ocr", "annotate", "clipboard", "hands", "multiclick", "uia", "browser_view", "workbook_check", "playwright"):
+        for feature in ("ocr", "annotate", "clipboard", "hands", "multiclick", "uia", "browser_view", "workbook_check", "playwright", "screenshot"):
             for entry in ("server.py", "skill.json"):
                 name = f"plugin/windows-skills/{feature}/{entry}"
                 copy(ROOT / name, pkg / name)

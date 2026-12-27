@@ -56,7 +56,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "save_path": {
                     "type": "string",
-                    "description": "Optional absolute file path to also save the captured JPEG on disk.",
+                    "description": "Optional absolute output path. On Windows a new .png saves native pixels; otherwise saves the returned JPEG.",
                 },
                 "target": {
                     "type": "string",
@@ -202,13 +202,20 @@ class SkydiveMCPServer:
         *,
         target: str | None = None,
         adb_serial: str | None = None,
+        save_path: Path | None = None,
     ) -> ScreenFrame:
         self._seq += 1
         me = max(480, int(max_edge))
         jq = max(20, min(95, int(jpeg_quality)))
         eff_target = target or self._target
         eff_serial = self._adb_serial if adb_serial is None else adb_serial
-        if eff_target == "macos":
+        original = None
+        if eff_target == "windows" and save_path and save_path.suffix.lower() == ".png":
+            from .native_capture import capture, save_png
+            from .actions.windows_executor import encode_windows_frame
+            original = capture()
+            frame = encode_windows_frame(original, max_edge=me, jpeg_quality=jq, seq=self._seq)
+        elif eff_target == "macos":
             frame = capture_macos_screen(max_edge=me, jpeg_quality=jq, seq=self._seq)
         else:
             frame = capture_platform_screen(
@@ -218,6 +225,12 @@ class SkydiveMCPServer:
                 seq=self._seq,
                 adb_serial=eff_serial,
             )
+        if save_path:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            if original is not None:
+                save_png(original, save_path)
+            else:
+                save_path.write_bytes(frame.jpeg_bytes)
         self._latest_frame = frame
         self._latest_target = eff_target
         return frame
@@ -237,18 +250,16 @@ class SkydiveMCPServer:
         try:
             if name == "computer_screenshot":
                 eff_target, eff_serial = self._resolve_call_target(args)
+                save_path = str(args.get("save_path") or "").strip()
+                path = Path(save_path).expanduser().resolve() if save_path else None
                 frame = self._capture(
                     max_edge=int(args.get("max_edge", 1470)),
                     jpeg_quality=int(args.get("jpeg_quality", 65)),
                     target=eff_target,
                     adb_serial=eff_serial,
+                    save_path=path,
                 )
-                note = ""
-                if save_path := str(args.get("save_path") or "").strip():
-                    p = Path(save_path).expanduser().resolve()
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(frame.jpeg_bytes)
-                    note = f"Saved screenshot to {p}"
+                note = f"Saved screenshot to {path}" if path else ""
                 return {"content": self._frame_content(frame, note), "isError": False}
 
             if name == "computer_action":

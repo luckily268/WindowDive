@@ -1094,7 +1094,13 @@ class SkydiveAppSession(TaskControl):
     def _match_skill(self, text, *, partial=False):
         if not self._skills_allowed():
             return None
-        from ..windows_skills import match
+        from ..windows_skills import match, match_screen_task
+        if self.runtime.cfg.agent.windows_local_commands:
+            from ..native_capture import match_capture
+            if request := match_capture(text):
+                return True if partial else request
+            if task := match_screen_task(text, partial=partial):
+                return task
         return match(text, partial=partial)
 
     async def _start_task(self, text, *, source, prepared_voice=None, restored=None, queued=None):
@@ -1130,7 +1136,9 @@ class SkydiveAppSession(TaskControl):
         if isinstance(skill, tuple) and skill[0].manifest.tool in ("managed_dispatch", "playwright"):
             skill = None
             goal = "调用技能 " + goal
-        complex_task = complex_request(goal) if not skill else bool(re.search(r"然后|接着|再把|并将|再用", goal))
+        from ..native_capture import CaptureRequest
+        complex_task = complex_request(goal) if not skill else (
+            not isinstance(skill, CaptureRequest) and bool(re.search(r"然后|接着|再把|并将|再用", goal)))
         if eligible and not (local or skill or complex_task) and control_request(goal):
             from ..windows_skills import bundled
             reader = self._match_skill("查看控件")
@@ -1156,7 +1164,7 @@ class SkydiveAppSession(TaskControl):
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            not local
+            not local and not isinstance(skill, CaptureRequest)
             and self.runtime._state == "early_acting"
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
@@ -1221,7 +1229,7 @@ class SkydiveAppSession(TaskControl):
         if isinstance(skill, tuple) and "task_plan_v1" in self.client_capabilities:
             from ..windows_skills import bundled, capability
             if (capability(skill[0]) != "act" or skill[0].folder.parent != bundled()
-                    or skill[0].folder == bundled() / "uia"
+                    or skill[0].folder in (bundled() / "uia", bundled() / "screenshot")
                     or (skill[0].folder == bundled() / "hands" and skill[1] != "停止")):
                 self.runtime.plan = Plan(goal)
                 self.runtime.plan.direct = True
@@ -1260,6 +1268,23 @@ class SkydiveAppSession(TaskControl):
             if voice_control(transcript) != "cancel" and not transcript.startswith("补充要求"):
                 self.runtime.set_soft_pause(False)
                 await self.emit("say", text="请说出任务面板的授权码，或说拒绝。")
+                return
+        # A standalone screenshot is not a revision of the running model task.
+        # Capture while its GUI actions are soft-paused, not after it changes the screen.
+        if (self.runtime._state == "running" and self._skills_allowed()
+                and self.runtime.cfg.agent.windows_local_commands):
+            from ..native_capture import execute, match_capture
+            from ..desktop_skills import InputError
+            if request := match_capture(transcript):
+                try:
+                    if request.delay or request.mode in ("region", "redact"):
+                        await self._start_task(transcript, source="voice")
+                    else:
+                        await self.emit("say", text=await execute(request))
+                except InputError as exc:
+                    await self.emit("say", text=str(exc))
+                finally:
+                    self.runtime.set_soft_pause(False)
                 return
         if (self.runtime.shelf and self._skills_allowed() and self._active_task_id and
                 self.runtime._state == "running" and self.runtime.shelf.current):
@@ -1354,6 +1379,8 @@ class SkydiveAppSession(TaskControl):
                 if self.runtime.shelf and (self.runtime._state == "running" or
                         re.match(r"排队|插队|加入队列|继续|恢复|已核对", partial)):
                     return
+                if self._match_skill(partial, partial=True) is not None:
+                    return
                 if self._windows_duplex():
                     if self.runtime._state == "running":
                         # Keep receiving the changing transcript while the old
@@ -1376,8 +1403,6 @@ class SkydiveAppSession(TaskControl):
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
-                if self._match_skill(partial, partial=True) is not None:
-                    return
                 if cfg_a.windows_local_commands and self._resolved_target() == "windows" and defer_windows_partial(partial):
                     return
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
