@@ -1,4 +1,4 @@
-param([switch]$Register)
+﻿param([switch]$Register)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'MiniSkydive.exe'
@@ -14,14 +14,15 @@ if ($Register) {
         DisplayVersion = $Matches[1]
         DisplayIcon = $exe
         InstallLocation = $root
-        UninstallString = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
+        UninstallString = ('powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
     }
     foreach ($name in $values.Keys) { Set-ItemProperty -LiteralPath $key -Name $name -Value $values[$name] }
+    foreach ($name in 'NoModify','NoRepair') { New-ItemProperty -Path $key -Name $name -PropertyType DWord -Value 1 -Force | Out-Null }
     exit
 }
 Add-Type -AssemblyName System.Windows.Forms
 if ((Get-ItemProperty -LiteralPath $key).InstallLocation -ne $root) { throw 'Installation mismatch' }
-if ([Windows.Forms.MessageBox]::Show("Uninstall MiniSkydive from $root ? Settings, skills and history will be kept.", 'MiniSkydive', 'YesNo', 'Question', 'Button2') -ne 'Yes') { exit }
+if ([Windows.Forms.MessageBox]::Show("确定卸载 MiniSkydive？将自动退出空闲客户端并移除程序和运行环境，保留设置、自定义技能和历史记录。$([Environment]::NewLine)$root", 'MiniSkydive', 'YesNo', 'Question', 'Button2') -ne 'Yes') { exit }
 function Assert-LocalPath([string]$path) {
     $current = [IO.Path]::GetFullPath($path)
     if (!$current.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid path' }
@@ -30,16 +31,33 @@ function Assert-LocalPath([string]$path) {
         $current = Split-Path -Parent $current
     }
 }
+$work = Join-Path $root '.miniskydive-install'
+$locked = $false
 try {
-    foreach ($log in 'client.log','brain.log') {
-        $path = Join-Path $root "runs\$log"
-        if (Test-Path -LiteralPath $path) { [IO.File]::Open($path,'Open','ReadWrite','None').Dispose() }
+    New-Item -ItemType Directory -Path $work | Out-Null
+    $locked = $true
+    $prepare = Join-Path $PSScriptRoot 'prepare_maintenance.ps1'
+    while ($true) {
+        try {
+            if (Test-Path -LiteralPath $prepare) { & $prepare -InstallRoot $root }
+            foreach ($log in 'client.log','brain.log') {
+                $path = Join-Path $root "runs\$log"
+                if (Test-Path -LiteralPath $path) { [IO.File]::OpenRead($path).Dispose() }
+            }
+            break
+        } catch {
+            if ([Windows.Forms.MessageBox]::Show("客户端或后台仍在使用。请等待任务完成，关闭其他会话后重试。$([Environment]::NewLine)$($_.Exception.Message)", 'MiniSkydive', 'RetryCancel', 'Warning') -ne 'Retry') { return }
+        }
     }
     $files = foreach ($name in (Get-Content -Raw -Encoding UTF8 -LiteralPath $manifest | ConvertFrom-Json)) {
-        if ($name -eq "config.toml") { continue }
         $path = Join-Path $root $name
         Assert-LocalPath $path
-        if (Test-Path -LiteralPath $path -PathType Leaf) { $path }
+        $path = [IO.Path]::GetFullPath($path)
+        if ($path -eq (Join-Path $root 'config.toml')) { continue }
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [IO.File]::Open($path,'Open','Read','None').Dispose()
+            $path
+        }
     }
     $venv = Join-Path $root '.venv'
     Assert-LocalPath $venv
@@ -56,7 +74,10 @@ try {
     Remove-Item -LiteralPath $key
     [IO.File]::Delete($manifest)
     [IO.File]::Delete($PSCommandPath)
+    [Windows.Forms.MessageBox]::Show("卸载完成。已保留用户设置和历史记录。", 'MiniSkydive') | Out-Null
 } catch {
-    [Windows.Forms.MessageBox]::Show("Please exit MiniSkydive from the tray and retry. " + $_.Exception.Message, 'MiniSkydive')
+    [Windows.Forms.MessageBox]::Show("未能完成卸载。请检查是否有其他安装或程序正在占用文件。$([Environment]::NewLine)$($_.Exception.Message)", 'MiniSkydive')
     exit 1
+} finally {
+    if ($locked) { [IO.Directory]::Delete($work) }
 }

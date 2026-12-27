@@ -114,10 +114,21 @@ func applyFiles(stage, root, backup string, launch func() error) (err error) {
 	return launch()
 }
 
+func busyReason(root string, port int) string {
+	if launcher.LogInUse(filepath.Join(root, "runs", "client.log")) {
+		return "客户端仍在使用中。请等待任务或保存完成。若旧版不支持自动退出，请从托盘退出。"
+	}
+	if launcher.LogInUse(filepath.Join(root, "runs", "brain.log")) {
+		return "后台服务尚未退出。请检查其他客户端或 API 会话，结束后重试。"
+	}
+	if port != 0 && !launcher.CanBindLoopbackPort(port) {
+		return fmt.Sprintf("本机端口 %d 尚未释放，请稍后重试。", port)
+	}
+	return ""
+}
+
 func busy(root string, port int) bool {
-	return (port != 0 && !launcher.CanBindLoopbackPort(port)) ||
-		launcher.LogInUse(filepath.Join(root, "runs", "client.log")) ||
-		launcher.LogInUse(filepath.Join(root, "runs", "brain.log"))
+	return busyReason(root, port) != ""
 }
 
 var cancelled = errors.New("installation cancelled")
@@ -128,6 +139,9 @@ func install(root string, port int, launch func() error) error {
 	}
 	work := filepath.Join(root, ".miniskydive-install")
 	if err := os.Mkdir(work, 0700); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("已有安装或卸载正在进行，或上次中断留下了恢复文件。请检查 %s", work)
+		}
 		return err
 	}
 	stage, backup := filepath.Join(work, "new"), filepath.Join(work, "previous")
@@ -161,11 +175,17 @@ func install(root string, port int, launch func() error) error {
 		}
 	}
 	for busy(root, port) {
-		deadline := time.Now().Add(6 * time.Second)
+		if registerInstall {
+			cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+				"-File", filepath.Join(stage, "windows", "prepare_maintenance.ps1"), "-InstallRoot", root)
+			launcher.ConfigureBackgroundProcess(cmd)
+			_ = cmd.Run() // Always recheck the locks ourselves, including on script failure.
+		}
+		deadline := time.Now().Add(3 * time.Second)
 		for busy(root, port) && time.Now().Before(deadline) {
 			time.Sleep(200 * time.Millisecond)
 		}
-		if busy(root, port) && !launcher.InstallDialog("旧版仍在运行。请退出其他 MiniSkydive 窗口和后台服务，再点“重试”。", true) {
+		if reason := busyReason(root, port); reason != "" && !launcher.InstallDialog(reason, true) {
 			return cancelled
 		}
 	}

@@ -248,3 +248,84 @@ def test_install_waits_for_shutdown(monkeypatch, tmp_path, allowed):
     client.owns_backend = True
     client._install_update(package)
     assert spawn.call_count == 1
+
+def test_maintenance_waits_for_idle(monkeypatch, tmp_path):
+    from windows import miniskydive_win as win
+
+    monkeypatch.setattr(win, "APP_ROOT", tmp_path)
+    client = object.__new__(win.MiniSkydiveWindowsClient)
+    client.root = Mock()
+    client.stop_flag = SimpleNamespace(is_set=lambda: False)
+    client.panel = Mock(saving=False, checking=False)
+    client.panel.chat.active = False
+    client._quit_app = Mock()
+    client._poll_maintenance()
+    client._quit_app.assert_not_called()
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs/.maintenance").touch()
+    client._poll_maintenance()
+    client._quit_app.assert_not_called()
+    monkeypatch.setattr(win, "_maintenance_locked", lambda _: True)
+    for attr in ("saving", "checking"):
+        setattr(client.panel, attr, True)
+        client._poll_maintenance()
+        setattr(client.panel, attr, False)
+    client.panel.chat.active = True
+    client._poll_maintenance()
+    client._quit_app.assert_not_called()
+    client.panel.chat.active = False
+    client._poll_maintenance()
+    client._quit_app.assert_called_once()
+
+
+def test_update_resumes_on_reconnect():
+    from windows import miniskydive_win as win
+
+    client = object.__new__(win.MiniSkydiveWindowsClient)
+    client.root = Mock()
+    client.stop_flag = SimpleNamespace(is_set=lambda: False)
+    client.panel = Mock(ready=False, saving=False, downloaded=("setup", "digest"))
+    client.panel.chat.active = False
+    client.owns_backend = True
+    client.session_id = ""
+    client._resume_update()
+    client.panel.install_update.assert_not_called()
+    client.panel.ready = True
+    client.session_id = "restored"
+    client.root.after.call_args.args[1]()
+    client.panel.install_update.assert_called_once_with(client.panel.downloaded)
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_update_retries_transient_shutdown_conflict(monkeypatch, tmp_path, released):
+    from unittest.mock import MagicMock
+    from windows import miniskydive_win as win, launch_windows
+
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"test")
+    package = (path, hashlib.sha256(b"test").hexdigest())
+    client = object.__new__(win.MiniSkydiveWindowsClient)
+    client.panel = Mock(ready=True, saving=False, downloaded=package)
+    client.panel.chat.active = False
+    client.owns_backend = True
+    client.backend_id = "instance"
+    client.session_id = "session"
+    client.ws_url = "ws://127.0.0.1:8790/v1/session"
+    client.root = Mock()
+    client.stop_flag = SimpleNamespace(is_set=lambda: False)
+    client._can_update_in_place = Mock(return_value=True)
+    client._quit_app = Mock()
+    child = MagicMock()
+    monkeypatch.setattr(win.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(win.subprocess, "Popen", Mock(return_value=child))
+    shutdown = Mock(side_effect=[409, 409, 200 if released else 409])
+    monkeypatch.setattr(launch_windows, "shutdown_owned", shutdown)
+    client._install_update(package)
+    for _ in range(2):
+        client._quit_app.assert_not_called()
+        child.stdin.__enter__.return_value.write.assert_not_called()
+        client.root.after.call_args.args[1]()
+    assert client.root.after.call_count == 2
+    assert client._quit_app.called == released
+    assert child.stdin.__enter__.return_value.write.called == released
+    shutdown.assert_called_with(8790, "instance", "session")
