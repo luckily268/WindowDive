@@ -97,8 +97,7 @@ jobs:
     if: >-
       github.repository == 'luckily268/WindowDive' &&
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.publish == true
+      github.event_name == 'workflow_dispatch' && inputs.publish
     concurrency:
       group: windows-stable-release
       cancel-in-progress: false

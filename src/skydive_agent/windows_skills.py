@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
@@ -96,6 +96,7 @@ class Skill:
     manifest: Manifest
     digest: str
     enabled: bool
+    save_annotated: bool = False  # set by an explicit desktop command, never by a manifest
 
     @property
     def key(self):
@@ -139,6 +140,10 @@ def _digest(folder: Path) -> str:
         h.update(path.relative_to(folder).as_posix().encode() + b"\0")
         with path.open("rb") as f:
             h.update(hashlib.file_digest(f, "sha256").digest())
+    if folder == bundled() / "screenshot":
+        for module in ("native_capture.py", "actions/windows_executor.py", "actions/local_windows.py",
+                       "desktop_skills/__init__.py", "desktop_skills/vision.py"):
+            h.update((Path(__file__).parent / module).read_bytes())
     if folder == bundled() / "playwright":
         for module in ("browser.py", "delivery.py"):
             h.update((Path(__file__).parent / "agent" / module).read_bytes())
@@ -174,6 +179,36 @@ def discover() -> tuple[list[Skill], list[str]]:
             except (OSError, ValueError, RecursionError):
                 invalid.append(path.parent.name)
     return skills, invalid
+
+
+def match_screen_task(text: str, *, partial=False):
+    """Explicit aliases only. Never let a user-installed prefix intercept this screen."""
+    from .actions.local_windows import _instruction
+    if len(text) > 100 or '\n' in text or '\r' in text:
+        return None
+    command = _instruction(text)
+    if partial:
+        from .native_capture import defer_capture_partial
+        if defer_capture_partial(command):
+            return True
+    save = False
+    if re.fullmatch(r'(截图|截屏)(并|后)?(识别文字|提取文字|ocr)', command):
+        folder, query = 'ocr', ''
+    elif result := re.fullmatch(r'(?:截图|截屏)(?:并|后)?翻译(第[一二三四五六七八九十百0-9]+段)?(并保存(?:到桌面)?)?', command):
+        folder, query, save = 'reader', result[1] or '', bool(result[2])
+    elif result := re.fullmatch(r'(?:请)?(?:帮我)?截图标注[：: ]+(.+?)并保存(?:到桌面)?[。！! ]*', text.strip()):
+        folder, query, save = 'annotate', result[1].strip(), True
+        if query.startswith('控件 '):
+            return '控件标注不采集屏幕。要保存截图，请用「截图标注 关键词|旁注 并保存」或指定区域百分比。'
+        if not query or query.startswith('手选'):
+            return '请输入「截图标注 关键词|旁注 并保存」或四个区域百分比和旁注。'
+    else:
+        return None
+    for item in discover()[0]:
+        if item.folder == bundled() / folder and item.enabled:
+            return replace(item, save_annotated=save), query
+    name = {'ocr': '高精度中英 OCR', 'reader': '英文段落框选翻译', 'annotate': '屏幕区域标注'}[folder]
+    return f'请在「设置 → 技能」中启用或重新确认「{name}」。'
 
 
 def match(text: str, *, partial=False):
@@ -284,7 +319,8 @@ async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
         if not isinstance(confirmed, ControlApproval):
             raise SkillError("控件操作需要单独确认目标，请使用支持任务授权的客户端。")
         confirmed.consume()
-    if (skill.manifest.tool == "managed_dispatch" or capability(skill) != "act") and not confirmed:
+    if not confirmed and (skill.manifest.tool == "managed_dispatch" or capability(skill) != "act"
+                          or skill.folder == bundled() / "screenshot"):
         raise SkillError("本次调用需要单独授权。")
     return await _exchange(skill, arguments, confirmed=confirmed)
 
@@ -440,14 +476,20 @@ async def run_skill(match_result, llm, *, confirmed=False):
     control = skill.folder == bundled() / "annotate" and query.startswith("控件 ")
     async with asyncio.timeout(min(6, spec.timeout) if control else spec.timeout):
         values = {"$input": query}
+        original = None
         if control:
             # Keep the existing MCP schema without capturing or sending any pixels.
             values["$screen"] = ""
         elif spec.screen:
             await _check_approval(skill)
-            from .actions.windows_executor import capture_windows_screen
-            frame = await asyncio.to_thread(capture_windows_screen, max_edge=spec.max_edge,
-                                            jpeg_quality=spec.jpeg_quality)
+            from .actions.windows_executor import capture_windows_screen, encode_windows_frame
+            params = dict(max_edge=spec.max_edge, jpeg_quality=spec.jpeg_quality)
+            if skill.save_annotated:
+                from .native_capture import capture
+                original = await asyncio.to_thread(capture)
+                frame = await asyncio.to_thread(encode_windows_frame, original, **params)
+            else:
+                frame = await asyncio.to_thread(capture_windows_screen, **params)
             values["$screen"] = base64.b64encode(frame.jpeg_bytes).decode("ascii")
         args = {k: values.get(v, v) if isinstance(v, str) else v for k, v in spec.arguments.items()}
         result = await call_tool(skill, args, confirmed=confirmed)
@@ -464,4 +506,10 @@ async def run_skill(match_result, llm, *, confirmed=False):
             items = await translate(items, query, llm)
         elif len(items) > 6:
             raise SkillError("一次最多显示六条旁注。")
-        return "\n".join(item["text"] for item in items)[:4000], items
+        text = "\n".join(item["text"] for item in items)[:4000]
+        if original is not None:
+            from .native_capture import annotated_image, deliver
+            composed = await asyncio.to_thread(annotated_image, original, items)
+            saved = await asyncio.to_thread(deliver, composed)
+            text = saved + "\n" + text
+        return text, items

@@ -757,12 +757,21 @@ class SkyDiveRuntime:
     async def _run_skill(self, goal, source, skill):
         from ..windows_skills import SkillError, run_skill
         from ..skill_install import Package, install
+        from ..native_capture import CaptureRequest, execute
+        from ..desktop_skills import InputError
         self._tasks_processed += 1
         self._user_request_count += 1
         try:
             await self._emit("task.started", goal=goal, source=source)
             try:
-                if isinstance(skill, Package):
+                if isinstance(skill, CaptureRequest):
+                    if self.shelf:
+                        self.shelf.before("本地截图")
+                    try:
+                        text, notes = await execute(skill), []
+                    except InputError as exc:
+                        raise SkillError(str(exc)) from exc
+                elif isinstance(skill, Package):
                     text, notes = await install(self, skill), []
                 elif self.plan and self.plan.direct:
                     approval = await self.plan.authorize(self, *skill)
