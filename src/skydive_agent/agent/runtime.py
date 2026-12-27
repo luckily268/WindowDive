@@ -2224,7 +2224,9 @@ class SkyDiveRuntime:
                     issue = await plan.verify_completion(self)
                     retry = False
                     if issue:
-                        issue = "交付未确认。" + issue
+                        repair = await plan.request_repair(self, issue) if limit <= 0 or step + offset < limit else ""
+                        retry = bool(repair)
+                        issue = repair or "交付未确认。" + issue
                     elif plan.needs_review():
                         stage = "milestone_review"
                         latest = post_think_frames[-1] if post_think_frames else post_frame

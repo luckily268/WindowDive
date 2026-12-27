@@ -160,6 +160,28 @@ def requirements(goal, updates=()):
             "reason": bool(re.search("理由|原因", text))}
 
 
+def repair_gap(criteria, query, report):
+    """Only additive changes to an identified workbook. Never suggest deleting excess rows."""
+    if (not criteria or not matches(criteria, query) or report.get("stale")
+            or not report.get("文件摘要") or (criteria["desktop"] and report.get("位置") != "桌面")):
+        return ""
+    rows = report.get("数据行")
+    if type(rows) is not int or rows < 0 or (criteria["rows"] and rows > criteria["rows"]):
+        return ""
+    issues = report.get("问题", [])
+    if len(issues) != report.get("问题总数") or any(
+            not re.fullmatch(r"没有数据行|应有\d+行，实际\d+行|第\d+行缺少嵌入图片", s) for s in issues):
+        return ""
+    gaps = []
+    if rows < criteria["rows"]:
+        gaps.append(f"已有{rows}行，还需补充{criteria['rows'] - rows}行")
+    if criteria["pictures"] and report.get("配图行", 0) < rows:
+        gaps.append("补齐缺失的行内图片")
+    if criteria["reason"] and rows and report.get("理由完整") is False:
+        gaps.append("补齐缺失的理由")
+    return "，".join(gaps)
+
+
 def pending_query(criteria, checks, goal, updates):
     """Only inspect an explicit, unambiguous target or one previously checked."""
     if not criteria or any(r.get("通过") is not True for r in checks.values()):

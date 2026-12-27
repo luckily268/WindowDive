@@ -108,6 +108,9 @@ class TaskShelf:
         if plan and not plan.direct:
             job.update(steps=plan.steps, completed=plan.completed, facts=plan.facts,
                        review_required=plan.review_required,
+                       review_feedback=plan.review_feedback, review_progress=plan.review_progress,
+                       review_retries=plan.review_retries, repairs=plan.repairs, repair_gaps=plan.repair_gaps,
+                       pending_recheck=plan.pending_recheck, prior_facts=plan.prior_facts,
                        control_scan_done=plan.control_scan_done, controls_unavailable=plan.controls_unavailable,
                        verification_issue=plan.failed_check(), results=plan.results[-6:], checks=plan.checks, evidence=plan.evidence,
                        updates=plan.updates, calls=plan.calls,

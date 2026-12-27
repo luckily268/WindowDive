@@ -143,6 +143,55 @@ def test_long_burst_keeps_error_and_both_ends():
     assert len(json.loads(summary)["actions"]) <= 24
 
 
+def test_long_plan_keeps_candidates_and_repair_limits_on_resume(tmp_path):
+    from skydive_agent.agent.tasks import TaskShelf
+
+    async def run():
+        responses = [LLMCallResult("not JSON")]
+        responses.extend(reply(steps=["收集", "交付"], completed=1, facts=[f"条目{i}"]) for i in range(18))
+        model = NS(reflect_low_thinking=AsyncMock(side_effect=responses))
+        runtime = NS(llm=model, _emit=AsyncMock())
+        plan = Plan("整理资料并交付")
+        for _ in range(18):
+            await plan.advance(runtime, "本轮进展")
+        assert model.reflect_low_thinking.await_count == 19 and not plan.planner_fallbacks
+        assert plan.facts == ["条目17"] and plan.prior_facts == [f"条目{i}" for i in range(5, 17)]
+        plan.review_progress = 1
+        plan.review_retries = plan.repairs = 2
+        plan.review_feedback = {"missing": "尚未保存"}
+        plan.repair_gaps = ["缺图", "缺行"]
+        plan.pending_recheck = "文件.xlsx"
+        shelf = TaskShelf(tmp_path / "jobs.db")
+        try:
+            shelf.make(plan.goal, "auto")
+            shelf.snapshot(plan, None)
+            shelf.finish(False, "暂停")
+            restored = Plan(plan.goal)
+            restored.restore(shelf.available()[0])
+            assert restored.review_feedback == plan.review_feedback
+            assert restored.repair_gaps == plan.repair_gaps and restored.pending_recheck == plan.pending_recheck
+            assert restored.repairs == restored.review_retries == 2
+            assert restored.review_progress == 1
+            context = json.loads(restored.context())
+            assert context["facts_to_recheck"] == plan.facts + plan.prior_facts
+            assert not context["verified_facts"]
+            restored.supplement("改成只要摘要")
+            assert not restored.pending_recheck and not restored.prior_facts and not restored.review_feedback
+        finally:
+            shelf.close()
+    asyncio.run(run())
+
+
+def test_bad_repair_plan_never_falls_through_to_execution():
+    async def run():
+        plan = Plan("整理资料")
+        plan.review_feedback = {"missing": "缺少证据"}
+        llm = NS(reflect_low_thinking=AsyncMock(return_value=LLMCallResult("invalid")))
+        await plan.advance(NS(llm=llm, _emit=AsyncMock()))
+        assert plan.denied and llm.reflect_low_thinking.await_count == 2
+    asyncio.run(run())
+
+
 def test_amendment_invalidates_unconfirmed_facts():
     async def run():
         plan = Plan("整理报价")
