@@ -148,6 +148,15 @@ def test_session_skill_text_and_voice(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows OCR")
 def test_real_ocr_with_synthetic_document(monkeypatch):
+    import os
+
+    # Windows Server runners don't guarantee the optional Windows OCR language
+    # components. Exercise the same reader MCP end to end with our pinned engine.
+    # Local Windows runs use the native OCR path by default.
+    if os.environ.get("WINDOWDIVE_TEST_OCR") == "rapidocr":
+        from skydive_agent.desktop_skills import installed
+        assert installed("ocr"), "Install the isolated OCR profile before running the RapidOCR test"
+        enable("ocr")
     enable("reader")
     assert skills.match("框出第二段并在旁边翻译")[0].manifest.id == "reader"
     assert not skills.match("框出第一行")
