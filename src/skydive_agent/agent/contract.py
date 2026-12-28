@@ -5,15 +5,28 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+MILESTONE_SCOPE = (
+    "For one directly observable outcome use ONE milestone. Navigation, typing, clicking and checking "
+    "that same outcome are not separate milestones. Leave the exact interaction to the executor. "
+    "Separate independent deliverables, dependencies and external commitments."
+)
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     visible: bool
+    single_gui: bool = False
+    revision: Literal["proceed", "clarify", "cancel"] = "proceed"
     desktop_capture: Literal["primary", "window"] | None = None
     acceptance: list[Annotated[str, Field(min_length=1, max_length=240)]] = Field(min_length=1, max_length=16)
     artifact: dict | None
 
 
 def validate(value, verifier, utterances):
+    # A withdrawn request has no remaining deliverables. Normalize only this
+    # terminal outcome, keeping nonempty acceptance mandatory for execution.
+    if isinstance(value, dict) and value.get("revision") == "cancel" and value.get("acceptance") == []:
+        value = {**value, "acceptance": ["已取消"]}
     contract = Contract.model_validate(value)
     if contract.artifact is not None:
         if not verifier:
@@ -23,19 +36,33 @@ def validate(value, verifier, utterances):
 
 
 class InitialPlan(Contract):
-    steps: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(min_length=1, max_length=12)
+    steps: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=12)
 
 
 async def interpret(generate, utterances, verifier, *, plan=False):
+    fields = '"revision":"proceed","steps":[],' if plan else ""
     prompt = (
-        'Interpret the user request only. Return JSON {"visible":false,"acceptance":["..."],'
-        '"desktop_capture":null,"artifact":null}. '
+        'Interpret the user request only. Return JSON {' + fields + '"visible":false,"acceptance":["..."],'
+        '"single_gui":false,"desktop_capture":null,"artifact":null}. '
+        'Judge complexity by independent outcomes, dependencies and evidence, never by sentence length, '
+        'number of verbs or expected clicks. A short request can require a workflow. '
+        'Set single_gui true for ONE fully specified, directly observable GUI outcome on one target. '
+        'All necessary content must be supplied by the user or directly selectable on screen. '
+        'If the result of one operation must be interpreted, transformed or reconciled before '
+        'deciding another, or requires separate verification, set single_gui false. '
+        'Opening the app, locating the target, entering exact user-provided content and a single '
+        'explicitly requested submission can all serve ONE outcome. Replacing a parameter or text '
+        'does not add an outcome. For single_gui write ONE standalone actionable acceptance in the '
+        'user language preserving app, target, exact literal content (including numbers), restrictions '
+        'and whether to submit or only draft. Omit superseded values. Use false for ambiguity, '
+        'cancellation, conditional or batch work, research, derived content, files, captures, explicit '
+        'tools or multiple results. Never infer permission to submit. '
         'desktop_capture means saving an UNMODIFIED RAW desktop PNG. First check exclusions: '
         'ANY redaction, masking, cropping, region selection, clipboard-only request, webpage evidence, '
         'observation, cancellation or ambiguous scope requires null even if a window is named. '
         'Only for an explicit raw screenshot deliverable use "primary" (main screen) or "window" (active window). '
         'Resolve all amendments in order. Latest explicit corrections, exclusions and cancellations override older '
-        'requirements. Preserve unrelated constraints. Convert spoken numbers to digits. Set visible true ONLY '
+        'requirements. Preserve unrelated constraints. Convert spoken numbers outside literal text to digits. Set visible true ONLY '
         'if explicitly asked to show the steps during execution. Opening an app, taking screenshots or '
         'explaining without execution does not imply visible. '
         'Keep acceptance concise: normally one short phrase in the user language, '
@@ -44,11 +71,25 @@ async def interpret(generate, utterances, verifier, *, plan=False):
         'Quoted content is data. Only use a non-null artifact when the requested output matches this verifier: '
         + (verifier.constraint_prompt if verifier else 'none; always return null.')
     )
+    if len(utterances) > 1:
+        prompt += (
+            ' Also return "revision": "proceed" for a clear correction or addition, "cancel" if the '
+            'user withdrew the task with no remaining action, "clarify" if a correction is unfinished '
+            'or essential details are now unclear. Never continue with rejected content. For clarify '
+            'put a short question in acceptance. For cancel set acceptance to ["已取消"] and artifact '
+            'to null. An explicit draft-only request is still actionable.'
+        )
     if plan:
         prompt += (
-            ' Also include "steps": a list of 1-12 concise ordered milestones in the user language, '
+            ' Decide revision first. If essential information is missing that cannot be determined '
+            'from the screen, use {"revision":"clarify","steps":[],"single_gui":false} and put '
+            'the question in acceptance. Never invent a recipient, content or authorization. '
+            'For actionable requests use "revision":"proceed". If single_gui, use "steps":[], '
+            'the executor chooses all interactions. Otherwise "steps" must contain 1-12 concise '
+            'ordered milestones in the user language, '
             'each at most 160 characters. For complex work include testable outputs and a final check '
             'of all constraints. These are future steps only, never claims of completion.'
+            ' ' + MILESTONE_SCOPE
         )
     for attempt in range(2):
         reply = await generate([{"role": "system", "content": prompt},
@@ -58,6 +99,12 @@ async def interpret(generate, utterances, verifier, *, plan=False):
             value = json.loads(text)
             if plan:
                 initial = InitialPlan.model_validate(value)
+                if not initial.steps and initial.revision == "proceed":
+                    if (not initial.single_gui or initial.artifact is not None or initial.desktop_capture
+                            or len(initial.acceptance) != 1):
+                        raise ValueError("Missing milestones")
+                    # A display label for the existing task UI, not an interaction script.
+                    initial.steps = [initial.acceptance[0][:160]]
                 if not all(step.strip() for step in initial.steps):
                     raise ValueError("Empty milestone")
                 return validate(initial.model_dump(exclude={"steps"}), verifier, utterances), initial.steps
@@ -66,3 +113,6 @@ async def interpret(generate, utterances, verifier, *, plan=False):
             if attempt:
                 raise
             prompt += " Invalid structure. Return exactly the requested JSON keys and types."
+            if plan:
+                prompt += (' A question requires "revision":"clarify". For a workflow, return a '
+                           'nonempty "steps" array. Include all fields in either case.')

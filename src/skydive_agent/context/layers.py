@@ -33,6 +33,33 @@ def desktop_snapshot():
         return {}
 
 
+def edit_focus(*, browser=False):
+    """Bind a short edit to the foreground window and focused Win32 control."""
+    import ctypes
+    from ctypes import wintypes
+
+    class GuiThreadInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("active", wintypes.HWND), ("focus", wintypes.HWND),
+                    ("other", wintypes.HWND * 4), ("caret", wintypes.RECT)]
+
+    try:
+        info = GuiThreadInfo()
+        info.size = ctypes.sizeof(info)
+        if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+            return None
+        if not info.active or not info.focus or info.flags & 0x1e:
+            return None
+        if browser:
+            from ..actions.tab_target import foreground_target
+            target = foreground_target()
+            if not target or target[0] != info.active:
+                return None
+        return info.active, info.focus
+    except (AttributeError, OSError, ImportError):
+        return None
+
+
 def _read_desktop():
     import ctypes
     from ..actions.windows_executor import get_windows_primary_bounds

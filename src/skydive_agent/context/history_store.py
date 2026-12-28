@@ -415,6 +415,9 @@ class HistoryStore:
             decision=decision.model_dump(),
         )
 
+    def log_timing(self, source, status, timing):
+        self._append_event("task_timing", source=source, status=status, **timing)
+
     def log_task_outcome(self, status, stage, steps, plan, reflection_retries):
         """Record the actual verdict after file checks and milestone review, without task content."""
         self._append_event(

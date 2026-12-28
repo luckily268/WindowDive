@@ -35,6 +35,23 @@ def automatic_mode(goal, complex_task):
     return "standard"
 
 
+def guarded_effect(command):
+    """Compare dispatched effects, independent of spelling or model output format."""
+    verb, args = command.verb, command.args
+    if verb in ("click", "right_click", "double_click"):
+        button = "right" if verb == "right_click" else str(args.get("button", "left")).lower()
+        return "click", button, args.get("x"), args.get("y")
+    if verb == "type":
+        return "type", args.get("text")
+    if verb in ("press", "hotkey"):
+        keys = tuple(str(k).lower() for k in args.get("keys") or ())
+        if "enter" in keys or "return" in keys:
+            return ("enter",)
+        if keys in (("ctrl", "v"), ("control", "v"), ("shift", "insert")):
+            return ("paste",)
+    return None
+
+
 class TaskPolicy:
     def __init__(self, key, goal, complex_task):
         self.automatic = key == "auto"
@@ -64,6 +81,11 @@ class TaskPolicy:
         self.tool_limit = min(self.tool_ceiling, expanded) if self.tool_ceiling else expanded
         self.tool_progress = 0
         return True
+
+    def direct_limit(self):
+        # A high initial complexity estimate should not force a checkpoint after
+        # just six clicks on a single target. The total task cap still applies.
+        return max(self.burst, MODES["standard"].burst) if self.automatic else self.burst
 
     def observe(self, failed, repeated, stale):
         trouble = failed or repeated or stale

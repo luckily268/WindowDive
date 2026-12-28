@@ -17,6 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import __version__
+from .timing import timed
 
 
 class SkillError(Exception):
@@ -167,20 +168,29 @@ def _digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-def discover() -> tuple[list[Skill], list[str]]:
+def discover(*, enabled_only=False) -> tuple[list[Skill], list[str]]:
     state = approvals()
     skills, invalid = [], []
+    if enabled_only and all(key.endswith("SKILL.md") for key in state):
+        return skills, invalid
     for root in (bundled(), home() / "skills"):
         for path in sorted(root.glob("*/skill.json")):
             try:
                 folder = path.parent
-                if folder.is_symlink() or path.stat().st_size > 32768:
+                if folder.is_symlink():
+                    raise ValueError
+                key = str(folder.resolve())
+                if enabled_only and key not in state:
+                    continue
+                if path.stat().st_size > 32768:
                     raise ValueError
                 spec = Manifest.model_validate_json(path.read_bytes())
                 if not (folder / spec.command).is_file():
                     raise ValueError
                 digest = _digest(folder)
-                skills.append(Skill(folder, spec, digest, state.get(str(folder.resolve())) == digest))
+                enabled = state.get(key) == digest
+                if enabled or not enabled_only:
+                    skills.append(Skill(folder, spec, digest, enabled))
             except (OSError, ValueError, RecursionError):
                 invalid.append(path.parent.name)
     return skills, invalid
@@ -209,7 +219,7 @@ def match_screen_task(text: str, *, partial=False):
             return '请输入「截图标注 关键词|旁注 并保存」或四个区域百分比和旁注。'
     else:
         return None
-    for item in discover()[0]:
+    for item in discover(enabled_only=True)[0]:
         if item.folder == bundled() / folder and item.enabled:
             return replace(item, save_annotated=save), query
     name = {'ocr': '高精度中英 OCR', 'reader': '英文段落框选翻译', 'annotate': '屏幕区域标注'}[folder]
@@ -222,9 +232,10 @@ def match(text: str, *, partial=False):
     if not state:
         return None
     matches = []
+    roots = (bundled(), home() / "skills")
     for key in state:
         folder = Path(key)
-        if folder.parent not in (bundled(), home() / "skills"):
+        if folder.parent not in roots:
             continue
         try:
             path = folder / "skill.json"
@@ -526,6 +537,7 @@ async def translate(items, query, llm):
     return [{**items[index], "text": text.strip()}]
 
 
+@timed("skill")
 async def run_skill(match_result, llm, *, confirmed=False):
     if isinstance(match_result, str):
         raise SkillError(match_result)

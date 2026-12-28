@@ -919,14 +919,14 @@ class _WinClientScriptedLLM:
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.calls += 1
         if self.calls == 1:
-            yield (
-                "pen 80 60 240 140 color=coral width=6 ttl=2000\n"
-                'label 250 145 "Win11 Verified" color=mint ttl=2000\n'
-                "double_click 160 90\n"
-                "right_click 100 70\n"
-                'type "double check 中文"\n'
-            )
+            yield "double_click 160 90\n"
+        elif self.calls == 2:
+            yield "right_click 100 70\n"
+        elif self.calls == 3:
+            yield 'type "double check 中文"\n'
         else:
+            yield "pen 80 60 240 140 color=coral width=6 ttl=2000\n"
+            yield 'label 250 145 "Win11 Verified" color=mint ttl=2000\n'
             yield 'say "Windows 全链路验证通过"\ndone "verified"\n'
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
@@ -1037,18 +1037,18 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client.entry.insert(0, "执行Windows全链路测试")
         win_client._on_submit_text()
 
-        # Pump UI ticks until task completes (`llm.calls >= 2` and status returns to LISTENING)
+        # One fresh view per GUI action, followed by the overlay and final reply.
         saw_working_stop_btn = False
         t_done = time.monotonic() + 6.0
         while time.monotonic() < t_done:
             win_client._ui_tick()
             if win_client.stop_btn.packed:
                 saw_working_stop_btn = True
-            if llm.calls >= 2 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
+            if llm.calls >= 4 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
                 break
             time.sleep(0.04)
 
-        assert llm.calls == 2, "Expected Step 1 actions + fresh_frame confirmation + Step 2 done"
+        assert llm.calls == 4, "Expected separate double click, right click, typing and final confirmation"
         win_client._toggle_mic()
         deadline = time.monotonic() + 2
         while (recording.is_set() or sessions[0].live_on) and time.monotonic() < deadline:

@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import agent_skills, windows_skills as skills
 from .delivery import capture_context, workbook_image
-from .contract import validate as validate_contract
+from .contract import MILESTONE_SCOPE, validate as validate_contract
+from ..timing import measure, route, timed
 
 PAGE_SIZE = 20
 
@@ -73,9 +74,6 @@ def visible_steps(text):
 
 def desktop_guidance(text, *, visible=None, infer_capture=True, desktop_capture=None):
     rules = []
-    if re.search(r"微信|聊天框|发消息|发送消息|发给|wechat", text, re.I):
-        rules.append("在当前可见窗口用鼠标和键盘操作。发送前核对会话对象和消息正文，"
-                     "有歧义或缺少授权时先询问，结果不确定时不要重发。")
     if visible is None:
         visible = visible_steps(text)
     if visible:
@@ -106,14 +104,16 @@ def complex_request(text):
 
 
 class Plan:
-    def __init__(self, goal):
+    def __init__(self, goal, *, tool_requested=False):
         self.goal = goal
+        self.tool_requested = tool_requested
         self.contract = None
         self.contract_verifier = None
         self.steps = []
         self.completed = 0
         self.facts = []
         self.updates = []
+        self.compact = False
         self.results = []
         self.checks = {}
         self.verifier = None
@@ -166,8 +166,14 @@ class Plan:
             return self.contract["visible"]
         return visible_steps("\n".join([self.goal, *self.updates]))
 
+    @property
+    def active_goal(self):
+        if self.compact and self.updates:
+            return self.contract["acceptance"][0]
+        return self.goal
+
     def guidance(self):
-        text = "\n".join([self.goal, *self.updates])
+        text = self.active_goal if self.compact else "\n".join([self.goal, *self.updates])
         if self.contract is None:
             return desktop_guidance(text)
         # Only active requirements may trigger procedural hints after an amendment.
@@ -184,8 +190,10 @@ class Plan:
             return False
         try:
             if interpret and (self.contract is None or self.contract_verifier != bool(verifier)):
-                await self.show(runtime, "正在确认任务要求")
-                value = await interpret(utterances, verifier)
+                await self.show(runtime, "正在确认任务要求", resolving=True)
+                route("interpret")
+                with measure("interpret"):
+                    value = await interpret(utterances, verifier)
                 self.contract = validate_contract(value, verifier, utterances)
                 self.contract_verifier = bool(verifier)
             elif self.contract is not None:
@@ -198,6 +206,9 @@ class Plan:
         return True
 
     def supplement(self, update):
+        if self.compact:
+            self.steps = []
+            self.compact = False
         self.controls = ""
         self.recent_views.clear()
         self.previous_result = None
@@ -249,6 +260,8 @@ class Plan:
         self.recovery = job.get("actions", [])[-12:]
 
     def context(self):
+        if self.compact:
+            return json.dumps(dict(goal=self.active_goal, visible=self.visible()), ensure_ascii=False)
         pages = (len(self.evidence) + PAGE_SIZE - 1) // PAGE_SIZE
         page = min(self.evidence_page or pages, pages)
         start = max(0, page - 1) * PAGE_SIZE
@@ -276,6 +289,18 @@ class Plan:
         self.last_attempt = attempt
         return self.repeated_attempts
 
+    def _isolated_gui(self):
+        return (self.contract is not None and len(self.contract["acceptance"]) == 1
+                and bool(self.contract["acceptance"][0].strip()) and not self.review_required
+                and not self.contract.get("desktop_capture") and not self.contract.get("artifact")
+                and not any((self.calls, self.direct, self.guides, self.recovery, self.completed,
+                             self.evidence, self.desktop_receipt, self.repairs, self.resume_recheck,
+                             self.criteria, self.facts, self.prior_facts, self.review_feedback,
+                             self.checks, self.pending_recheck, self.results, self.planner_fallbacks)))
+
+    def single_gui_outcome(self):
+        return self.compact and len(self.steps) == 1 and self._isolated_gui()
+
     def needs_review(self):
         if self.contract is not None:
             return self.review_required or bool(self.criteria) or len(self.contract["acceptance"]) > 1 or len(self.steps) >= 3
@@ -284,6 +309,7 @@ class Plan:
             r"导出|保存|上传|发送|发给|写入|批量|逐一|逐个|工作簿|表格|excel|xlsx|export|upload|save as",
             "\n".join([self.goal, *self.updates]), re.I))
 
+    @timed("delivery_review")
     async def review(self, runtime, evidence, frame, proposed_reply):
         """Read-only audit. Only the ordinary executor may repair a missing deliverable."""
         await self.show(runtime, "逐项核验任务结果")
@@ -397,6 +423,7 @@ class Plan:
         return ("先核对原文件，仅补齐已核验的缺口：" + gap +
                 "。保留已有数据，不重建文件，不重复提交或发送。保存后重新核验，目标不明确时暂停。")
 
+    @timed("verification")
     async def verify_completion(self, runtime):
         """At most one missing read-only check. Never retry production actions here."""
         item = self.check_tool
@@ -439,7 +466,7 @@ class Plan:
             runtime.shelf.snapshot(self, policy)
         return issue
 
-    async def show(self, runtime, status, **extra):
+    async def show(self, runtime, status, *, resolving=False, **extra):
         self.status = status
         acceptance = self.verifier.describe(self.criteria) if self.verifier else ""
         if self.contract:
@@ -447,8 +474,8 @@ class Plan:
                 "全程可见" if self.visible() else "",
                 acceptance or "；".join(self.contract["acceptance"])[:320],
             ]))
-        await runtime._emit("task.plan", goal=self.goal, steps=self.steps, completed=self.completed,
-                            status=status, updates=self.updates, amendable=not self.direct,
+        await runtime._emit("task.plan", goal=self.active_goal, steps=self.steps, completed=self.completed,
+                            status=status, updates=[] if self.compact or resolving else self.updates, amendable=not self.direct,
                             acceptance=acceptance,
                             screenshots=len(self.evidence), guides=list(self.guides), **extra)
 
@@ -504,6 +531,7 @@ class Plan:
             return skills.ControlApproval(target)
         return approved
 
+    @timed("permission")
     async def confirm(self, runtime, prompt):
         code = "".join(secrets.choice("123456789") for _ in range(3))
         future = asyncio.get_running_loop().create_future()
@@ -527,31 +555,43 @@ class Plan:
         self.refresh_for_mouse = True
         await self.show(runtime, self.controls)
 
-    async def advance(self, runtime, evidence="", suggestion=""):
+    @timed("planning")
+    async def advance(self, runtime, evidence="", suggestion="", *, require_plan=False, allow_first_action=False):
         """Refresh milestones before GUI work and at verification boundaries."""
+        self.compact = False
         session_dir = getattr(getattr(runtime, "history", None), "session_dir", None)
         if session_dir:
             self.capture_root = session_dir.absolute().parent
         self.changed_desktop = False
         self.refresh_for_mouse = False
-        catalog = [s for s in (await asyncio.to_thread(skills.discover))[0] if s.enabled]
-        enabled, _ = await asyncio.to_thread(agent_skills.discover, enabled_only=True)
-        guides = {g.manifest.name: g for g in enabled}
-        self.guides = {name: item for name, item in self.guides.items() if guides.get(name) == item}
-        verifier = skills.verification_skill(catalog)
+        require_plan = require_plan or self.tool_requested
         layers = getattr(runtime, "layers", None)
         initial = getattr(runtime.llm, "initial_task", None)
         # Only fuse a pristine user-only GUI plan. Tool selection, history and desktop
         # observations must never influence the interpretation of user constraints.
-        if (initial and self.contract is None and not guides and not self.updates
+        pristine = (initial and self.contract is None and not self.guides and not self.updates
                 and not any((self.steps, self.calls, self.recovery, self.results, self.evidence,
                              self.pending_recheck, self.resume_recheck, self.facts, self.prior_facts,
                              self.review_feedback, evidence, suggestion, getattr(layers, "matches", ""),
-                             getattr(getattr(layers, "desktop", None), "target", None)))
-                and all(skills.capability(s) == "verify" for s in catalog)):
+                             self.criteria, self.review_required, self.desktop_receipt, self.checks,
+                             getattr(getattr(layers, "desktop", None), "target", None))))
+        # Installed tools are not evidence of intent. On escalation the planner
+        # re-reads grants and validates deliverables against the original request.
+        if (pristine and allow_first_action and not require_plan and not self.direct
+                and not self.visible() and not control_request(self.goal)
+                and not page_controls_requested(self.goal)):
+            return "first_action"
+        catalog, _ = await asyncio.to_thread(skills.discover, enabled_only=True)
+        verifier = skills.verification_skill(catalog)
+        enabled, _ = await asyncio.to_thread(agent_skills.discover, enabled_only=True)
+        guides = {g.manifest.name: g for g in enabled}
+        self.guides = {name: item for name, item in self.guides.items() if guides.get(name) == item}
+        if pristine and not guides and not self.tool_requested and all(skills.capability(s) == "verify" for s in catalog):
             await self.show(runtime, "正在规划")
             try:
-                value, steps = await initial([self.goal], verifier)
+                route("interpret")
+                with measure("interpret"):
+                    value, steps = await initial([self.goal], verifier)
                 self.contract = validate_contract(value, verifier, [self.goal])
                 self.contract_verifier = bool(verifier)
                 self.steps = steps
@@ -561,8 +601,28 @@ class Plan:
             initial = None
         if not await self.resolve_contract(runtime, verifier):
             return
+        revision = (self.contract or {}).get("revision")
+        if revision in ("clarify", "cancel"):
+            route(revision)
+            self.denied = True
+            message = "已取消" if revision == "cancel" else "请补充说明 · " + self.contract["acceptance"][0]
+            await self.show(runtime, message)
+            return
         self.check_tool = next((s for s in catalog if skills.capability(s) == "verify"
                                 and skills.verification_skill([s]) is self.verifier), None)
+        # Consume the interpretation directly, without a second planner call per correction.
+        # Evidence, tool work and recovery always go through the normal planner.
+        preference = self.updates[-1] if self.updates else self.goal
+        if (not require_plan and getattr(getattr(runtime, "policy", None), "automatic", False)
+                and not evidence and not suggestion and self._isolated_gui()
+                and not control_request(preference) and not page_controls_requested(preference)
+                and self.contract.get("single_gui")):
+            self.compact = True
+            route("direct")
+            self.steps = [self.contract["acceptance"][0][:160]]
+            await self.show(runtime, "执行中")
+            return
+        route("replan" if evidence or suggestion or self.recovery else "milestones")
         if initial and self.steps:
             self.review_required = self.needs_review()
             await self.show(runtime, "执行中")
@@ -580,7 +640,6 @@ class Plan:
         await self.show(runtime, "正在核对补充要求" if self.updates else "正在规划")
         # Filter before numbering. Neither previous tool output nor a model's proposed
         # next action may opt a task into inspecting the foreground application.
-        preference = self.updates[-1] if self.updates else self.goal
         native = not self.controls_unavailable and control_request(preference)
         page = not self.controls_unavailable and not self.control_scan_done and page_controls_requested(preference)
         bundled = skills.bundled()
@@ -603,7 +662,7 @@ class Plan:
                 if item.manifest.name == "excel-mcp-server":
                     entry["workbook_directory"] = str(skills.home() / "workbooks")
         prompt = (
-            'Plan a desktop task. Return ONLY JSON {"steps":["short Chinese milestone"],'
+            'Plan a desktop task. ' + MILESTONE_SCOPE + ' Return ONLY JSON {"steps":["short Chinese milestone"],'
             '"completed":0,"facts":[],"tool":0,"query":""}. 1-12 ordered milestones, completed is '
             'the count of verified consecutive milestones. Decompose complex work into concrete, testable '
             'outputs and a final check of every requirement (counts, sources, format and destination). '
@@ -707,7 +766,8 @@ class Plan:
                 if planning_frame is not None:
                     messages[-1] = runtime.memory._format_message("user", messages[-1]["content"], planning_frame)
                 for attempt in range(2):
-                    reply = await runtime.llm.reflect_low_thinking(messages)
+                    with measure("planner_model"):
+                        reply = await runtime.llm.reflect_low_thinking(messages)
                     try:
                         proposal = Proposal.model_validate_json(
                             reply.content.strip().removeprefix('```json').removesuffix('```').strip())

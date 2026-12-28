@@ -14,7 +14,8 @@ from . import InputError
 
 
 constraint_prompt = (
-    'For creating or editing an Excel workbook return artifact with ALL fields: '
+    'For creating or editing an Excel workbook always return artifact, even when the target '
+    'filename or data to enter is not provided. Preserve the known constraints with ALL fields: '
     '{"filename":"","rows":0,"budget":"","pictures":false,"desktop":false,"reason":false,'
     '"distinct":false,"sources":false}. Use literal user-supplied .xlsx basename only, otherwise empty. '
     'rows is the requested exact number of data rows, 0 if unknown. budget is a decimal string for the '

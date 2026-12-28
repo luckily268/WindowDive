@@ -1490,7 +1490,7 @@ class MiniSkydiveWindowsClient:
                 self.wake_word = bool(payload)
                 if changed and not self.live_on and not getattr(self.panel, "voice_setup", None):
                     self._mute_mic(standby=self.wake_word)
-            elif self.panel and kind in ("connected", "say.preview", "task.shelf", "task.plan", "task.voice_update", "task.updated", "task.outcome", "error", "action", "hearing",
+            elif self.panel and kind in ("connected", "say.preview", "task.shelf", "task.plan", "task.voice_update", "task.updated", "task.outcome", "task.review", "error", "action", "hearing",
                                          "pet_action", "pet_action_end", "pet.transcript",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 previous = self.panel.new_version
@@ -1681,7 +1681,7 @@ class MiniSkydiveWindowsClient:
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1862,7 +1862,7 @@ class MiniSkydiveWindowsClient:
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
                                     threading.Thread(target=self._read_panel_settings, daemon=True).start()
-                            elif etype in ("task.plan", "task.shelf", "task.voice_update"):
+                            elif etype in ("task.plan", "task.shelf", "task.voice_update", "task.review"):
                                 self.ui_queue.put((etype, d))
                             elif etype in ("task.updated", "task.outcome"):
                                 task_running = etype == "task.updated" and d.get("state") == "active" and not d.get("skill")

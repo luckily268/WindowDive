@@ -18,8 +18,9 @@ ENV = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "LOC
        "PROCESSOR_ARCHITECTURE", "COMSPEC", "USERNAME"}
 
 
-def transcript(rows):
+def transcript(rows, *, timings=False):
     return [dict(prompt=t.prompt, result=t.result, actions=t.actions[-4:], replies=t.replies,
+                 **({"timing": t.timing} if timings and t.timing else {}),
                  stamp=t.stamp, detail=t.detail or (t.latest if t.result and not t.replies else ""))
             for t in rows]
 
@@ -285,7 +286,7 @@ class LiquidPanel:
             v.usage_visible = True
             v.refresh_usage()
         elif a == "history":
-            self.send(history=transcript(v.chat.turns))
+            self.send(history=transcript(v.chat.turns, timings=True))
         elif a == "clear" and not v.chat.active:
             v.chat.turns.clear()
             v.chat_start = None

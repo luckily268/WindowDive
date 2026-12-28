@@ -1084,6 +1084,13 @@ def test_multiline_dsml_and_flower_instant_clear():
     )
     cmds = p.feed(xml) + p.flush()
     assert len(cmds) == 1 and cmds[0].verb == "click" and cmds[0].args["x"] == 598 and cmds[0].args["y"] == 194
+    for marker in ("｜｜DSML｜｜", "||DSML||"):
+        parser = LineActionParser()
+        stream = xml.replace("｜DSML｜", marker)
+        parsed = [cmd for char in stream for cmd in parser.feed(char)] + parser.flush()
+        assert [cmd.raw for cmd in parsed] == ["click 598 194"]
+        assert not parser.feed(stream.split("</" + marker + " invoke>")[0])
+        assert not parser.flush()
 
     for phrase in ("清除这朵花。", "帮我擦掉这幅画", "清掉画笔"):
         c = match_instant_clear(phrase)

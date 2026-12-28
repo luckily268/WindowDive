@@ -118,9 +118,12 @@ class Turn:
     replies: list[str] = field(default_factory=list)
     result: str = ""
     detail: str = ""
+    timing: dict = field(default_factory=dict)
 
     @property
     def latest(self):
+        if self.result == "已执行 · 未核实":
+            return self.detail or "已执行，结果尚未核实。"
         if self.result == "已停止":
             return self.detail or "已停止，可以再次提交。"
         if self.result == "未完成":
@@ -166,18 +169,29 @@ class Conversation:
                 turn.detail = detail
         elif outcome == "completed":
             turn.result = "已完成"
+        elif outcome == "executed":
+            turn.result = "已执行 · 未核实"
         else:
             turn.result = "未完成"
             turn.detail = detail or "请重新提交，或检查模型配置与网络连接。"
-        if self.sound and turn.result != "已停止":
+        if self.sound and turn.result != "已停止" and outcome != "executed":
             self.chime()
 
     def receive(self, kind, value):
         if kind == "task.updated" and value.get("state") == "active":
             self.begin(value.get("title") or "屏幕任务", str(value["task_id"]))
+        elif kind == "task.review":
+            turn = next((t for t in reversed(self.turns) if t.task == str(value["task_id"])), None)
+            if turn and turn is not self.active and turn.result == "已执行 · 未核实":
+                if value.get("confirmed") is True:
+                    turn.result = "已完成"
+                else:
+                    turn.detail = "未能从操作画面确认结果，请核对。没有重试操作。"
         elif kind == "task.voice_update" and self.active and self.active.task == str(value["task_id"]):
             self.active.prompt += "\n" + value["text"]
         elif kind == "task.outcome":
+            if self.active and self.active.task == str(value["task_id"]) and isinstance(value.get("timing"), dict):
+                self.active.timing = value["timing"]
             self.finish(value.get("outcome"), str(value["task_id"]), value.get("reason", ""))
         elif kind == "status":
             self.phase = PHASES.get(value.lower(), value)
@@ -1029,12 +1043,17 @@ class Companion:
             return
         if kind == "task.updated" and value.get("state") == "active" and value.get("task_id") != self.plan.get("task_id"):
             self.plan = {}
+        if kind == "task.review" and self.plan and value.get("task_id") == self.plan.get("task_id"):
+            if value.get("confirmed") is True:
+                self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
         if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             self.plan.pop("code", None)
             self.plan.pop("permission", None)
             outcome, reason = value.get("outcome"), value.get("reason")
             if outcome == "completed":
                 self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
+            elif outcome == "executed":
+                self.plan["status"] = "已执行 · 未核实"
             elif outcome in ("paused", "max_steps", "error"):
                 fallback = {"paused": "已暂停", "max_steps": "已达到步数上限", "error": "执行失败"}
                 if reason and reason != outcome:
@@ -1111,7 +1130,7 @@ class Companion:
             self.pet.begin()
         elif kind == "task.outcome" and was_busy and not self.chat.active:
             outcome = value.get("outcome")
-            self.pet.phase("done" if outcome == "completed" else
+            self.pet.phase("done" if outcome in ("completed", "executed") else
                            "stopped" if outcome in ("cancelled", "superseded", "paused", "stopped") else "error")
         elif kind == "status":
             if value in ("Offline", "Task paused"):

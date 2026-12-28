@@ -9,7 +9,7 @@ import sys
 
 from ..types import ActionCommand
 
-_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "ask"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
@@ -265,6 +265,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if text:
             if first_verb in ("say", "reply", "answer", "popup", "speak"):
                 norm_verb = "say"
+            elif first_verb == "ask":
+                return ActionCommand(verb="escalate", args={"text": text, "clarify": True}, raw=line)
             elif first_verb in ("escalate", "plan"):
                 norm_verb = "escalate"
             else:
@@ -358,12 +360,14 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     return None
 
 
+_DSML_MARKER = r"(?:｜DSML｜|｜｜DSML｜｜|\|DSML\||\|\|DSML\|\|)"
+_DSML_BLOCK_START = re.compile(rf'<{_DSML_MARKER}\s*invoke\s+name=["\'][A-Za-z_]+["\']\s*>')
 _DSML_BLOCK_INVOKE_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
+    rf'<{_DSML_MARKER}\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</{_DSML_MARKER}\s*invoke\s*>',
     re.DOTALL,
 )
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    rf'<{_DSML_MARKER}\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</{_DSML_MARKER}\s*parameter\s*>',
     re.DOTALL,
 )
 
@@ -414,7 +418,7 @@ class LineActionParser:
         s = line.strip()
         if not s:
             return []
-        if self._dsml_buf or ("DSML" in s and "<" in s and "invoke" in s and not parse_action_line(s)):
+        if self._dsml_buf or _DSML_BLOCK_START.match(s):
             self._dsml_buf += line + "\n"
             out: list[ActionCommand] = []
             while True:
@@ -424,7 +428,7 @@ class LineActionParser:
                 synthesized = _dsml_block_to_line(m.group(1), m.group(2))
                 if synthesized and (cmd := parse_action_line(synthesized)) is not None:
                     out.append(cmd)
-                self._dsml_buf = self._dsml_buf[m.end() :]
+                self._dsml_buf = self._dsml_buf[m.end() :].lstrip()
             if "calls>" in s and "</" in s:
                 self._dsml_buf = ""
             return out
