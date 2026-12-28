@@ -3,6 +3,8 @@ package launcher
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -376,14 +378,23 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	pyEnv := BuildPythonEnv(rootDir)
 	brainLogPath := filepath.Join(logDir, "brain.log")
 	ownsBackend := false
+	// A second client can take over shutdown only for this installation.
+	// shutdown_owned checks the recorded ID against the live server again.
+	idFile := filepath.Join(logDir, fmt.Sprintf("backend-%d.id", activePort))
+	var launchID string
 
 	if !alreadyRunning {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return err
+		}
+		launchID = hex.EncodeToString(nonce[:])
 		if info, statErr := os.Stat(brainLogPath); statErr == nil && info.Size() > 0 {
 			_ = os.Rename(brainLogPath, filepath.Join(logDir, "brain.prev.log"))
 		}
 		brainCmd := exec.Command(pythonBin, BuildBrainArgs(rootDir, target, activePort)...)
 		brainCmd.Dir = rootDir
-		brainCmd.Env = pyEnv
+		brainCmd.Env = append(pyEnv, "MINISKYDIVE_LAUNCH_ID="+launchID)
 		var lf *os.File
 		if f, err := os.OpenFile(brainLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); err == nil {
 			lf = f
@@ -419,7 +430,16 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			}
 			return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d (%v; check %s)", activePort, readyErr, brainLogPath)
 		}
-		ownsBackend = true
+		if !phoneMode {
+			_ = os.WriteFile(idFile, []byte(launchID), 0600)
+			ownsBackend = true
+		}
+	} else if !phoneMode && LogInUse(brainLogPath) {
+		if id, err := os.ReadFile(idFile); err == nil && len(id) == 32 {
+			if _, err := hex.DecodeString(string(id)); err == nil {
+				launchID, ownsBackend = string(id), true
+			}
+		}
 	}
 
 	if phoneMode {
@@ -428,7 +448,11 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 		_ = openCmd.Start()
 	}
 
-	clientCmd := exec.Command(pythonBin, BuildClientArgs(rootDir, activePort, ownsBackend && !phoneMode)...)
+	args := BuildClientArgs(rootDir, activePort, ownsBackend)
+	if ownsBackend {
+		args = append(args, "--backend-id", launchID)
+	}
+	clientCmd := exec.Command(pythonBin, args...)
 	clientCmd.Dir = rootDir
 	clientCmd.Env = pyEnv
 	var cf *os.File

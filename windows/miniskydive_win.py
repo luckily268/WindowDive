@@ -56,6 +56,19 @@ _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
 
 
+def _maintenance_locked(signal: Path) -> bool:
+    # A stale file after a crash is not an exit request.
+    if sys.platform != "win32" or not signal.is_file():
+        return False
+    import _winapi
+    try:
+        handle = _winapi.CreateFile(str(signal), _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0, 0)
+    except OSError as exc:
+        return exc.winerror == 32  # ERROR_SHARING_VIOLATION
+    _winapi.CloseHandle(handle)
+    return False
+
+
 def _mic_rms(pcm: bytes) -> float:
     """Measure a block before resampling, without forwarding samples to Tk."""
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
@@ -728,6 +741,7 @@ class MiniSkydiveWindowsClient:
                                          "status_hint": "Listening" if on else "Paused"}))
 
     def _request_owned_backend_shutdown(self) -> bool:
+        self._shutdown_conflict = False
         if not self.owns_backend:
             return False
         if self.backend_id:
@@ -738,7 +752,11 @@ class MiniSkydiveWindowsClient:
             endpoint = urlsplit(self.ws_url)
             if endpoint.hostname != "127.0.0.1" or not endpoint.port:
                 return False
-            return shutdown_owned(endpoint.port, self.backend_id, self.session_id) == 200
+            status = shutdown_owned(endpoint.port, self.backend_id, self.session_id)
+            self._shutdown_conflict = status == 409
+            if status != 200:
+                print(f"[WIN-QUIT] Backend shutdown declined (status={status})", flush=True)
+            return status == 200
         http_base = self._http_base()
         body = json.dumps({"exclude_session": self.session_id}).encode("utf-8")
         req = urllib.request.Request(
@@ -751,6 +769,7 @@ class MiniSkydiveWindowsClient:
             with _NO_PROXY_OPENER.open(req, timeout=1.2) as resp:
                 return int(getattr(resp, "status", 200)) == 200
         except Exception as exc:
+            self._shutdown_conflict = getattr(exc, "code", None) == 409
             print(f"[WIN-QUIT] Backend shutdown notice: {exc}", flush=True)
             return False
 
@@ -759,6 +778,15 @@ class MiniSkydiveWindowsClient:
         self._wake_live_event()
         self._request_owned_backend_shutdown()
         self.root.destroy()
+
+    def _poll_maintenance(self) -> None:
+        if self.stop_flag.is_set():
+            return
+        signal = APP_ROOT / "runs/.maintenance"
+        if not self.panel.chat.active and not self.panel.saving and not self.panel.checking and _maintenance_locked(signal):
+            self._quit_app()
+            return
+        self.root.after(750, self._poll_maintenance)
 
     def _http_base(self) -> str:
         base = self.ws_url.replace("wss://", "https://").replace("ws://", "http://")
@@ -833,12 +861,12 @@ class MiniSkydiveWindowsClient:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _install_update(self, package: tuple[Path, str]) -> None:
+    def _install_update(self, package: tuple[Path, str], retry: int = 0) -> None:
         if self.panel.chat.active or self.panel.saving:
             self.panel.receive("update_download", ("请先完成任务或保存设置", package))
             return
         if not self.owns_backend or not self.session_id or not self.panel.ready:
-            self.panel.receive("update_download", ("请从主实例更新并关闭其他连接", package))
+            self.panel.receive("update_download", ("未连接本机主服务，请从主实例更新", package))
             return
         path, digest = package
         try:
@@ -857,7 +885,20 @@ class MiniSkydiveWindowsClient:
         try:
             with proc.stdin as pipe:
                 if not self._request_owned_backend_shutdown():
-                    self.panel.receive("update_download", ("请先关闭其他实例或会话", package))
+                    # Closing stdin cancels this installer. Retry briefly if an
+                    # old websocket is still deregistering, never force shutdown.
+                    delays = (2500, 7500)
+                    if getattr(self, "_shutdown_conflict", False) and retry < len(delays):
+                        self.panel.receive("update_progress", "等待其他会话退出，稍后自动重试…")
+                        def retry_install():
+                            if not self.stop_flag.is_set() and self.panel.downloaded == package:
+                                if self.panel.chat.active or self.panel.saving:
+                                    self._resume_update()
+                                else:
+                                    self._install_update(package, retry + 1)
+                        self.root.after(delays[retry], retry_install)
+                        return
+                    self.panel.receive("update_download", ("后台未退出，请检查其他客户端或 API 会话后重试", package))
                     return
                 pipe.write(b"install\n")
         except OSError:
@@ -1817,7 +1858,7 @@ class MiniSkydiveWindowsClient:
                             etype = msg.get("type", "")
                             d = msg.get("data") or {}
                             if etype == "session.created":
-                                self.session_id = str(d.get("session") or "")
+                                self.session_id = str(msg.get("session") or d.get("session") or "")
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
                                     threading.Thread(target=self._read_panel_settings, daemon=True).start()
@@ -1963,9 +2004,14 @@ class MiniSkydiveWindowsClient:
         if self.stop_flag.is_set() or not self.panel.downloaded:
             return
         if self.panel.chat.active or self.panel.saving:
-            self.panel.receive("update_progress", "等待任务完成后更新")
+            self.panel.receive("update_progress", "等待任务或设置保存完成后更新")
             self.root.after(2000, self._resume_update)
             return
+        if getattr(self, "owns_backend", False) and (not self.panel.ready or not self.session_id):
+            self.panel.receive("update_progress", "等待本机服务重新连接后更新")
+            self.root.after(2000, self._resume_update)
+            return
+        self.panel.receive("update_progress", "正在安装，完成后将自动重启…")
         self.panel.install_update(self.panel.downloaded)
 
     def _start_tray(self):
@@ -1988,6 +2034,8 @@ class MiniSkydiveWindowsClient:
     def run(self) -> None:
         if self.panel:
             self.root.after(2000, self._poll_release)
+            if (APP_ROOT / "MiniSkydive.exe").is_file() and not (APP_ROOT / ".git").exists():
+                self.root.after(750, self._poll_maintenance)
             self._start_tray()
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()

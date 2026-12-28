@@ -439,7 +439,8 @@
    if(current.preview)return
    detail.append(el('p','mint',current.update||''))
    detail.append(btn(current.checking?'检查或下载中…':'检查更新',()=>post('check'),'row'))
-   if(current.newVersion&&!current.checking)detail.append(btn(current.downloaded?(current.installable?'安装并重启':'打开下载目录'):'下载更新 '+current.newVersion,()=>post('update'),'row primary'))
+   const action=current.downloaded?(current.installable?'安装并重启':'打开下载目录'):(current.installable?'下载并重启 ':'下载更新 ')+current.newVersion
+   if(current.newVersion&&!current.checking)detail.append(btn(action,()=>post('update'),'row primary'))
  }
  screens[7]=()=>{
    toggle('完成提示音',state,'sound',()=>setConfig({sound:state.sound}))
