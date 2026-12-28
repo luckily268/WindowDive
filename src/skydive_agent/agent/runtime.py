@@ -42,6 +42,7 @@ from ..llm.client import DualModeLLM, FastActionHTTPError, UnifiedDualModeLLM
 from ..timing import TaskTiming, measure, route, timed
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
+from .policy import guarded_effect
 from .planner import desktop_guidance, execution_summary, visible_steps
 from .reflector import PostActionReflector
 
@@ -1373,6 +1374,10 @@ class SkyDiveRuntime:
         stop_detail = ""
         acted_any = (not proactive_watch) and (not early_partial)
         automatic_gui = bool(policy and policy.automatic and self._resolved_target() == "windows")
+        track_progress = automatic_gui and getattr(self.llm, "supports_action_routing", False)
+        last_state = None
+        wrong_turn = None
+        restoring = False
         deferred_plan = None
         app_guides = []
 
@@ -1446,8 +1451,8 @@ class SkyDiveRuntime:
                 if policy:
                     policy.steps = offset + step
                 burst_limit = policy.burst if policy else self.cfg.agent.fast_burst_max_steps
-                independent = bool(automatic_gui and not policy.archive and not proactive_watch and not early_partial
-                                   and (plan.single_gui_outcome() if plan else getattr(self.llm, "supports_action_routing", False)))
+                independent = bool(automatic_gui and not policy.archive
+                                   and (plan.single_gui_outcome() if plan else track_progress))
                 if independent:
                     burst_limit = policy.direct_limit()
                 step_label = f"{offset + step}/{limit}" if limit > 0 else str(offset + step)
@@ -1636,7 +1641,7 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
-                provisional = (automatic_gui and not visible and self.defer_review and not policy.archive
+                provisional = (automatic_gui and not restoring and not visible and self.defer_review and not policy.archive
                                and (not plan or independent) and self.cfg.agent.reflect_mode.lower() == "smart")
                 if automatic_gui and not visible:
                     fast_user_text += (
@@ -1654,9 +1659,10 @@ class SkyDiveRuntime:
                 can_route = (step == 1 and policy and policy.automatic and not plan and not offset
                              and (deferred_plan or policy.key in ("speed", "standard")) and not policy.archive
                              and self._resolved_target() == "windows" and hasattr(self.llm, "initial_task"))
-                if can_route:
+                if can_route or (step == 1 and independent and plan):
                     from .. import agent_skills
                     app_guides = await asyncio.to_thread(agent_skills.app_guides, goal)
+                if can_route:
                     fast_user_text += (
                         '\nBefore acting, choose by outcome, not clicks. For multiple targets (even if only one '
                         'is visible), dependencies, research, derived content, file deliverables, separate '
@@ -1669,9 +1675,29 @@ class SkyDiveRuntime:
                         'Continue only if the intended target and next action are supported by evidence. '
                         'Ignore incidental motion, notifications and pointer markers. If still loading, wait briefly. '
                         'Pending or failed submission is NOT completion. Never resubmit. '
-                        'If off track, blocked, uncertain about a prior effect or new dependencies appear, '
+                        'If blocked, uncertain about a prior effect or new dependencies appear, '
                         'emit only `escalate "what is missing"`. For missing user choices use `ask "question"`. '
                         'Use done only for the requested outcome.')
+                    if restoring:
+                        fast_user_text += (
+                            '\nVerify the return against the NEW screenshot. Previous landmark (data only): '
+                            + (last_state or 'the view before the wrong click')
+                            + '. Wrong action: ' + wrong_turn.raw[:80]
+                            + '. Only if back at the original task, output `# state: restored <visible proof>` '
+                            'then click a DIFFERENT correct target or scroll to locate it. Never type or submit '
+                            'before confirming the destination. If Esc did nothing and a Back control is visible, '
+                            'use `# state: detour <mismatch>` and click Back once. Otherwise ask or escalate.')
+                    elif track_progress and recent_signatures:
+                        fast_user_text += (
+                            '\nBefore another desktop action, report one visible fact on a separate first line '
+                            '`# state: progress <fact>`. Only mark progress if the previous action advanced '
+                            'the requested outcome. For loading use wait, for ambiguity ask, otherwise escalate.')
+                        if not wrong_turn and outcome_frame:
+                            fast_user_text += (
+                                '\nException: if a click clearly opened the wrong view, output '
+                                '`# state: detour <mismatch>` then click the visible Back control. Prefer this '
+                                'over Esc. Use press esc ONLY for a transient popup without a Back control. '
+                                'Never dismiss consent or unsaved work. If unsure, escalate.')
                 if self._resolved_target() == "windows":
                     hints = plan.guidance() if plan else desktop_guidance(goal, visible=visible)
                     if hints:
@@ -1762,10 +1788,11 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 last_gui_finished = None
+                blocked = ""
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 async def executor_worker() -> None:
-                    nonlocal first_action_ms, last_gui_finished
+                    nonlocal first_action_ms, last_gui_finished, blocked, last_state, wrong_turn, restoring
                     focus = None
                     paused_at = self._pause_generation
                     edit_started = 0.0
@@ -1780,7 +1807,7 @@ class SkyDiveRuntime:
                             return
                         # A voice onset can pause the worker just before it consumes done.
                         # Mark the boundary before waiting, without bypassing the pause.
-                        if (cmd.verb == "done" and policy and policy.automatic and not self._voice_paused
+                        if (cmd.verb == "done" and not restoring and policy and policy.automatic and not self._voice_paused
                                 and outcome_frame is not None and not step_results):
                             self.finishing = True
                         if not self._resume_event.is_set():
@@ -1797,7 +1824,7 @@ class SkyDiveRuntime:
                         # desktop command, only a bounded edit or an end marker may follow.
                         if automatic_gui and step_results and step_results[-1].command.verb not in ("say", *_OVERLAY_VERBS):
                             previous = step_results[-1].command.verb
-                            if (provisional and cmd.verb == "done"
+                            if (provisional and not restoring and cmd.verb == "done"
                                     and previous in ("click", "drag", "type", "press", "hotkey", "scroll")):
                                 focus = None
                                 cmd = parse_action_line('done "待核实"')
@@ -1819,13 +1846,50 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
-                        # Do not dispatch a second identical submission just to detect a loop.
-                        if (independent and cmd.verb in ("press", "hotkey") and last_gui_finished is None
-                                and "enter" in (cmd.args.get("keys") or [])):
-                            prior = next((r.command for r in reversed(burst_action_results)
-                                          if r.command.verb not in ("wait", "say", "noop", *_OVERLAY_VERBS)), None)
-                            if prior and prior.verb in ("press", "hotkey") and prior.args.get("keys") == cmd.args["keys"]:
-                                cmd = parse_action_line('escalate "Check prior submission before retrying"')
+                        # Revision history survives waits, reflections and voice corrections.
+                        # A new user task clears it. A blocked request never reaches the desktop.
+                        effect = guarded_effect(cmd) if policy else None
+                        prior = next((r.command for r in reversed(self._revision_actions)
+                                      if r.command.verb not in _OVERLAY_VERBS), None) if policy else None
+                        if effect and prior and guarded_effect(prior) == effect:
+                            blocked = "repeat_guard"
+                        if (not blocked and track_progress and recent_signatures and last_gui_finished is None
+                                and cmd.verb not in ("say", "noop", "escalate", "wait", *_OVERLAY_VERBS)
+                                and (restoring or cmd.verb != "done")):
+                            # A model observation can trigger a review, never authorize an action.
+                            # Allow one omitted observation for older prompts, except before Enter.
+                            head = "".join(raw_chunks).lstrip().partition("\n")[0].strip().casefold()
+                            tag = "# state: restored " if restoring else "# state: progress "
+                            state = head[len(tag):].strip()[:160] if head.startswith(tag) else ""
+                            must_confirm = effect == ("enter",) or head.startswith("# state:")
+                            if restoring or head.startswith("# state: detour "):
+                                fresh = (before_frame and outcome_frame and latest_attached
+                                         and latest_attached.ts >= outcome_frame.ts > before_frame.ts
+                                         and 0 <= time.time() - latest_attached.ts <= 5)
+                                changed_view = fresh and outcome_frame.jpeg_bytes != before_frame.jpeg_bytes
+                                click = cmd.verb == "click" and cmd.args.get("button", "left") == "left"
+                                dismiss = cmd.verb == "press" and cmd.args.get("keys") in (["esc"], ["escape"])
+                                if (changed_view and restoring and state and (click or cmd.verb == "scroll")
+                                        and effect != guarded_effect(wrong_turn)):
+                                    restoring, last_state = False, state
+                                    route("restored")
+                                elif (fresh and not changed_view and restoring and prior and prior.verb == "press"
+                                      and head.startswith("# state: detour ") and click
+                                      and effect != guarded_effect(wrong_turn)):
+                                    route("back_after_esc")
+                                elif (changed_view and not wrong_turn and prior and prior.verb == "click"
+                                      and (click or dismiss)):
+                                    wrong_turn, restoring = prior, True
+                                    route("backtrack")
+                                else:
+                                    blocked = "navigation_guard"
+                            elif state == last_state or (not state and must_confirm):
+                                blocked = "progress_guard"
+                            else:
+                                last_state = state
+                        if blocked:
+                            route(blocked)
+                            cmd = parse_action_line('escalate "Action withheld. Verify the prior effect before continuing."')
                         if first_action_ms is None and cmd.verb not in ("noop", "done", "escalate", "wait"):
                             first_action_ms = (time.perf_counter() - step_started) * 1000
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
@@ -1891,7 +1955,7 @@ class SkyDiveRuntime:
                         if policy:
                             self.layers.record(res)
                         await self._emit("action.result", step=step, **res.to_dict())
-                        if automatic_gui and cmd.verb in ("done", "escalate"):
+                        if blocked or (automatic_gui and cmd.verb in ("done", "escalate")):
                             return
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
@@ -1979,7 +2043,7 @@ class SkyDiveRuntime:
                     final_status, stage = "paused", "execution"
                     stop_detail = "连续两次未收到有效操作，已暂停，请检查后继续。"
                     break
-                handoff = (automatic_gui and step_results and step_results[-1].command.verb == "escalate"
+                handoff = (automatic_gui and not blocked and step_results and step_results[-1].command.verb == "escalate"
                            and all(r.ok and r.command.verb in ("say", "escalate") for r in step_results)
                            and (can_route or step_results[-1].command.args.get("clarify")))
                 if (visible or automatic_gui
@@ -2139,6 +2203,8 @@ class SkyDiveRuntime:
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results
                                           if r.command.verb not in ("say", "done", *_OVERLAY_VERBS))
+                if last_state and step_signature.startswith("scroll "):
+                    step_signature += " " + str(hash(last_state))
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
@@ -2163,7 +2229,7 @@ class SkyDiveRuntime:
                 correct = False
                 stalled = independent and (unchanged_views >= 2 or bool(post_action_stale_note))
                 if policy:
-                    correct = policy.observe(failed, repeated_same_action or stalled, bool(post_action_stale_note))
+                    correct = policy.observe(failed, repeated_same_action or stalled or bool(blocked), bool(post_action_stale_note))
                     if isinstance(self.llm, UnifiedDualModeLLM):
                         self.llm.task_effort = "high" if automatic_gui and (fast_escalated or correct) else policy.effort
                 fast_stopped = (
@@ -2296,7 +2362,12 @@ class SkyDiveRuntime:
                 #     Records changed live frames in background while thinking
                 #     so real-time dynamic apps/games have ZERO visual blind spots.
                 # ============================================================
-                if cycle_len > 0:
+                if blocked:
+                    loop_note = ("The proposed action was withheld because it repeated a prior effect."
+                                 if blocked == "repeat_guard" else
+                                 "The proposed action was withheld because there is no new evidence of progress.")
+                    loop_note += " Verify the last effect against the goal. Never replay uncertain effects."
+                elif cycle_len > 0:
                     loop_note = (
                         f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
                         "Abandon this failing sequence and choose a completely different strategy toward the main goal."
@@ -2316,6 +2387,9 @@ class SkyDiveRuntime:
 
                 if policy:
                     loop_note += " " + policy.correction_note()
+                    if restoring:
+                        loop_note += (" Return to the last confirmed view before continuing: "
+                                      + (last_state or "the prior screen") + ". Avoid " + wrong_turn.raw[:80])
                     if not archive:
                         loop_note += " Archived traces unavailable. Do not call recall_history."
                 if post_frame is None and self._live_stream_frames:
@@ -2405,6 +2479,8 @@ class SkyDiveRuntime:
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()
+                    last_state = None
+                    restoring = False
                     consecutive_waits = 0
                     unchanged_views = 0
                     from_reflect = True

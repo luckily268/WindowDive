@@ -232,9 +232,10 @@ def match(text: str, *, partial=False):
     if not state:
         return None
     matches = []
+    roots = (bundled(), home() / "skills")
     for key in state:
         folder = Path(key)
-        if folder.parent not in (bundled(), home() / "skills"):
+        if folder.parent not in roots:
             continue
         try:
             path = folder / "skill.json"

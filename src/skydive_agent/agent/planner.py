@@ -104,8 +104,9 @@ def complex_request(text):
 
 
 class Plan:
-    def __init__(self, goal):
+    def __init__(self, goal, *, tool_requested=False):
         self.goal = goal
+        self.tool_requested = tool_requested
         self.contract = None
         self.contract_verifier = None
         self.steps = []
@@ -563,8 +564,7 @@ class Plan:
             self.capture_root = session_dir.absolute().parent
         self.changed_desktop = False
         self.refresh_for_mouse = False
-        catalog, _ = await asyncio.to_thread(skills.discover, enabled_only=True)
-        verifier = skills.verification_skill(catalog)
+        require_plan = require_plan or self.tool_requested
         layers = getattr(runtime, "layers", None)
         initial = getattr(runtime.llm, "initial_task", None)
         # Only fuse a pristine user-only GUI plan. Tool selection, history and desktop
@@ -573,16 +573,20 @@ class Plan:
                 and not any((self.steps, self.calls, self.recovery, self.results, self.evidence,
                              self.pending_recheck, self.resume_recheck, self.facts, self.prior_facts,
                              self.review_feedback, evidence, suggestion, getattr(layers, "matches", ""),
-                             getattr(getattr(layers, "desktop", None), "target", None)))
-                and all(skills.capability(s) == "verify" for s in catalog))
-        if (pristine and allow_first_action and not require_plan and not catalog and not self.direct
+                             self.criteria, self.review_required, self.desktop_receipt, self.checks,
+                             getattr(getattr(layers, "desktop", None), "target", None))))
+        # Installed tools are not evidence of intent. On escalation the planner
+        # re-reads grants and validates deliverables against the original request.
+        if (pristine and allow_first_action and not require_plan and not self.direct
                 and not self.visible() and not control_request(self.goal)
                 and not page_controls_requested(self.goal)):
             return "first_action"
+        catalog, _ = await asyncio.to_thread(skills.discover, enabled_only=True)
+        verifier = skills.verification_skill(catalog)
         enabled, _ = await asyncio.to_thread(agent_skills.discover, enabled_only=True)
         guides = {g.manifest.name: g for g in enabled}
         self.guides = {name: item for name, item in self.guides.items() if guides.get(name) == item}
-        if pristine and not guides:
+        if pristine and not guides and not self.tool_requested and all(skills.capability(s) == "verify" for s in catalog):
             await self.show(runtime, "正在规划")
             try:
                 route("interpret")

@@ -789,9 +789,157 @@ def test_direct_boundaries_despite_motion(tmp_path, monkeypatch, action, termina
     asyncio.run(run())
 
 
-def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("commands,expected", [
+    (["click 5 6", "click 5 6 left"], ["click", "escalate"]),
+    (['type "甲"', "wait 1", 'type "甲"'], ["type", "escalate"]),
+    (["press enter", "hotkey enter"], ["press", "escalate"]),
+    (["hotkey ctrl+v", "hotkey ctrl+v"], ["hotkey", "escalate"]),
+    (["scroll 1 2 0 35", "scroll 1 2 0 35"], ["scroll", "scroll", "done"]),
+    (['type "甲"', "click 2 3", 'type "甲"'], ["type", "click", "type", "done"]),
+    (["double_click 5 6"], ["double_click", "done"]),
+])
+def test_guard_before_dispatch(tmp_path, monkeypatch, commands, expected):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Repeating(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected planning"))
+
+        async def stream_fast_action(self, messages):
+            i = len(self.prompts)
+            self.prompts.append(str(messages[-1]))
+            if i < len(commands):
+                yield f"# state: progress field {i} visible\n" + commands[i] + "\n"
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        s = await session(tmp_path, Repeating())
+        rt = s.runtime
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开窗口然后按要求操作", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert [cmd.verb for cmd in rt.executor.executed] == expected
+            assert ("repeat_guard" in result["timing"]["routes"]) == ("escalate" in expected)
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("states,expected", [
+    (["", ""], ["click", "click", "escalate"]),
+    (["waiting 目标还在加载", ""], ["click", "escalate"]),
+    (["progress 显示目标列表", "progress 显示目标列表"], ["click", "click", "escalate"]),
+    (["progress 已进入目录", "progress 已选中文件"], ["click", "click", "click", "done"]),
+])
+def test_moving_desktop_requires_new_progress(tmp_path, monkeypatch, states, expected):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Motion(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected initial plan"))
+        async def stream_fast_action(self, messages):
+            turn = len(self.prompts)
+            self.prompts.append(str(messages[-1]))
+            if turn == 3:
+                yield 'done "待核实"\n'
+                return
+            if turn and states[turn - 1]:
+                yield "# sta"
+                yield "te: " + states[turn - 1] + "\n"
+            yield f"click {turn + 1} 5\n"
+
+    async def run():
+        s = await session(tmp_path, Motion())
+        rt = s.runtime
+        rt.defer_review = lambda *args: True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开目录然后选中文件", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert [c.verb for c in rt.executor.executed] == expected
+            trace = result["timing"]
+            assert ("progress_guard" in trace["routes"]) == ("escalate" in expected)
+            assert ("reflection" in trace["phases"]) == ("escalate" in expected)
+            assert "目标" not in str(trace)
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", ["back", "escape", "esc_noop", "same_target", "wrong_page", "submit", "stuck"])
+def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Navigate(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected plan"))
+
+        async def stream_fast_action(self, messages):
+            turn = len(self.prompts)
+            self.prompts.append(str(messages[-1]))
+            if turn == 0:
+                yield 'click 2 3\n'
+            elif turn == 1:
+                yield '# state: progress results list visible\nclick 5 6\n'
+            elif turn == 2:
+                action = {"escape": "press esc", "esc_noop": "press esc", "submit": "press enter"}.get(scenario, "click 1 1")
+                yield '# state: detour unexpected external page\n' + action + '\ndone "ok"\n'
+            elif turn == 3 and scenario == "esc_noop":
+                yield '# state: detour same page with back button\nclick 1 1\n'
+            elif turn == 3 or (turn == 4 and scenario == "esc_noop"):
+                assert "results list visible" in self.prompts[-1] and "click 5 6" in self.prompts[-1]
+                if scenario == "wrong_page":
+                    yield '# state: progress page changed\ntype "private"\n'
+                else:
+                    yield '# state: restored results list and requested item visible\n'
+                    yield "click 5 6\n" if scenario == "same_target" else "click 5 9\n"
+            else:
+                yield 'done "ok"\n'
+
+    async def run():
+        s = await session(tmp_path, Navigate())
+        rt = s.runtime
+        rt.defer_review = lambda *args: True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            image = 3 if scenario in ("stuck", "esc_noop") and seq == 4 else seq
+            return ScreenFrame(str(image).encode(), 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开列表，然后进入指定项目", source="text")
+            result = await asyncio.wait_for(rt._active_task, 6)
+            trace = result["timing"]
+            actions = [c.raw for c in rt.executor.executed]
+            assert actions[:2] == ["click 2 3", "click 5 6"]
+            assert actions.count("click 5 6") == 1
+            if scenario in ("back", "escape", "esc_noop"):
+                back = {"escape": ["press esc"], "esc_noop": ["press esc", "click 1 1"]}.get(scenario, ["click 1 1"])
+                assert actions[2:] == [*back, "click 5 9", 'done "ok"']
+                assert "backtrack" in trace["routes"] and "restored" in trace["routes"]
+                assert "reflection" not in trace["phases"] and "planner_model" not in trace["phases"]
+            else:
+                assert actions[-1].startswith("escalate") and "reflection" in trace["phases"]
+                assert actions[2:-1] == ([] if scenario == "submit" else ["click 1 1"])
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tools", [(), ("browser_view", "workbook_check")])
+def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch, tools):
     from skydive_agent import agent_skills, windows_skills
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    for item in windows_skills.discover()[0]:
+        if item.folder.name in tools:
+            windows_skills.toggle(item)
     for name, app in (("chat", "聊天应用|ExampleChat"), ("other", "其他应用")):
         folder = windows_skills.home() / "skills" / name
         folder.mkdir(parents=True)
@@ -815,6 +963,9 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
         model = Guided()
         s = await session(tmp_path, model)
         rt = s.runtime
+        def unexpected_scan(**kwargs):
+            raise AssertionError("direct execution should not scan MCP packages")
+        monkeypatch.setattr(windows_skills, "discover", unexpected_scan)
         rt.defer_review = lambda *args: True
         async def capture(seq):
             await asyncio.sleep(.01)
@@ -827,6 +978,36 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
             assert "HINT-chat" in model.prompts[0] and "HINT-other" not in model.prompts[0]
             assert "HINT-" not in model.prompts[1]
             assert not {"interpret", "planner_model", "reflection"} & result["timing"]["phases"].keys()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_explicit_tool_precedes_fast_action(tmp_path, monkeypatch):
+    from skydive_agent import windows_skills
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    tools = windows_skills.discover()[0]
+    windows_skills.toggle(next(tool for tool in tools if tool.folder.name == "playwright"))
+
+    class Explicit(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("explicit tool bypassed"))
+
+        async def interpret_task(self, inputs, verifier):
+            return dict(visible=False, single_gui=True, acceptance=inputs, artifact=None)
+
+        async def stream_fast_action(self, messages):
+            assert self.prompts and "playwright" in self.prompts[0]
+            yield 'done "ok"\n'
+
+    async def run():
+        s = await session(tmp_path, Explicit())
+        rt = s.runtime
+        try:
+            await s._start_task("/browser 打开测试页面", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result["status"] == "completed", result.get("error")
+            assert "planner_model" in result["timing"]["phases"]
         finally:
             await rt.aclose()
     asyncio.run(run())

@@ -1203,6 +1203,7 @@ class SkydiveAppSession(TaskControl):
             return
         local = self.runtime.local_command(goal, source)
         skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
+        tool_requested = isinstance(skill, tuple)
         from ..agent.planner import Plan, complex_request, control_request
         from ..agent.policy import TaskPolicy
         eligible = source in ("text", "voice") and self._skills_allowed()
@@ -1291,7 +1292,7 @@ class SkydiveAppSession(TaskControl):
             elif not local and not skill:
                 shelf.make(goal, self.reasoning_mode)
         await self.runtime.begin_policy(policy, goal)
-        self.runtime.plan = Plan(goal) if planned else None
+        self.runtime.plan = Plan(goal, tool_requested=tool_requested) if planned else None
         if shelf and restored and planned:
             self.runtime.plan.restore(restored)
             self.runtime.plan.recovery.append("从检查点恢复，先核验当前窗口与已有结果，不重复已完成操作")
