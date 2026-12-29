@@ -239,7 +239,7 @@ class PetHUD:
             return "执行失败", RED, 0
         self.result = ""
         if plan.get("code"):
-            return "等待授权", AMBER, 0
+            return "等待授权", RED, 0
         if v.task_paused or v.hearing:
             return "等待补充" if v.hearing else "已暂停", AMBER, 0, "pause"
         steps = plan.get("steps") or []

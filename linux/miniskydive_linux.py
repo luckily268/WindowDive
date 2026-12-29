@@ -304,7 +304,7 @@ class MiniSkydiveLinuxClient:
 
         self.origin_x, self.origin_y, self.screen_w, self.screen_h = get_linux_primary_bounds()
         self.root = self.tk.Tk()
-        self.root.title("MiniSkydive")
+        self.root.title("Windive")
         # IMPORTANT on Ubuntu/GNOME/KDE/Wayland: NEVER use `overrideredirect(True)` on the interactive Floating Bar!
         # Window managers deny keyboard focus & IME input to `overrideredirect` windows, making the text box un-typeable.
         # Instead keep `self.root` WM-managed and strip borders via `_MOTIF_WM_HINTS` (decorations=0) + `-topmost`.
@@ -717,7 +717,7 @@ class MiniSkydiveLinuxClient:
             dev_data = {"configured_target": saved_fallback.get("device_target", "linux")}
 
         win = tk.Toplevel(self.root)
-        win.title("MiniSkydive Settings (Linux)")
+        win.title("Windive Settings (Linux)")
         win.configure(bg="#111622")
         win.attributes("-topmost", True)
 
@@ -1390,7 +1390,7 @@ def main() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    ap = argparse.ArgumentParser(description="MiniSkydive Native Linux Companion")
+    ap = argparse.ArgumentParser(description="Windive Native Linux Companion")
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true")

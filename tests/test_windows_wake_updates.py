@@ -216,6 +216,21 @@ def test_setup_resumes_after_disconnect(monkeypatch, tmp_path):
     assert handler.call_args.args[0].headers["Range"] == "bytes=2-"
 
 
+def immediate_stage(monkeypatch, win, client, child, package):
+    client.panel.downloaded = package
+    client.ui_queue = queue.Queue()
+    client.stop_flag = SimpleNamespace(is_set=lambda: False)
+    child.stdout.__enter__.return_value.readline.return_value = b"ready\n"
+    def start(*, target, daemon):
+        def execute():
+            target()
+            kind, payload = client.ui_queue.get_nowait()
+            assert kind == "update_staged"
+            client._finish_update(*payload)
+        return SimpleNamespace(start=execute)
+    monkeypatch.setattr(win.threading, "Thread", start)
+
+
 @pytest.mark.parametrize("allowed", [False, True])
 def test_install_waits_for_shutdown(monkeypatch, tmp_path, allowed):
     from windows import miniskydive_win as win
@@ -234,6 +249,7 @@ def test_install_waits_for_shutdown(monkeypatch, tmp_path, allowed):
     client._quit_app = Mock()
     from unittest.mock import MagicMock
     child = MagicMock()
+    immediate_stage(monkeypatch, win, client, child, package)
     spawn = Mock(return_value=child)
     monkeypatch.setattr(win.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
     monkeypatch.setattr(win.subprocess, "Popen", spawn)
@@ -316,6 +332,7 @@ def test_update_retries_transient_shutdown_conflict(monkeypatch, tmp_path, relea
     client._can_update_in_place = Mock(return_value=True)
     client._quit_app = Mock()
     child = MagicMock()
+    immediate_stage(monkeypatch, win, client, child, package)
     monkeypatch.setattr(win.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
     monkeypatch.setattr(win.subprocess, "Popen", Mock(return_value=child))
     shutdown = Mock(side_effect=[409, 409, 200 if released else 409])

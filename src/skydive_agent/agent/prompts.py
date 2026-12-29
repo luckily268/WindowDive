@@ -10,7 +10,7 @@ import sys
 
 from ..actions.executor import normalize_device_target
 
-# `run_bash` executes on the machine running MiniSkydive (not the controlled device), through
+# `run_bash` executes on the machine running Windive (not the controlled device), through
 # `cmd.exe` on Windows hosts. Only Windows hosts get this hint, so other hosts keep their prompt unchanged.
 _WINDOWS_RUN_BASH_HINT = (
     " On this Windows host it runs through `cmd.exe`: use cmd syntax (`dir`, `type`, `copy`) "
@@ -68,7 +68,7 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
-_SYSTEM_PROMPT_TEMPLATE = """You are MiniSkydive, a 7x24 always-on desktop AI assistant ("You speak, I act").
+_SYSTEM_PROMPT_TEMPLATE = """You are Windive, a 7x24 always-on desktop AI assistant ("You speak, I act").
 __DEVICE_INTRO__
 
 Shared Memory, Grounding & Coordinate Rules:
@@ -150,7 +150,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
 def build_system_prompt(target: str = "macos", *, host_platform: str | None = None) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
-    `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
+    `host_platform` (default `sys.platform`) is the OS running Windive; it decides the `run_bash` shell hint.
     """
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])

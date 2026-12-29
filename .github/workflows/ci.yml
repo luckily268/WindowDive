@@ -108,14 +108,14 @@ jobs:
           WINDOWDIVE_TEST_OCR: rapidocr
         run: pytest -q
 
-      - name: Build MiniSkydive.exe & verify Windows Go launcher + port-conflict live boot
+      - name: Build Windive.exe & verify Windows Go launcher + port-conflict live boot
         working-directory: windows/launcher
         shell: pwsh
         run: |
           $env:MINISKYDIVE_TEST_PYTHON = (python -c "import sys; print(sys.executable)").Trim()
           go test -v ./...
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$env:RUNNER_TEMP\MiniSkydive.exe" ./cmd/launcher
-          if (!(Test-Path "$env:RUNNER_TEMP\MiniSkydive.exe")) { throw "MiniSkydive.exe build failed" }
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$env:RUNNER_TEMP\Windive.exe" ./cmd/launcher
+          if (!(Test-Path "$env:RUNNER_TEMP\Windive.exe")) { throw "Windive.exe build failed" }
 
   macos-app:
     name: macOS Swift App & Python Suite

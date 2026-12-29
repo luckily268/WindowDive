@@ -410,6 +410,9 @@ async def _exchange(skill, arguments, *, confirmed=False):
     if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "screenshot":
         confirmed.consume()
         env["WINDOWDIVE_CAPTURE_WINDOW"] = confirmed.target
+    if isinstance(confirmed, ControlApproval) and skill.folder == bundled() / "clipboard":
+        confirmed.consume()
+        env["WINDIVE_CLIPBOARD_SEQUENCE"] = confirmed.target
     if confirmed and skill.folder == bundled() / "hands":
         env["MINISKYDIVE_CAMERA_APPROVED"] = "1"
     if skill.folder == bundled() / "reader":
@@ -429,7 +432,7 @@ async def _exchange(skill, arguments, *, confirmed=False):
     try:
         intro = await _rpc(proc, 1, "initialize", {
             "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "MiniSkydive", "version": __version__},
+            "clientInfo": {"name": "Windive", "version": __version__},
         })
         if intro.get("protocolVersion") not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
             raise SkillError("不支持该 MCP 协议版本。")

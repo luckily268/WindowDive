@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Core identifiers and defaults shared across MiniSkydiveKit and MiniSkydiveApp.
 public enum MiniSkydiveConstants {
-    public static let appName = "MiniSkydive"
+    public static let appName = "Windive"
     public static let clientName = "MiniSkydive.app/1.0"
     public static let defaultBrainWSURL = "ws://127.0.0.1:8790/v1/session"
     public static let defaultBrainHTTPURL = "http://127.0.0.1:8790"

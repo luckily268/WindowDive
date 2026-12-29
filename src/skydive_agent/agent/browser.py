@@ -1,4 +1,4 @@
-"""Task-bound client of Microsoft's Playwright MCP. Browser tools require per-call approval."""
+"""Task-bound client of Microsoft's Playwright MCP. Navigation, clicks and captures require per-call approval."""
 import hashlib
 import os
 from pathlib import Path

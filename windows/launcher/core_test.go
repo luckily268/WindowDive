@@ -206,6 +206,76 @@ func TestWaitForHealthTimeoutReturnsFalseAndReadLogTail(t *testing.T) {
 	}
 }
 
+func TestRuntimeStampAndLegacyLocation(t *testing.T) {
+	local := t.TempDir()
+	legacy := filepath.Join(local, "Programs", "MiniSkydive")
+	if filepath.Base(programDir(local)) != "Windive" {
+		t.Fatal("wrong default install dir")
+	}
+	if err := os.MkdirAll(filepath.Join(legacy, "runtime"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"runtime/uv.exe", "runtime/bootstrap.ps1", "MiniSkydive.exe"} {
+		if err := os.WriteFile(filepath.Join(legacy, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if programDir(local) != legacy {
+		t.Fatal("should upgrade existing install")
+	}
+	stamp := func(project string) string {
+		if err := os.WriteFile(filepath.Join(legacy, "pyproject.toml"), []byte(project), 0600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := runtimeStamp(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	one := stamp("version = 1\nrequires = original")
+	if one != stamp("version = 2\nrequires = original") || one == stamp("version = 2\nrequires = changed") {
+		t.Fatal("stamp did not track dependency changes")
+	}
+}
+
+func TestClientStartupRequiresSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ready")
+	exited := make(chan error, 1)
+	if waitClient(path, exited, 10*time.Millisecond) != errClientTimeout {
+		t.Fatal("hanging startup accepted")
+	}
+	exited <- nil
+	if waitClient(path, exited, time.Second) == nil {
+		t.Fatal("early exit accepted")
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitClient(path, exited, time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExclusiveMaintenanceLease(t *testing.T) {
+	if os.PathSeparator != '\\' {
+		t.Skip("Windows file sharing")
+	}
+	path := filepath.Join(t.TempDir(), "lock")
+	lease, err := MaintenanceLease(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := MaintenanceLease(path); err == nil {
+		second.Close()
+		t.Fatal("second installer acquired lease")
+	}
+	lease.Close()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("lease still exists")
+	}
+}
+
 func TestLivePythonBrainStartupWithPortConflictFallback(t *testing.T) {
 	pyBin := strings.TrimSpace(os.Getenv("MINISKYDIVE_TEST_PYTHON"))
 	if pyBin == "" {
@@ -268,7 +338,7 @@ func TestLivePythonBrainStartupWithPortConflictFallback(t *testing.T) {
 		t.Fatalf("live Python brain failed to become ready on fallback port %d: %v\nbrain.log:\n%s", activePort, err, ReadLogTail(logPath, 1200))
 	}
 	logTail := ReadLogTail(logPath, 1200)
-	if !strings.Contains(logTail, "[MiniSkydive] Booting local runtime") {
+	if !strings.Contains(logTail, "[Windive] Booting local runtime") {
 		t.Fatalf("expected immediate boot heartbeat in brain.log, got:\n%s", logTail)
 	}
 }

@@ -46,7 +46,7 @@ def test_bounded_ordered_checks(checker, monkeypatch):
 
         async def read(request, llm, *, confirmed):
             nonlocal active, peak
-            assert confirmed and plan.confirm.await_count == 4
+            assert confirmed and plan.confirm.await_count == 0
             item, query = request
             assert item == checker
             active += 1
@@ -86,6 +86,8 @@ def test_batch_rejected_before_dispatch(checker, monkeypatch, case):
             plan.goal += "，全程可见"
         if case == "suffix":
             plan.goal = "核验 财务A.xlsx 和 财务B.xlsx"
+        if case in ("rejected", "revoked"):
+            plan.automatic_read = lambda *_: False  # Exercise explicit per-operation grants.
         if case == "rejected":
             plan.confirm = AsyncMock(side_effect=[True, False])
         if case == "revoked":

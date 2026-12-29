@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>MiniSkydive · 离线预览</title>
+<title>Windive · 离线预览</title>
 <style>
 *{box-sizing:border-box}
 :root{--mint:#96ffe5;--dim:#d1e6e8;--blur:28px;color:#f5ffff;font:14px "Segoe UI Variable","Microsoft YaHei UI",sans-serif}
@@ -123,9 +123,9 @@ dialog .primary{background:var(--mint)}
 </style>
 <canvas id="lake"></canvas>
 <div id="tools">离线预览<button title="切换昼夜" data-icon="moon" onclick="night()"></button></div>
-<button id="bubble" title="展开 MiniSkydive" hidden><span id="pet"></span><canvas id="mini" width="400" height="200"></canvas></button>
+<button id="bubble" title="展开 Windive" hidden><span id="pet"></span><canvas id="mini" width="400" height="200"></canvas></button>
 <main id="panel">
-<header id="drag"><i data-icon="logo"></i><b>MiniSkydive</b><button id="provider" title="切换模型"></button><button title="新对话" data-icon="plus" id="reset"></button><button title="收起到悬浮球" data-icon="minus" id="fold"></button></header>
+<header id="drag"><i data-icon="logo"></i><b>Windive</b><button id="provider" title="切换模型"></button><button title="新对话" data-icon="plus" id="reset"></button><button title="收起到悬浮球" data-icon="minus" id="fold"></button></header>
 <nav><button data-icon="chat">对话</button><button data-icon="tasks">任务</button><button data-icon="gear">设置</button></nav>
 <section id="chat">
 <div id="intro"><button id="voice" title="试听语音交互动效"><canvas id="orb" width="800" height="400"></canvas></button>
@@ -208,7 +208,7 @@ function choose(i){
  refresh()
 }
 function quickMode(){options('推理模式',modes,state.mode,choose)}
-const names=['模型配置','推理模式','语音与控制','屏幕与画面','技能与工具','记忆管理','外观与桌宠','通用设置','关于 MiniSkydive']
+const names=['模型配置','推理模式','语音与控制','屏幕与画面','技能与工具','记忆管理','外观与桌宠','通用设置','关于 Windive']
 function refresh(){
  $('#provider').textContent=providers[state.provider][0];$('#provider').append(svg('down'))
  const sub=[providers[state.provider][3],modes[state.mode][0],state.asr?'远程识别':'本地识别',state.edge+' px',skills.filter(s=>s.enabled).length+' 项启用',state.memory?'已开启':'已关闭',pets[state.pet],'','离线预览']
@@ -337,7 +337,7 @@ const screens=[modelPage,()=>modes.forEach(([name,desc,key],i)=>{
  for(const n of ['检查更新','打开网页控制台','以管理员身份重启'])detail.append(btn(n,()=>notify('离线预览未执行「'+n+'」'),'row'))
  detail.append(btn('退出预览',()=>confirmAction('退出预览','将收起菜单，点击悬浮球即可再次打开。',()=>fold(true)),'row warn'))
 },()=>{
- detail.append(el('h2','','MiniSkydive · Liquid UI'),el('p','','v0.4.0 设计预览 · 非发布版本'),el('p','','github.com/luckily268/MiniSkydive'),btn('检查更新',()=>notify('离线预览不检查网络更新')))
+ detail.append(el('h2','','Windive · Liquid UI'),el('p','','v0.4.0 设计预览 · 非发布版本'),el('p','','github.com/luckily268/Windive'),btn('检查更新',()=>notify('离线预览不检查网络更新')))
 }]
 $('#provider').onclick=quickModel
 $('#bubble').oncontextmenu=e=>{e.preventDefault();fold(false);show(0)}

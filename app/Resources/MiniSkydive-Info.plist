@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>MiniSkydive</string>
+	<string>Windive</string>
 	<key>CFBundleExecutable</key>
 	<string>MiniSkydive</string>
 	<key>CFBundleIconFile</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>MiniSkydive</string>
+	<string>Windive</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -33,13 +33,13 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>MiniSkydive observes your screen so it can understand your visual context and verify actions.</string>
+	<string>Windive observes your screen so it can understand your visual context and verify actions.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>MiniSkydive listens to your voice so you can speak naturally and trigger desktop actions.</string>
+	<string>Windive listens to your voice so you can speak naturally and trigger desktop actions.</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>MiniSkydive uses Apple Events to launch and coordinate apps on your Mac.</string>
+	<string>Windive uses Apple Events to launch and coordinate apps on your Mac.</string>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>MiniSkydive uses Accessibility to click, type, and draw on macOS while stopping immediately when you take over.</string>
+	<string>Windive uses Accessibility to click, type, and draw on macOS while stopping immediately when you take over.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Apache-2.0 License</string>
 </dict>

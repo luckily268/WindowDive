@@ -53,6 +53,62 @@ func TestApplyFiles(t *testing.T) {
 	}
 }
 
+func TestUpgradeRenamesLegacyLauncherAndCanRollBack(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		root, stage, backup := t.TempDir(), t.TempDir(), t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "runtime"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		old := filepath.Join(root, "MiniSkydive.exe")
+		fresh := filepath.Join(root, "Windive.exe")
+		for _, path := range []string{old, filepath.Join(root, "runtime", "uv.exe"), filepath.Join(stage, "Windive.exe")} {
+			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := applyFiles(stage, root, backup, func() error {
+			if fail {
+				return errors.New("boot failed")
+			}
+			return nil
+		})
+		_, oldErr := os.Stat(old)
+		_, newErr := os.Stat(fresh)
+		if (err != nil) != fail || (oldErr == nil) != fail || (newErr == nil) == fail {
+			t.Fatalf("fail=%v apply=%v old=%v new=%v", fail, err, oldErr, newErr)
+		}
+	}
+}
+
+func TestAbandonedStageVersusRecovery(t *testing.T) {
+	work := t.TempDir()
+	if err := prepareWork(work); err == nil {
+		t.Fatal("active legacy installation ignored")
+	}
+	if err := os.WriteFile(filepath.Join(work, ".windive-stage"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, "new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareWork(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, "previous"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	recovery := filepath.Join(work, "previous", "config.toml")
+	if err := os.WriteFile(recovery, []byte("backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareWork(work); err == nil {
+		t.Fatal("overwrote pending recovery")
+	}
+	if data, err := os.ReadFile(recovery); err != nil || string(data) != "backup" {
+		t.Fatal("lost backup")
+	}
+}
+
 func TestBusyWhileLogIsOpen(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows handle sharing")

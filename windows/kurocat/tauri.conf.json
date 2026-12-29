@@ -1,5 +1,5 @@
 {
-  "productName": "MiniSkydive",
+  "productName": "Windive",
   "identifier": "org.miniskydive.companion",
   "build": {
     "frontendDist": "web"
@@ -9,7 +9,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MiniSkydive",
+        "title": "Windive",
         "width": 256,
         "height": 268,
         "visible": false,

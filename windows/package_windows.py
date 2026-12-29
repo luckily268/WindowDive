@@ -41,13 +41,12 @@ def copy(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
-def build(uv: Path, models: Path) -> None:
+def build(uv: Path, models: Path, output: Path = ROOT / 'dist' / 'public') -> None:
     ensure_sensevoice_model(models)
-    output = ROOT / "dist" / "public"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
-        pkg = stage / "MiniSkydive-Windows"
+        pkg = stage / "Windive-Windows"
         launcher = stage / "launcher"
         tracked = subprocess.check_output(
             ["git", "ls-files", "-z", "--", "src", "plugin", "windows/launcher"], cwd=ROOT
@@ -82,7 +81,7 @@ def build(uv: Path, models: Path) -> None:
         for name in ("pyproject.toml", "config.toml", "LICENSE", "README.md", "docs/windows.zh-CN.md",
                      "windows/launch_windows.py", "windows/start_windows.bat", "windows/miniskydive_win.py",
                      "preview/liquid.html", "windows/liquid_panel.py", "windows/liquid/desktop.css",
-                     "windows/liquid/desktop.js", "windows/preview.bat", "windows/companion.py", "windows/light_art.py", "windows/layered.py",
+                     "windows/liquid/desktop.js", "windows/preview.bat", "windows/companion.py", "windows/permission_bubble.py", "windows/light_art.py", "windows/layered.py",
                      "windows/voiceprint_setup.py", "src/skydive_agent/audio/voiceprint.py",
                      "windows/voice_wave.py", "windows/pet_hud.py", "windows/pet_motion.py", "windows/native_pet.py", "windows/pet_protocol.py",
                      "windows/install_windows.bat", "windows/uninstall.ps1", "windows/prepare_maintenance.ps1",
@@ -119,9 +118,9 @@ def build(uv: Path, models: Path) -> None:
             copy(models / name, pkg / "models/sensevoice" / name)
         (pkg / "assets").mkdir()
         with Image.open(ROOT / "app/Resources/AppIcon.icns") as icon:
-            icon.convert("RGBA").save(pkg / "assets/MiniSkydive.ico", format="ICO")
+            icon.convert("RGBA").save(pkg / "assets/Windive.ico", format="ICO")
         (pkg / "使用说明.txt").write_text(
-            "请完整解压后双击 MiniSkydive.exe。首次启动需联网安装 Python 和依赖。\n"
+            "请完整解压后双击 Windive.exe。首次启动需联网安装 Python 和依赖。\n"
             "点击桌宠或悬浮球展开语音条，可连续说指令。开启本地唤醒后也可说“你好，奶龙”。\n"
             "点声波返回待机。彻底关麦请右键点击“关麦”或连按两次 Esc。可在设置中关闭唤醒词。\n"
             "右键打开中文面板，点击设置配置模型和唤醒词。检查更新后点下载并重启，等待任务结束后自动安装。\n"
@@ -135,10 +134,13 @@ def build(uv: Path, models: Path) -> None:
                             *([] if gui else ["-tags", "embed_payload"]), "-o", str(target), command],
                            cwd=launcher, check=True, env=dict(os.environ, CGO_ENABLED="0", GOARCH="amd64"))
 
-        compile_go(pkg / "MiniSkydive.exe", "./cmd/launcher", gui=True)
-        archive = stage / "MiniSkydive-Windows-x64.zip"
-        installer = stage / "MiniSkydive-Windows-x64-Setup.exe"
-        version = stamp(pkg, output / archive.name)
+        compile_go(pkg / "Windive.exe", "./cmd/launcher", gui=True)
+        archive = stage / "Windive-Windows-x64.zip"
+        installer = stage / "Windive-Windows-x64-Setup.exe"
+        previous = output / archive.name
+        if not previous.is_file():
+            previous = output / "MiniSkydive-Windows-x64.zip"
+        version = stamp(pkg, previous)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as bundle:
             for path in sorted(pkg.rglob("*")):
                 if path.is_file():
@@ -154,10 +156,13 @@ def build(uv: Path, models: Path) -> None:
         for path in pkg.rglob("*"):
             if path.is_file() and digest(path) != digest(verify / path.relative_to(pkg)):
                 raise ValueError(f"Installer verification failed: {path.name}")
+        # Pre-Windive clients fetch this exact filename and checksum entry.
+        legacy = stage / "MiniSkydive-Windows-x64-Setup.exe"
+        copy(installer, legacy)
         sums = stage / "SHA256SUMS.txt"
-        sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in (installer, archive)), encoding="ascii")
+        sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in (installer, legacy, archive)), encoding="ascii")
         print(sums.read_text())
-        for file in (archive, installer, sums):
+        for file in (archive, installer, legacy, sums):
             file.replace(output / file.name)
 
 
@@ -165,7 +170,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", type=Path, default=shutil.which("uv"))
     parser.add_argument("--models", type=Path, default=resolve_sensevoice_dir())
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "public")
     args = parser.parse_args()
     if not args.uv or not shutil.which("go"):
         parser.error("Go and uv are required")
-    build(args.uv.resolve(), args.models.resolve())
+    build(args.uv.resolve(), args.models.resolve(), args.output.resolve())

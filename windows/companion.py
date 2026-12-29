@@ -34,7 +34,12 @@ TASK_ERRORS = {
     "startup": "无法初始化任务，请检查截图权限和模型连接。",
     "rate_limit": "模型服务限流或额度不足，请稍后再试。",
     "context_length": "输入超出模型上下文，请缩小任务范围。",
-    "timeout": "模型请求超时，请稍后重试。",
+    "timeout": "等待模型回复超时，任务已停止。请核对已执行的操作后再试。",
+    "offline": "与本机服务的连接已断开，请重新连接。",
+    "model_balance": "模型账户余额不足（HTTP 402），请检查余额或切换模型。",
+    "model_forbidden": "模型服务拒绝访问（HTTP 403），请检查模型权限。",
+    "model_config": "模型服务拒绝请求，请检查接口地址、模型 ID 和请求参数。",
+    "model_unavailable": "模型服务暂时不可用，请稍后重试或切换模型。",
     "network": "模型连接失败。请在「设置 → 模型」核对接口地址和模型 ID。使用本地模型时，请先启动模型服务。",
     "tab_target": "未能确认目标标签已关闭，已停止。请检查浏览器，确保目标标签处于选中状态。",
     "model_auth": "模型认证失败（HTTP 401），请在设置中检查接口地址和 API 密钥。",
@@ -226,7 +231,7 @@ class Conversation:
         if self.turns:
             t = self.turns[-1]
             return t.result, t.latest, {"已完成": AQUA, "未完成": RED}.get(t.result, MUTED)
-        return self.phase, "MiniSkydive", AQUA
+        return self.phase, "Windive", AQUA
 
 
 class Companion:
@@ -271,6 +276,7 @@ class Companion:
         self.standby = False
         self.restart, self.mirror = restart, mirror
         self.plan, self.task_control = {}, task_control
+        self.permission_bubble = None
         self.saved_tasks, self.queued_tasks = [], []
         self.confirm_resume = None
         self.shelf_note = ""
@@ -988,11 +994,17 @@ class Companion:
         self.task_control("task.resume", {"id": ident, "checked": self.confirm_resume == ident})
         self.confirm_resume = None
 
+    def _close_permission(self):
+        if getattr(self, "permission_bubble", None):
+            self.permission_bubble.close()
+            self.permission_bubble = None
+
     def reply_permission(self, allow):
         if self.task_control and self.plan.get("code"):
             answer = "授权" + self.plan["code"] if allow else "拒绝"
             if self.task_control("task.permission", {"text": answer, "task_id": self.plan["task_id"]}):
                 self.plan.pop("code", None)
+                self._close_permission()
                 self.draw()
 
     def receive(self, kind, value):
@@ -1019,6 +1031,12 @@ class Companion:
             active = self.chat.active
             if not active or (active.task and active.task != str(value.get("task_id"))):
                 return  # Late events must not replace a newer task or reopen an old approval.
+        if (kind == "connected" or (kind == "error" and value != "audio")
+                or (kind == "status" and value == "Offline")
+                or (kind == "task.outcome" and value.get("task_id") == self.plan.get("task_id"))
+                or (kind == "task.updated" and value.get("state") == "active"
+                    and value.get("task_id") != self.plan.get("task_id"))):
+            self._close_permission()
         if self.native and kind == "task.outcome" and self.bubbles.current == str(value["task_id"]):
             self.hud.finish(value.get("outcome", "error"))
         if self.native and kind == "error" and value != "audio" and self.chat.active:
@@ -1036,13 +1054,14 @@ class Companion:
             return
         if kind == "task.plan":
             self.plan = dict(value)
-            if value.get("code"):
-                self.layout("任务")
-                if not self.liquid:
-                    self.root.deiconify()
-                    self.root.lift()
-            else:
-                self.draw()
+            self._close_permission()
+            if value.get("code") and self.task_control:
+                if __package__:
+                    from .permission_bubble import PermissionBubble
+                else:
+                    from permission_bubble import PermissionBubble
+                self.permission_bubble = PermissionBubble(self)
+            self.draw()
             return
         if kind == "task.updated" and value.get("state") == "active" and value.get("task_id") != self.plan.get("task_id"):
             self.plan = {}
@@ -1349,7 +1368,7 @@ class Companion:
 
     def classic_header(self, busy):
         self.logo(17, 15)
-        self.text(58, 27, "MiniSkydive", WHITE, 16, True)
+        self.text(58, 27, "Windive", WHITE, 16, True)
         status = (
             "离线预览"
             if self.preview
@@ -1452,7 +1471,7 @@ class Companion:
             c.create_line(p(x), p(29), p(32), p(42), **stroke)
         c.create_line(p(20), p(29), p(44), p(29), **stroke)
         c.create_line(p(28), p(29), p(32), p(10), p(36), p(29), smooth=True, **stroke)
-        self.text(55, 30, "MiniSkydive", WHITE, 16, True)
+        self.text(55, 30, "Windive", WHITE, 16, True)
         if self.ready and self.mute and (self.standby or self.live):
             self.button(171, 14, 112, 31, "待机 · 关麦" if self.standby else "语音 · 关麦", self.mute, RED)
         else:
@@ -1924,7 +1943,7 @@ class Companion:
     PAGE_TITLES = {
         "模型": "模型配置", "推理": "推理模式", "语音与控制": "语音与控制",
         "画面": "屏幕与画面", "技能": "技能与工具", "记忆": "记忆管理",
-        "外观": "外观与桌宠", "通用": "通用设置", "关于": "关于 MiniSkydive",
+        "外观": "外观与桌宠", "通用": "通用设置", "关于": "关于 Windive",
     }
 
     def mode_name(self):
@@ -2045,7 +2064,7 @@ class Companion:
                 self.draw_memory()
                 return
             if self.page == "关于":
-                self.text(184, 193, "MiniSkydive", WHITE, 18, True, "center")
+                self.text(184, 193, "Windive", WHITE, 18, True, "center")
                 self.text(184, 223, "v" + self.version if self.version else "本地开发版", AQUA, 14, False, "center")
                 if self.preview:
                     self.text(184, 278, "离线预览不访问网络", MUTED, 13, False, "center")
@@ -2150,7 +2169,7 @@ class Companion:
                 self.button(18, 273, 158, 34, "打开网页控制台", self.mirror, LILAC)
                 if self.restart:
                     self.button(186, 273, 164, 34, "以管理员身份重启", self.restart, LILAC)
-            self.button(18, 319, 332, 38, "退出预览" if self.preview else "退出 MiniSkydive", self.close, RED)
+            self.button(18, 319, 332, 38, "退出预览" if self.preview else "退出 Windive", self.close, RED)
         self.text(
             19,
             394,
@@ -2253,7 +2272,7 @@ class Companion:
                 if t.actions:
                     line(" → ".join(t.actions[-4:]), "detail", "gap")
                 line(
-                    "MiniSkydive   " + (t.result or self.chat.phase),
+                    "Windive   " + (t.result or self.chat.phase),
                     "failed" if t.result == "未完成" else "ai",
                     "gap",
                 )
@@ -2333,7 +2352,7 @@ def preview_root():
 
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
-    root.title("MiniSkydive Preview")
+    root.title("Windive Preview")
     return root
 
 

@@ -10,7 +10,7 @@ if [ -f "$ROOT/runtime/bootstrap.sh" ]; then
   exec bash "$ROOT/runtime/bootstrap.sh"
 fi
 
-echo "==> Setting up MiniSkydive Linux virtual environment..."
+echo "==> Setting up Windive Linux virtual environment..."
 PYTHON_BIN=""
 for cand in python3.12 python3.11 python3; do
   if command -v "$cand" >/dev/null 2>&1; then
@@ -35,4 +35,4 @@ else
 fi
 
 date -Iseconds > "$ROOT/.venv/.miniskydive_linux_ready"
-echo "[OK] MiniSkydive Linux environment ready."
+echo "[OK] Windive Linux environment ready."

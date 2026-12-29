@@ -327,11 +327,15 @@ def test_repair_missing_rows(tmp_path, monkeypatch, effect, expected):
         try:
             await rt.begin_policy(TaskPolicy("auto", goal, True), goal)
             plan = rt.plan = Plan(goal)
-            plan.confirm = AsyncMock(side_effect=[True, effect != "deny_recheck"])
+            if effect == "deny_recheck":
+                # Simulate the user withdrawing the grant after the initial read.
+                plan.automatic_read = lambda *_: not plan.checks
+            plan.confirm = AsyncMock(return_value=False)
             result = await rt.submit_text(goal, wait=True)
             assert result["status"] == expected, result.get("error") or result.get("last_reflection")
             assert model.turns == 2 and plan.repairs == 1
-            assert plan.confirm.await_count == (1 if effect == "unchanged" else 2)
+            assert plan.confirm.await_count == int(effect == "deny_recheck")
+            assert plan.calls == (2 if effect == "append" else 1)
             assert plan.checks["补齐.xlsx|2|200"]["通过"] == (effect == "append")
             book = load_workbook(file)
             assert book.active["A2"].value == "原始"

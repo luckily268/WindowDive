@@ -18,7 +18,7 @@ def test_next_version(floor, tags, expected):
 
 def test_staged_packages_and_previous_zip(tmp_path, monkeypatch):
     monkeypatch.setattr(versions.subprocess, "check_output", lambda *a, **kw: "v0.3.5\n")
-    pkg = tmp_path / "MiniSkydive-Windows"
+    pkg = tmp_path / "Windive-Windows"
     runtime = pkg / versions.INIT
     runtime.parent.mkdir(parents=True)
     project = pkg / "pyproject.toml"

@@ -18,7 +18,7 @@ from . import __version__
 
 REPO = "luckily268/WindowDive"
 RELEASES = f"https://github.com/{REPO}/releases"
-SETUP = "MiniSkydive-Windows-x64-Setup.exe"
+SETUP = "Windive-Windows-x64-Setup.exe"
 MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -31,7 +31,7 @@ def version_tuple(tag: str) -> tuple[int, ...]:
 def check_release() -> str | None:
     request = urllib.request.Request(
         f"https://api.github.com/repos/{REPO}/releases/latest",
-        headers={"User-Agent": f"MiniSkydive/{__version__}", "Accept": "application/vnd.github+json"},
+        headers={"User-Agent": f"Windive/{__version__}", "Accept": "application/vnd.github+json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=6) as response:
@@ -62,7 +62,7 @@ def _check_asset_url(request: httpx.Request) -> None:
 
 def _asset_client() -> httpx.Client:
     return httpx.Client(follow_redirects=True, timeout=30, event_hooks={"request": [_check_asset_url]},
-                        headers={"User-Agent": f"MiniSkydive/{__version__}", "Accept-Encoding": "identity"})
+                        headers={"User-Agent": f"Windive/{__version__}", "Accept-Encoding": "identity"})
 
 
 def verified(path: Path, digest: str) -> bool:
@@ -77,7 +77,7 @@ def download_setup(tag: str, cache: Path, progress: Callable[[str], None]) -> tu
         raise ValueError("Expected a newer stable version")
     base = f"{RELEASES}/download/{tag}/"
     cache.mkdir(parents=True, exist_ok=True)
-    dest = cache / "MiniSkydive-Windows-x64.exe"
+    dest = cache / "Windive-Windows-x64.exe"
     digest = None
     with _asset_client() as client, tempfile.TemporaryDirectory(dir=cache) as folder:
         tmp = Path(folder) / "setup.part"
@@ -87,7 +87,9 @@ def download_setup(tag: str, cache: Path, progress: Callable[[str], None]) -> tu
                     with client.stream("GET", base + "SHA256SUMS.txt") as sums:
                         sums.raise_for_status()
                         raw = next(sums.iter_bytes(8193), b"")
-                    matches = re.findall(rf"^([0-9a-f]{{64}})  {re.escape(SETUP)}\r?$", raw.decode("ascii"), re.M)
+                    names = raw.decode("ascii")
+                    asset = SETUP if SETUP in names else "MiniSkydive-Windows-x64-Setup.exe"
+                    matches = re.findall(rf"^([0-9a-f]{{64}})  {re.escape(asset)}\r?$", names, re.M)
                     if len(raw) > 8192 or len(matches) != 1:
                         raise ValueError("Invalid installer checksum list")
                     digest = matches[0]
@@ -95,7 +97,7 @@ def download_setup(tag: str, cache: Path, progress: Callable[[str], None]) -> tu
                         return dest, digest
                 offset = tmp.stat().st_size if tmp.exists() else 0
                 headers = {"Range": f"bytes={offset}-"} if offset else {}
-                with client.stream("GET", base + SETUP, headers=headers) as response:
+                with client.stream("GET", base + asset, headers=headers) as response:
                     response.raise_for_status()
                     size = int(response.headers.get("Content-Length") or 0)
                     if response.status_code == 200:

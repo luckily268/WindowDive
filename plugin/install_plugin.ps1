@@ -13,7 +13,7 @@ if (!(Test-Path $McpBin)) {
     if ($cmd) {
         $McpBin = $cmd.Source
     } else {
-        Write-Error "[ERR] skydive-agent-mcp.exe not found. Run windows\install_windows.bat or launch MiniSkydive.exe first."
+        Write-Error "[ERR] skydive-agent-mcp.exe not found. Run windows\install_windows.bat or launch Windive.exe first."
         exit 1
     }
 }

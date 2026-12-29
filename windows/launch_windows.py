@@ -265,7 +265,7 @@ def launch(root: Path, port: int, *, live: bool = False, paused: bool = False) -
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MiniSkydive Windows launcher")
+    parser = argparse.ArgumentParser(description="Windive Windows launcher")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Start listening with continuous screen updates")
     mode.add_argument("--paused", action="store_true", help="Start muted, including wake-word detection")

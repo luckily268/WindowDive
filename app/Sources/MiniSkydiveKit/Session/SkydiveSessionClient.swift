@@ -377,7 +377,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
         screenCapture.onError = { [weak self] msg in
             guard let self else { return }
-            NSLog("MiniSkydive ScreenCaptureKit warning (%@)", msg)
+            NSLog("Windive ScreenCaptureKit warning (%@)", msg)
             if self.screenCapture.permissionDenied {
                 self.notifyMain { $0.sessionDidReceiveError(code: "screen", message: msg) }
             }

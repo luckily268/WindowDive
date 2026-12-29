@@ -530,7 +530,7 @@ def is_windows_admin_or_high_integrity() -> bool:
 
 
 def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | None = None) -> bool:
-    """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch MiniSkydive elevated."""
+    """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch Windive elevated."""
     if sys.platform != "win32":
         return False
     _, _, _, shell32, _ = _get_uipi_dlls()
@@ -598,7 +598,7 @@ def check_windows_uipi_target(px: int | None = None, py: int | None = None) -> t
             return (
                 False,
                 f"Windows UIPI blocked: target window '{target_desc}' runs at {t_lbl}, "
-                f"higher than MiniSkydive ({_integrity_label(self_rid)}, UIAccess=0). "
+                f"higher than Windive ({_integrity_label(self_rid)}, UIAccess=0). "
                 "Please take over this step manually or click 'Restart as Admin' in Settings.",
             )
     return (True, "")

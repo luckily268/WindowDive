@@ -51,6 +51,32 @@ def target_changed(before, after, command, space, *, simulated=False):
     return sum(central.histogram()[18:]) >= (1000 if x is not None else 12)
 
 
+def commit_risk(command, request, composed):
+    """Identify common irreversible dispatches without asking on ordinary navigation."""
+    keys = {str(k).lower() for k in command.args.get("keys", [])}
+    if keys & {"delete", "del"} and not composed:
+        return "删除选中项目"
+    if keys & {"ctrl", "control"}:
+        if "s" in keys:
+            return "写入或覆盖文件"
+        if "enter" in keys:
+            return "快捷键可能直接发送或提交"
+    enter = bool(keys & {"enter", "return", "numpadenter", "send"})
+    click = command.verb in ("click", "double_click")
+    multiline = command.verb == "type" and any(c in command.args["text"] for c in "\r\n")
+    if not (enter or click or multiline):
+        return ""
+    financial = re.search(r"转账|付款|支付|下单|购买|\b(?:pay|purchase|transfer)\b", request, re.I)
+    destructive = re.search(r"永久删除|删除文件|卸载|覆盖|清空|\b(?:overwrite|delete|uninstall)\b", request, re.I)
+    sending = re.search(r"发送|发给|发条|发个|发消息|发邮件|发微信|给.{1,15}发|回复|提交|发布|上传|"
+                        r"\b(?:send|reply|submit|publish|upload)\b", request, re.I)
+    if financial or destructive:
+        return "可能产生交易" if financial else "可能删除或覆盖内容"
+    if sending and (enter or multiline or composed or re.search(r"点击|按钮|确认发送|直接发送|\bclick\b", request, re.I)):
+        return "可能发送消息或提交内容"
+    return ""
+
+
 def draft_blocked(command, composed):
     """A user restriction survives another model turn, waits and corrections."""
     if command.verb in ("hotkey", "press"):

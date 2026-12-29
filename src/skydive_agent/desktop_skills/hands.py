@@ -56,7 +56,7 @@ def hands(query):
                 "将鼠标停在要滚动的页面。竖起食指向下滚动，竖起食指与中指向上滚动，放下手停止。\n"
                 "点「停止」或按 Esc 结束。", parent=root, default="cancel"):
             return "已取消，未打开摄像头。"
-        root.title("MiniSkydive · 手势")
+        root.title("Windive · 手势")
         root.geometry("+30+60")
         root.configure(bg="#112337")
         label = tk.Label(root, text="正在启动摄像头…", fg="#5eead4", bg="#112337",

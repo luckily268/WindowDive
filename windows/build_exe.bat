@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==> Building standalone MiniSkydive.exe with PyInstaller...
+echo ==> Building standalone Windive.exe with PyInstaller...
 if exist ".venv\Scripts\python.exe" (
     set "PY=.venv\Scripts\python.exe"
 ) else if exist "..\.venv\Scripts\python.exe" (
@@ -21,5 +21,5 @@ if exist "windows\miniskydive_win.py" (
     set "ENTRY=miniskydive_win.py"
 )
 
-"%PY%" -m PyInstaller --noconfirm --clean --noconsole --onefile --name MiniSkydive %ICON_ARG% "%ENTRY%"
-echo [OK] Standalone executable ready at dist\MiniSkydive.exe
+"%PY%" -m PyInstaller --noconfirm --clean --noconsole --onefile --name Windive %ICON_ARG% "%ENTRY%"
+echo [OK] Standalone executable ready at dist\Windive.exe

@@ -167,12 +167,12 @@ def deliver(image, clipboard=False):
     if clipboard:
         copy_image(image)
         return f'截图已复制到剪贴板（{size}）。'
-    path = desktop() / f'MiniSkydive_{datetime.now():%Y%m%d_%H%M%S_%f}.png'
+    path = desktop() / f'Windive_{datetime.now():%Y%m%d_%H%M%S_%f}.png'
     save_png(image, path)
     return f'截图已保存到桌面：{path.name}（{size}）。'
 
 
-CAPTURE_FILE = r'MiniSkydive_[0-9]{8}_[0-9]{6}_[0-9]{6}\.png'
+CAPTURE_FILE = r'(?:Windive|MiniSkydive)_[0-9]{8}_[0-9]{6}_[0-9]{6}\.png'
 
 
 def capture_receipt(result, target):

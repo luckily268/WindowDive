@@ -1,20 +1,20 @@
 #!/bin/bash
-# Build a zero-secret, self-bootstrapping Windows 10/11 App distribution (`dist/MiniSkydive-Windows-x64.zip`).
+# Build a zero-secret, self-bootstrapping Windows 10/11 App distribution (`dist/Windive-Windows-x64.zip`).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$ROOT/dist"
-ZIP_NAME="${SKYDIVE_WIN_ZIP_NAME:-MiniSkydive-Windows-x64.zip}"
+ZIP_NAME="${SKYDIVE_WIN_ZIP_NAME:-Windive-Windows-x64.zip}"
 ZIP_PATH="$OUT_DIR/$ZIP_NAME"
-EXE_NAME="${SKYDIVE_WIN_EXE_NAME:-MiniSkydive-Windows-x64-Setup.exe}"
+EXE_NAME="${SKYDIVE_WIN_EXE_NAME:-Windive-Windows-x64-Setup.exe}"
 EXE_PATH="$OUT_DIR/$EXE_NAME"
 
 mkdir -p "$OUT_DIR"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-win.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-PKG="$STAGE/MiniSkydive-Windows"
+PKG="$STAGE/Windive-Windows"
 mkdir -p "$PKG/assets" "$PKG/models" "$PKG/runtime" "$PKG/windows"
 
 # Copy clean source & config (strictly excluding .env.local, runs, caches)
@@ -24,6 +24,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '
   "$ROOT/src" "$PKG/"
 rsync -a --exclude '.DS_Store' "$ROOT/plugin" "$PKG/"
 cp "$ROOT/windows/miniskydive_win.py" "$PKG/windows/miniskydive_win.py"
+cp "$ROOT/windows/permission_bubble.py" "$PKG/windows/permission_bubble.py"
 cp "$ROOT/windows/companion.py" "$PKG/windows/companion.py"
 cp "$ROOT/windows/voiceprint_setup.py" "$PKG/windows/voiceprint_setup.py"
 cp "$ROOT/windows/voice_wave.py" "$PKG/windows/voice_wave.py"
@@ -94,7 +95,7 @@ if [ -x "$ROOT/.venv/bin/python" ]; then
   if [ -n "$SILERO_ONNX" ] && [ -f "$SILERO_ONNX" ]; then
     cp "$SILERO_ONNX" "$PKG/models/silero_vad.onnx"
   fi
-  "$ROOT/.venv/bin/python" - "$ROOT" "$PKG/assets/MiniSkydive.ico" <<'PY'
+  "$ROOT/.venv/bin/python" - "$ROOT" "$PKG/assets/Windive.ico" <<'PY'
 import sys
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -144,7 +145,7 @@ if ((Test-Path $ReadyStamp) -and (Test-Path $VenvPy)) {
     Remove-Item -Force $ReadyStamp -ErrorAction SilentlyContinue
 }
 
-Write-Host "==> MiniSkydive first-launch setup (Windows 10/11)..." -ForegroundColor Cyan
+Write-Host "==> Windive first-launch setup (Windows 10/11)..." -ForegroundColor Cyan
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # Fast path: if a real Python 3.11+ (excluding Microsoft Store WindowsApps stub) is installed AND bundled uv.exe is absent
@@ -168,7 +169,7 @@ if ($SysPy -and !$FoundUv -and !(Get-Command uv -ErrorAction SilentlyContinue)) 
     if ($LASTEXITCODE -ne 0) {
         & $VenvPy -m pip install --timeout 35 -e $Root mss
         if ($LASTEXITCODE -ne 0) {
-            throw "pip install of MiniSkydive dependencies failed (exit $LASTEXITCODE)"
+            throw "pip install of Windive dependencies failed (exit $LASTEXITCODE)"
         }
     }
 } else {
@@ -196,7 +197,7 @@ if ($SysPy -and !$FoundUv -and !(Get-Command uv -ErrorAction SilentlyContinue)) 
         Remove-Item Env:\UV_DEFAULT_INDEX -ErrorAction SilentlyContinue
         & $UvCmd pip install --python $VenvPy -e $Root mss
         if ($LASTEXITCODE -ne 0) {
-            throw "uv pip install of MiniSkydive dependencies failed (exit $LASTEXITCODE)"
+            throw "uv pip install of Windive dependencies failed (exit $LASTEXITCODE)"
         }
     }
 }
@@ -206,22 +207,22 @@ $env:PYTHONPATH = $SrcDir
 & $VenvPy -m compileall -q $SrcDir 2>$null
 & $VenvPy -c "import skydive_agent, uvicorn, starlette, httpx, PIL; print('MINISKYDIVE_RUNTIME_VERIFIED')"
 if ($LASTEXITCODE -ne 0) {
-    throw "MiniSkydive runtime import verification failed (exit $LASTEXITCODE)"
+    throw "Windive runtime import verification failed (exit $LASTEXITCODE)"
 }
 
 Set-Content -Path $ReadyStamp -Value (Get-Date -Format o)
-Write-Host "[OK] MiniSkydive runtime ready!" -ForegroundColor Green
+Write-Host "[OK] Windive runtime ready!" -ForegroundColor Green
 PS1
 
-# Windowless double-click GUI App launcher (`MiniSkydive.vbs`)
-cat > "$PKG/MiniSkydive.vbs" <<'VBS'
+# Windowless double-click GUI App launcher (`Windive.vbs`)
+cat > "$PKG/Windive.vbs" <<'VBS'
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 root = fso.GetParentFolderName(WScript.ScriptFullName)
 sh.CurrentDirectory = root
 
-If fso.FileExists(root & "\MiniSkydive.exe") Then
-    sh.Run """" & root & "\MiniSkydive.exe""", 0, False
+If fso.FileExists(root & "\Windive.exe") Then
+    sh.Run """" & root & "\Windive.exe""", 0, False
     WScript.Quit 0
 End If
 
@@ -231,7 +232,7 @@ py = root & "\.venv\Scripts\python.exe"
 If Not fso.FileExists(readyStamp) Or Not fso.FileExists(py) Then
     rc = sh.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & root & "\runtime\bootstrap.ps1""", 1, True)
     If rc <> 0 Then
-        MsgBox "MiniSkydive first-launch setup failed (exit " & rc & "). Check internet connection or run windows\install_windows.bat.", 16, "MiniSkydive"
+        MsgBox "Windive first-launch setup failed (exit " & rc & "). Check internet connection or run windows\install_windows.bat.", 16, "Windive"
         WScript.Quit 1
     End If
 End If
@@ -241,24 +242,24 @@ WScript.Sleep 3500
 sh.Run """" & py & """ """ & root & "\windows\miniskydive_win.py"" --url ws://127.0.0.1:8790/v1/session --owns-backend", 0, False
 VBS
 
-# 1-click Desktop Shortcut creator with MiniSkydive.ico
+# 1-click Desktop Shortcut creator with Windive.ico
 cat > "$PKG/Create Desktop Shortcut.vbs" <<'SC'
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 root = fso.GetParentFolderName(WScript.ScriptFullName)
 desktop = sh.SpecialFolders("Desktop")
-Set lnk = sh.CreateShortcut(desktop & "\MiniSkydive.lnk")
-If fso.FileExists(root & "\MiniSkydive.exe") Then
-    lnk.TargetPath = root & "\MiniSkydive.exe"
+Set lnk = sh.CreateShortcut(desktop & "\Windive.lnk")
+If fso.FileExists(root & "\Windive.exe") Then
+    lnk.TargetPath = root & "\Windive.exe"
 Else
     lnk.TargetPath = "wscript.exe"
-    lnk.Arguments = """" & root & "\MiniSkydive.vbs"""
+    lnk.Arguments = """" & root & "\Windive.vbs"""
 End If
 lnk.WorkingDirectory = root
-lnk.IconLocation = root & "\assets\MiniSkydive.ico,0"
-lnk.Description = "MiniSkydive — Real-Time Voice & Vision Desktop + Phone Agent"
+lnk.IconLocation = root & "\assets\Windive.ico,0"
+lnk.Description = "Windive — Real-Time Voice & Vision Desktop + Phone Agent"
 lnk.Save
-MsgBox "Desktop shortcut 'MiniSkydive' created!", 64, "MiniSkydive"
+MsgBox "Desktop shortcut 'Windive' created!", 64, "Windive"
 SC
 
 # 1-click Android Phone Mode launcher on Windows
@@ -269,19 +270,19 @@ cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "runtime\bootstrap.ps1"
 )
-start "MiniSkydive-Brain-Phone" /min ".venv\Scripts\python.exe" -m skydive_agent.cli serve --config config.toml --target android --live --port 8790
+start "Windive-Brain-Phone" /min ".venv\Scripts\python.exe" -m skydive_agent.cli serve --config config.toml --target android --live --port 8790
 timeout /t 2 /nobreak >nul
 start "" "http://127.0.0.1:8790/phone"
 ".venv\Scripts\pythonw.exe" windows\miniskydive_win.py --url ws://127.0.0.1:8790/v1/session
 PH
 
 cat > "$PKG/Quick Start (Windows & Phone).txt" <<'TXT'
-MiniSkydive for Windows 10/11 & Android Phone
+Windive for Windows 10/11 & Android Phone
 =============================================
 
-1. Double-click "MiniSkydive.vbs" to launch MiniSkydive!
+1. Double-click "Windive.vbs" to launch Windive!
    - First launch automatically sets up an isolated Python 3.12 runtime (even if Python is not installed).
-   - Double-click "Create Desktop Shortcut.vbs" anytime to pin MiniSkydive to your Desktop.
+   - Double-click "Create Desktop Shortcut.vbs" anytime to pin Windive to your Desktop.
 2. Click the "⚙" Settings button on the bottom Floating Bar to configure:
    - Your OpenAI-compatible Vision LLM Base URL, Model ID, and API Key
    - Speech Recognition: Built-in Local SenseVoice-Small int8 (offline, no key needed) or Remote ASR API
@@ -289,7 +290,7 @@ MiniSkydive for Windows 10/11 & Android Phone
 3. To control an Android Phone directly:
    - Enable "USB Debugging" on your Android phone and plug it in via USB (or `adb connect <ip>:5555`).
    - Switch Control Target to "Android Phone (ADB)" in Settings (or run "Start Phone Mode (Android ADB).bat").
-4. Optional: Run "build_exe.bat" on Windows to compile a single-file native MiniSkydive.exe via PyInstaller.
+4. Optional: Run "build_exe.bat" on Windows to compile a single-file native Windive.exe via PyInstaller.
 TXT
 
 "$ROOT/.venv/bin/python" "$SCRIPT_DIR/release_version.py" --stage "$PKG" --previous "$ZIP_PATH"
@@ -305,19 +306,19 @@ for ext in ("*.bat", "*.vbs", "*.ps1", "*.txt"):
         p.write_bytes(data)
 PY
 
-# Cross-compile native Windows x86-64 GUI executable `MiniSkydive.exe` (windowless subsystem)
+# Cross-compile native Windows x86-64 GUI executable `Windive.exe` (windowless subsystem)
 if command -v go >/dev/null 2>&1; then
-  echo "==> Cross-compiling native Windows x86-64 GUI launcher MiniSkydive.exe ..."
+  echo "==> Cross-compiling native Windows x86-64 GUI launcher Windive.exe ..."
   (
     cd "$SCRIPT_DIR/launcher"
-    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$PKG/MiniSkydive.exe" ./cmd/launcher
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$PKG/Windive.exe" ./cmd/launcher
   )
 fi
 
 rm -f "$ZIP_PATH"
 (
   cd "$STAGE"
-  zip -qry "$ZIP_PATH" "MiniSkydive-Windows"
+  zip -qry "$ZIP_PATH" "Windive-Windows"
 )
 
 SIZE="$(du -h "$ZIP_PATH" | awk '{print $1}')"
@@ -325,7 +326,7 @@ SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
 echo "==> Windows portable zip ready: $ZIP_PATH ($SIZE)"
 echo "    SHA-256: $SHA"
 
-# Cross-compile single-file self-extracting native Windows x86-64 installer `MiniSkydive-Windows-x64-Setup.exe`
+# Cross-compile single-file self-extracting native Windows x86-64 installer `Windive-Windows-x64-Setup.exe`
 if command -v go >/dev/null 2>&1; then
   PAYLOAD_EMBED="$SCRIPT_DIR/launcher/cmd/installer/payload.zip"
   cp "$ZIP_PATH" "$PAYLOAD_EMBED"
@@ -338,10 +339,10 @@ if command -v go >/dev/null 2>&1; then
   )
   VERIFY_DIR="$STAGE/extracted_verify"
   "$STAGE/verify_installer_host" --extract-to "$VERIFY_DIR"
-  test -f "$VERIFY_DIR/MiniSkydive.exe"
+  test -f "$VERIFY_DIR/Windive.exe"
   test -f "$VERIFY_DIR/windows/miniskydive_win.py"
   test -f "$VERIFY_DIR/windows/launch_windows.py"
-  test -f "$VERIFY_DIR/assets/MiniSkydive.ico"
+  test -f "$VERIFY_DIR/assets/Windive.ico"
   test -f "$VERIFY_DIR/models/silero_vad.onnx"
   if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
     test -s "$VERIFY_DIR/models/sensevoice/model.int8.onnx"

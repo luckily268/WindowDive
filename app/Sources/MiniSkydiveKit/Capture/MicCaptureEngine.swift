@@ -110,7 +110,7 @@ public final class MicCaptureEngine {
         guard defaultInputDeviceAvailable() else {
             isRunning = false
             lock.unlock()
-            NSLog("MiniSkydive: No default audio input device available; skipping microphone capture")
+            NSLog("Windive: No default audio input device available; skipping microphone capture")
             onError?("No default microphone input device found — voice input disabled (check System Settings → Sound → Input)")
             return
         }
@@ -119,7 +119,7 @@ public final class MicCaptureEngine {
         switch status {
         case .denied, .restricted:
             lock.unlock()
-            onError?("Microphone permission denied — enable MiniSkydive in System Settings → Privacy & Security → Microphone")
+            onError?("Microphone permission denied — enable Windive in System Settings → Privacy & Security → Microphone")
             return
         case .notDetermined:
             if isRequestingPermission {
@@ -136,7 +136,7 @@ public final class MicCaptureEngine {
                 if granted {
                     DispatchQueue.main.async { self.start() }
                 } else {
-                    self.onError?("Microphone permission denied — enable MiniSkydive in System Settings → Privacy & Security → Microphone")
+                    self.onError?("Microphone permission denied — enable Windive in System Settings → Privacy & Security → Microphone")
                 }
             }
             return
@@ -148,7 +148,7 @@ public final class MicCaptureEngine {
 
         let started = startEngineLocked(useAEC: echoCancellation && !aecDisabledByFallback)
         if !started && echoCancellation && !aecDisabledByFallback {
-            NSLog("MiniSkydive: Retrying microphone capture without VoiceProcessingIO")
+            NSLog("Windive: Retrying microphone capture without VoiceProcessingIO")
             aecDisabledByFallback = true
             _ = startEngineLocked(useAEC: false)
         }
@@ -186,7 +186,7 @@ public final class MicCaptureEngine {
             do {
                 try inputNode.setVoiceProcessingEnabled(false)
             } catch {
-                NSLog("MiniSkydive: Warning disabling VoiceProcessingIO (%@)", error.localizedDescription)
+                NSLog("Windive: Warning disabling VoiceProcessingIO (%@)", error.localizedDescription)
             }
         }
         engine.reset()
@@ -202,7 +202,7 @@ public final class MicCaptureEngine {
         // both of which can raise an uncatchable ObjC NSException when hardware format is 0 Hz / 0 ch (Issue #27).
         let rawInputFmt = inputNode.inputFormat(forBus: 0)
         guard rawInputFmt.sampleRate > 0 && rawInputFmt.channelCount > 0 else {
-            NSLog("MiniSkydive: Input node has invalid hardware format (%.0f Hz, %d ch); skipping engine start",
+            NSLog("Windive: Input node has invalid hardware format (%.0f Hz, %d ch); skipping engine start",
                   rawInputFmt.sampleRate, rawInputFmt.channelCount)
             isRunning = false
             return false
@@ -226,13 +226,13 @@ public final class MicCaptureEngine {
                 voiceProcessingActive = true
             } catch {
                 voiceProcessingActive = false
-                NSLog("MiniSkydive: VoiceProcessing AEC unavailable (%@); using raw mic", error.localizedDescription)
+                NSLog("Windive: VoiceProcessing AEC unavailable (%@); using raw mic", error.localizedDescription)
             }
         }
 
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            NSLog("MiniSkydive: Input node output format invalid after setup (%.0f Hz, %d ch); skipping tap",
+            NSLog("Windive: Input node output format invalid after setup (%.0f Hz, %d ch); skipping tap",
                   hwFormat.sampleRate, hwFormat.channelCount)
             isRunning = false
             return false
@@ -282,7 +282,7 @@ public final class MicCaptureEngine {
         recentRouteChangeTimestamps.append(now)
 
         if voiceProcessingActive && !aecDisabledByFallback && recentRouteChangeTimestamps.count >= 2 {
-            NSLog("MiniSkydive: Repeated audio configuration changes with VoiceProcessingIO; falling back to raw microphone")
+            NSLog("Windive: Repeated audio configuration changes with VoiceProcessingIO; falling back to raw microphone")
             aecDisabledByFallback = true
             recentRouteChangeTimestamps.removeAll()
         }
@@ -302,7 +302,7 @@ public final class MicCaptureEngine {
         isRunning = false
         lock.unlock()
 
-        NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream in %.2fs", delay)
+        NSLog("Windive: Audio hardware configuration changed; restarting microphone stream in %.2fs", delay)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -323,7 +323,7 @@ public final class MicCaptureEngine {
                 self.lock.unlock()
                 return
             }
-            NSLog("MiniSkydive: VoiceProcessingIO delivered silent zeros; switching automatically to raw microphone")
+            NSLog("Windive: VoiceProcessingIO delivered silent zeros; switching automatically to raw microphone")
             self.aecDisabledByFallback = true
             self.isRunning = false
             _ = self.startEngineLocked(useAEC: false)
@@ -448,7 +448,7 @@ public final class MicCaptureEngine {
             }
             if consecutiveZeroBuffers == 75 {
                 isDeliveringZeroSilence = true
-                NSLog("MiniSkydive: Microphone input delivered 75 consecutive silent buffers (check System Settings -> Sound -> Input)")
+                NSLog("Windive: Microphone input delivered 75 consecutive silent buffers (check System Settings -> Sound -> Input)")
             }
         } else {
             consecutiveZeroBuffers = 0

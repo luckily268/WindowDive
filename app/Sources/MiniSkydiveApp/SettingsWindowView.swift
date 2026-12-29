@@ -182,7 +182,7 @@ struct SettingsWindowView: View {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
-                Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
+                Toggle("Let model see Windive's own windows", isOn: $vm.letModelSeeOwnWindow)
             }
         }
     }
@@ -219,7 +219,7 @@ struct SettingsWindowView: View {
                         vm.relaunchApp()
                     }
                 }
-                Text("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.")
+                Text("Tip: After replacing Windive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select Windive, click '−' to remove it, then '+' to re-add it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

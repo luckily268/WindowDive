@@ -62,7 +62,7 @@ class VoiceWave:
         self.on_hidden = on_hidden
         self.win = tk.Toplevel(root)
         self.win.withdraw()
-        self.win.title("MiniSkydive Voice")
+        self.win.title("Windive Voice")
         self.win.overrideredirect(True)
         self.win.configure(bg=KEY)
         self.win.attributes("-topmost", True)

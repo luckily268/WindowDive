@@ -220,8 +220,21 @@ def test_right_click_raises_menu_over_topmost_window(tmp_path, monkeypatch, tk_h
             blocker, front_window(), cover.winfo_geometry(), cover.winfo_ismapped(), x, y)
         view.canvas.event_generate("<Button-3>", x=20, y=20)
         host = view.liquid
+        def panel_metrics():
+            rects = []
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def inspect(hwnd, param):
+                pid = wintypes.DWORD()
+                user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == host.process.pid and user.IsWindowVisible(hwnd):
+                    bounds = wintypes.RECT()
+                    user.GetWindowRect(hwnd, ctypes.byref(bounds))
+                    rects.append((bounds.left, bounds.top, bounds.right, bounds.bottom, user.GetWindowLongW(hwnd, -20)))
+                return True
+            user.EnumWindows(inspect, 0)
+            return rects
         assert host and wait_for(menu_on_top, 15), (
-            view.anchor, (x, y), front_window(), blocker, host and host.ready,
+            panel_metrics() if host else None, view.anchor, (x, y), front_window(), blocker, host and host.ready,
             host and host.process.poll(), view.tab, view.liquid is host)
         # A second right click raises the same panel without switching tabs.
         view.layout("设置")

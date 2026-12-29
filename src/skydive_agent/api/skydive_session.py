@@ -1068,6 +1068,8 @@ class SkydiveAppSession(TaskControl):
                     self._tasks[tid] = rec
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
+            elif ev.type == "model.wait" and self._active_task_id:
+                await self.set_label("Working", detail=f"等待模型回复 · {ev.data['seconds']} 秒")
             elif ev.type == "queue.changed":
                 await self.publish_tasks(ev.data["note"])
             elif ev.type == "assistant.reply" and ev.data.get("source") == "clarification":
@@ -1172,7 +1174,10 @@ class SkydiveAppSession(TaskControl):
                 await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
                     await self.terminal("error", {"timeout": "模型超时", "network": "网络连接中断",
-                                        "rate_limit": "模型限流", "context_length": "上下文超限"}.get(stage, "执行异常，请核对现场"))
+                                        "rate_limit": "模型限流", "context_length": "上下文超限",
+                                        "model_balance": "模型账户余额不足", "model_auth": "模型认证失败",
+                                        "model_config": "请检查模型设置", "model_forbidden": "模型访问被拒绝",
+                                        "model_unavailable": "模型服务暂时不可用"}.get(stage, "执行异常，请核对现场"))
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
                     await self.set_label("Listening" if self.live_on else "Idle")
         except Exception:
@@ -1335,6 +1340,7 @@ class SkydiveAppSession(TaskControl):
                 shelf.make(goal, self.reasoning_mode)
         with trace.bind(), measure("setup"):
             await self.runtime.begin_policy(policy, goal)
+        self.runtime.desktop_consent = eligible and "desktop_consent_v1" in self.client_capabilities
         self.runtime.plan = Plan(goal, tool_requested=tool_requested) if planned else None
         if shelf and restored and planned:
             self.runtime.plan.restore(restored)
@@ -1349,7 +1355,7 @@ class SkydiveAppSession(TaskControl):
         if isinstance(skill, tuple) and "task_plan_v1" in self.client_capabilities:
             from ..windows_skills import bundled, capability
             if (capability(skill[0]) != "act" or skill[0].folder.parent != bundled()
-                    or skill[0].folder in (bundled() / "uia", bundled() / "screenshot")
+                    or skill[0].folder in (bundled() / "uia", bundled() / "screenshot", bundled() / "clipboard", bundled() / "multiclick")
                     or (skill[0].folder == bundled() / "hands" and skill[1] != "停止")):
                 self.runtime.plan = Plan(goal)
                 self.runtime.plan.direct = True
@@ -1387,7 +1393,7 @@ class SkydiveAppSession(TaskControl):
                 return
             if voice_control(transcript) != "cancel" and not transcript.startswith("补充要求"):
                 self.runtime.set_soft_pause(False)
-                await self.emit("say", text="请说出任务面板的授权码，或说拒绝。")
+                await self.emit("say", text="请说「授权」加红色气泡中的三位数字，或说「拒绝」。")
                 return
         # A standalone screenshot is not a revision of the running model task.
         # Capture while its GUI actions are soft-paused, not after it changes the screen.
@@ -1877,6 +1883,7 @@ class SkydiveAppSession(TaskControl):
                 "session.created",
                 session=self.session_id,
                 brain="skydive-agent/0.1",
+                local_capture=self._local_windows_capture() and not self._realtime_active(),
                 provider=f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )

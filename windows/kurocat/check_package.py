@@ -6,7 +6,7 @@ import zipfile
 def verify(path):
     with zipfile.ZipFile(path) as archive:
         files = set(archive.namelist())
-        root = "MiniSkydive-Windows/windows/"
+        root = "Windive-Windows/windows/"
         out = root + "kurocat/out/"
         expected = {out + name for name in (
             "MiniSkydiveKuro.exe", "KUROCAT_LICENSE.txt", "THREE_LICENSE.txt",
@@ -37,4 +37,4 @@ def verify(path):
 
 
 if __name__ == "__main__":
-    verify(Path(__file__).resolve().parents[2] / "dist/public/MiniSkydive-Windows-x64.zip")
+    verify(Path(__file__).resolve().parents[2] / "dist/public/Windive-Windows-x64.zip")
