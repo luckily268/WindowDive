@@ -157,7 +157,7 @@ class ASRConfig:
 class AgentConfig:
     max_steps_per_task: int = 0  # 0 disables the task-wide cap. Positive values are opt-in.
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
-    reflect_mode: str = "smart"  # Eligible Windows edits can be verified at idle. "always" verifies in foreground.
+    reflect_mode: str = "smart"  # adaptive (Windows auto only), smart or always
     normalized_pointer_offset_x: float = 0.0
     normalized_pointer_offset_y: float = 0.0
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
@@ -250,8 +250,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         _load_local_env(p.parent / ".env.local")
         source = p.read_text(encoding="utf-8-sig")
         raw = tomllib.loads(source)
-        if hashlib.sha256(source.strip().encode()).hexdigest() in _LEGACY_CONFIGS:
+        template = hashlib.sha256(source.strip().encode()).hexdigest()
+        if template in _LEGACY_CONFIGS:
             raw["agent"]["max_steps_per_task"] = 0
+        # In-memory migration only. Preserve custom strict review configurations.
+        if template in _LEGACY_CONFIGS or template == "616f49fe25ef029a761e00d26fec77091e5d15b6bf18f2f4b2fe897b2773e0c3":
+            raw["agent"]["reflect_mode"] = "adaptive"
         for sec in ("server", "llm", "context", "vad", "asr", "agent"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])

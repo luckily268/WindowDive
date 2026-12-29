@@ -60,11 +60,17 @@ def edit_focus(*, browser=False):
         return None
 
 
-def _fully_selected(node, focus, value):
+def _selection_matches(node, focus, value, *, append):
     text = node.GetTextPattern()
     if text:
         selection = text.GetSelection()
-        return len(selection) == 1 and selection[0].Compare(text.DocumentRange)
+        if len(selection) != 1:
+            return False
+        document = text.DocumentRange
+        if append:
+            # UIA endpoints 0/1 are Start/End. Both must be at the document end.
+            return all(selection[0].CompareEndpoints(edge, document, 1) == 0 for edge in (0, 1))
+        return selection[0].Compare(document)
     # Standard Win32 Edit may expose ValuePattern but no TextPattern. EM_GETSEL
     # returns selection offsets in UTF-16 units. Only query the actual focus HWND.
     import ctypes
@@ -74,7 +80,8 @@ def _fully_selected(node, focus, value):
     result = ctypes.c_size_t()
     ok = ctypes.windll.user32.SendMessageTimeoutW(
         wintypes.HWND(focus[1]), 0x00B0, 0, 0, 0x0002, 60, ctypes.byref(result))
-    return bool(ok and result.value == (len(value.encode("utf-16-le")) // 2) << 16)
+    end = len(value.encode("utf-16-le")) // 2
+    return bool(ok and result.value == ((end << 16) | (end if append else 0)))
 
 
 def inspect_edit(command, frame, coord_space, *, after):
@@ -120,7 +127,8 @@ def inspect_edit(command, frame, coord_space, *, after):
             return None
         if command.verb == "click" and value:
             return None
-        if after and value and not _fully_selected(node, focus, value):
+        append = command.verb == "hotkey" and command.args["keys"] == ["ctrl", "end"]
+        if after and value and not _selection_matches(node, focus, value, append=append):
             return None
         rid = node.GetRuntimeId()
         box = node.BoundingRectangle

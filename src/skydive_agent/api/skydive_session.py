@@ -572,7 +572,7 @@ class _SkydiveWireExecutor:
 
 
 from ..agent.tasks import TaskControl, TaskShelf
-from ..timing import current_report
+from ..timing import TaskTiming, current_report, measure
 
 
 class SkydiveAppSession(TaskControl):
@@ -632,6 +632,7 @@ class SkydiveAppSession(TaskControl):
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
         self.reasoning_mode = None
+        self.review_mode = "default"
         self.saved_tasks = []
         self.ending = False
         self.pump = None
@@ -992,10 +993,21 @@ class SkydiveAppSession(TaskControl):
                 or not self._active_task_id or not hasattr(self.runtime.llm, "verify_outcome")):
             return False
         self._interrupt_review()
+        if len(self._reviews) == self._reviews.maxlen:
+            old, *_ = self._reviews.popleft()
+            record = self._tasks.get(old)
+            if record and record.get("outcome") == "executed":
+                record["outcome"] = "unverified"
+                asyncio.create_task(self.emit("task.review", task_id=old, confirmed=False))
         self._reviews.append((self._active_task_id, goal, before, after, time.monotonic()))
         if not self._review_worker or self._review_worker.done():
             self._review_worker = asyncio.create_task(self._review_when_idle())
         return True
+
+    async def _review_once(self, goal, before, after):
+        # Create the inner coroutine only after the worker has actually started.
+        async with asyncio.timeout(12):
+            return await self.runtime.reflector.confirm_outcome(goal, before, after)
 
     async def _review_when_idle(self):
         # Keep only recent frames in RAM. Never recapture the desktop of a later task.
@@ -1009,6 +1021,10 @@ class SkydiveAppSession(TaskControl):
             tid, goal, before, after, created = self._reviews[0]
             if time.monotonic() - created > 60:
                 self._reviews.popleft()
+                record = self._tasks.get(tid)
+                if record and record.get("outcome") == "executed":
+                    record["outcome"] = "unverified"
+                    await self.emit("task.review", task_id=tid, confirmed=False)
                 continue
             if (not self.runtime.is_idle or self._active_task_id or self._asr_in_flight
                     or self._ptt_audio or getattr(self.runtime.vad, "in_speech", False)
@@ -1019,8 +1035,7 @@ class SkydiveAppSession(TaskControl):
             if not record or record.get("outcome") != "executed":
                 self._reviews.popleft()
                 continue
-            self._review_call = asyncio.create_task(asyncio.wait_for(
-                self.runtime.reflector.confirm_outcome(goal, before, after), 12))
+            self._review_call = asyncio.create_task(self._review_once(goal, before, after))
             started = time.perf_counter()
             try:
                 result, = await asyncio.gather(self._review_call, return_exceptions=True)
@@ -1185,6 +1200,7 @@ class SkydiveAppSession(TaskControl):
         return match(text, partial=partial)
 
     async def _start_task(self, text, *, source, prepared_voice=None, restored=None, queued=None):
+        started = time.perf_counter()
         self._interrupt_review()
         async with self.dispatch_lock:
             shelf = self.runtime.shelf
@@ -1202,31 +1218,43 @@ class SkydiveAppSession(TaskControl):
                 return
             if (restored or queued) and not self._skills_allowed():
                 return
-            await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored, queued=queued)
+            await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored, queued=queued,
+                                 started=started)
 
-    async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None):
+    async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None, started=None):
         goal = text.strip()
         if not goal:
             return
+        trace = TaskTiming("dispatch", started)
+        if queued:
+            queue_seconds = max(0, time.time() - queued["created"])
+            trace.started -= queue_seconds
+            trace.phase("queue", queue_seconds)
+        if source == "voice" and self._pending_asr_elapsed_ms is not None:
+            trace.phase("asr", self._pending_asr_elapsed_ms / 1000)
+        routing = time.perf_counter()
         local = self.runtime.local_command(goal, source)
         skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
         tool_requested = isinstance(skill, tuple)
         from ..agent.planner import Plan, complex_request, control_request
         from ..agent.policy import TaskPolicy
+        from ..agent.read_batch import multiple_workbooks, supports_batch
         eligible = source in ("text", "voice") and self._skills_allowed()
         from ..skill_install import Package, requested
         setup = requested(goal) if eligible and "task_plan_v1" in self.client_capabilities else None
-        if isinstance(skill, tuple) and skill[0].manifest.tool in ("managed_dispatch", "playwright"):
+        batch = (eligible and self.reasoning_mode == "auto" and "task_plan_v1" in self.client_capabilities
+                 and multiple_workbooks(goal) and isinstance(skill, tuple) and supports_batch(skill[0]))
+        if batch or (isinstance(skill, tuple) and skill[0].manifest.tool in ("managed_dispatch", "playwright")):
             skill = None
             goal = "调用技能 " + goal
         from ..native_capture import CaptureRequest
-        complex_task = complex_request(goal) if not skill else (
+        complex_task = (batch or complex_request(goal)) if not skill else (
             not isinstance(skill, CaptureRequest) and bool(re.search(r"然后|接着|再把|并将|再用", goal)))
         if eligible and not (local or skill or complex_task) and control_request(goal):
             from ..windows_skills import bundled
             reader = self._match_skill("查看控件")
             complex_task = isinstance(reader, tuple) and reader[0].folder == bundled() / "uia"
-        policy = TaskPolicy(self.reasoning_mode, goal, complex_task) if self.reasoning_mode and eligible else None
+        policy = TaskPolicy(self.reasoning_mode, goal, complex_task, local=bool(local)) if self.reasoning_mode and eligible else None
         planned = (not local and eligible and "task_plan_v1" in self.client_capabilities
                    and (policy.plan if policy else complex_task) and (not skill or complex_task))
         if planned or (policy and skill and complex_task):
@@ -1241,7 +1269,14 @@ class SkydiveAppSession(TaskControl):
             skill = None
             local = None
             if policy and policy.key == "speed":
-                policy = TaskPolicy("standard", goal, True)
+                policy = TaskPolicy(self.reasoning_mode, goal, True, local=False)
+        if policy:
+            policy.review_mode = self.review_mode
+            if restored:
+                policy.composed = restored.get("composed", False)
+                for update in restored["updates"]:
+                    policy.revise(update)
+        trace.phase("routing", time.perf_counter() - routing)
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1298,7 +1333,8 @@ class SkydiveAppSession(TaskControl):
                 shelf.claim(restored or queued)
             elif not local and not skill:
                 shelf.make(goal, self.reasoning_mode)
-        await self.runtime.begin_policy(policy, goal)
+        with trace.bind(), measure("setup"):
+            await self.runtime.begin_policy(policy, goal)
         self.runtime.plan = Plan(goal, tool_requested=tool_requested) if planned else None
         if shelf and restored and planned:
             self.runtime.plan.restore(restored)
@@ -1327,12 +1363,8 @@ class SkydiveAppSession(TaskControl):
         if shelf:
             await self.publish_tasks()
         await self.set_label("Working", detail="Action")
-        if skill is not None:
-            await self.runtime.submit_text(goal, source=source, wait=False, skill=skill)
-        elif prepared_voice is None:
-            await self.runtime.submit_text(goal, source=source, wait=False)
-        else:
-            await self.runtime.submit_text(goal, source=source, wait=False, prepared_voice=prepared_voice)
+        await self.runtime.submit_text(goal, source=source, wait=False, skill=skill,
+                                       prepared_voice=prepared_voice, timing=trace)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1808,6 +1840,8 @@ class SkydiveAppSession(TaskControl):
         if etype in ("session.create", "task.mode"):
             from ..agent.policy import MODES as profiles
             mode = d.get("reasoning_mode")
+            if d.get("review_mode") in ("default", "always", "smart"):
+                self.review_mode = d["review_mode"]
             if isinstance(mode, str) and (mode in profiles or mode == "auto"):
                 self.reasoning_mode = mode
             if etype == "task.mode":

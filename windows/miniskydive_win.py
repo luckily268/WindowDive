@@ -1677,6 +1677,7 @@ class MiniSkydiveWindowsClient:
                         "data": {
                             "client": "MiniSkydive-Windows/0.1",
                             "reasoning_mode": self.reasoning_mode,
+                            "review_mode": self.panel.review_mode if self.panel else "default",
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,

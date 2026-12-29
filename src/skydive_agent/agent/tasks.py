@@ -114,6 +114,7 @@ class TaskShelf:
             return
         if plan and not plan.direct:
             job.update(steps=plan.steps, completed=plan.completed, facts=plan.facts,
+                       graph=plan.graph.snapshot(),
                        contract=plan.contract, contract_verifier=plan.contract_verifier,
                        desktop_receipt=plan.desktop_receipt,
                        review_required=plan.review_required, evidence_page=plan.evidence_page,

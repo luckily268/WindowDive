@@ -249,12 +249,14 @@ def test_idle_review_boundary(tmp_path, monkeypatch, case, command):
         rt = s.runtime
         rt._fresh_frame_provider = capture
         default = load_config(Path(__file__).resolve().parents[1] / "config.toml").agent.reflect_mode
-        assert default == AppConfig().agent.reflect_mode == "smart"
+        assert default == "adaptive"
+        assert AppConfig().agent.reflect_mode == "smart"
         rt.cfg.agent.reflect_mode = "always" if case == "always" else default
         try:
             await s._start_task("操作当前窗口", source="text")
             tid = s._active_task_id
             result = await asyncio.wait_for(rt._active_task, 4)
+            assert result["timing"]["review"] == ("always" if case == "always" else "smart")
             assert ("Provisional end marker enabled" in model.prompts[0]) == (case not in ("legacy", "always"))
             if case == "default":
                 assert result["status"] == "executed" and len(model.prompts) == 1
@@ -479,7 +481,8 @@ def test_speech_pauses_last_done_without_merging_next_request(tmp_path, monkeypa
                 await asyncio.sleep(.01)
             assert rt.finishing and not rt._resume_event.is_set()
             await s._route_final_voice("现在几点了")
-            assert (await asyncio.wait_for(first, 2))["status"] == "executed"
+            # A queued request could consume this result. Verify before releasing the queue.
+            assert (await asyncio.wait_for(first, 2))["status"] == "completed"
             for _ in range(200):
                 if rt._active_task is not first and rt.is_idle:
                     break
@@ -637,7 +640,7 @@ def test_single_outcome_continues_while_making_progress(tmp_path, monkeypatch, m
             return ScreenFrame(str(seq if moving else 1).encode(), 20, 20, seq)
         rt._fresh_frame_provider = capture
         try:
-            await s._start_task("打开聊天窗口，找到小陈，发送指定的测试文字", source="voice")
+            await s._start_task("打开聊天窗口，然后找到小陈的聊天记录", source="voice")
             result = await asyncio.wait_for(rt._active_task, 6)
             timing = result["timing"]
             assert 0 < timing["first_action_ms"] <= timing["elapsed_ms"]
@@ -664,7 +667,7 @@ def test_model_can_request_milestones_before_first_action(tmp_path, monkeypatch)
 
     class Dependent(Fake):
         async def initial_task(self, inputs, verifier):
-            assert inputs == ["比价后发最低价"]
+            assert inputs == ["选个合适的"]
             return dict(visible=False, acceptance=inputs, artifact=None), ["比较", "发出结果"]
 
         async def stream_fast_action(self, messages):
@@ -681,7 +684,7 @@ def test_model_can_request_milestones_before_first_action(tmp_path, monkeypatch)
         rt = s.runtime
         rt.executor.execute = AsyncMock(wraps=rt.executor.execute)
         try:
-            await s._start_task("比价后发最低价", source="voice")
+            await s._start_task("选个合适的", source="voice")
             result = await asyncio.wait_for(rt._active_task, 5)
             trace = result["timing"]
             assert trace["routes"] == ["direct", "escalate", "interpret", "milestones"]
@@ -783,7 +786,9 @@ def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario,
             await s._start_task("输入新文本，全程可见" if scenario == "visible" else "打开编辑器然后替换文本", source="voice")
             result = await asyncio.wait_for(rt._active_task, 5)
             model.initial_task.assert_not_awaited()
-            assert ("short_edit" in result["timing"]["routes"]) == ("type" in expected)
+            routes = result["timing"]["routes"]
+            assert "direct" in routes and "planner_model" not in result["timing"]["phases"]
+            assert ("short_edit" in routes) == ("type" in expected)
             assert ("Short edit enabled" in model.prompts[0]) == (scenario not in ("visible", "remote"))
             assert [cmd.verb for cmd in rt.executor.executed] == expected
             assert all(" edit" not in cmd.raw for cmd in rt.executor.executed)

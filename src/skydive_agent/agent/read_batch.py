@@ -1,0 +1,99 @@
+"""Bounded independent reads for the host's workbook verifier."""
+import asyncio
+import json
+from pathlib import PureWindowsPath
+import re
+
+from .. import windows_skills as skills
+from ..timing import route, timed
+
+_END = r"(?![a-z0-9_-]|\.[a-z0-9])"
+_START = (r"(?:^|[\s、，,；;“「\"'（(]|(?<=\.xlsx)(?:和|与|以及)|"
+          r"^(?:调用技能\s*)?(?:请帮我|帮我|请)?(?:对比|核对|比较|比对|检查|核验)(?:工作簿)?)")
+
+
+def multiple_workbooks(text):
+    return len(re.findall(r"\.xlsx" + _END, text, re.I)) >= 2
+
+
+def supports_batch(item):
+    # A screen reader, a third-party MCP claiming to be read-only or an Excel
+    # editor sharing a session is never a candidate for parallel dispatch.
+    spec = item.manifest
+    return (skills.verification_skill([item]) is not None and spec.command == "server.py"
+            and not spec.args and spec.arguments == {"query": "$input"} and spec.output == "text")
+
+
+def _name(query):
+    return query.partition("|")[0].strip().casefold()
+
+
+def _validate(plan, item, queries):
+    request = plan.updates[-1] if plan.updates else plan.goal
+    if (not supports_batch(item) or plan.visible() or plan.pending_recheck
+            or not 2 <= len(queries) <= 4 or not multiple_workbooks(request)):
+        raise skills.SkillError("仅允许并行核验用户明确指定的 2 至 4 份独立工作簿。")
+    seen = {_name(q) for q, report in plan.checks.items() if not report.get("stale")}
+    for query in queries:
+        name = query.partition("|")[0].strip()
+        path = PureWindowsPath(name)
+        if (not query.isprintable() or len(query) > 200 or path.name != name
+                or path.suffix.lower() != ".xlsx" or path.is_reserved() or any(c in name for c in ':*?"<>')
+                or not re.search(_START + re.escape(name) + _END, request, re.I)):
+            raise skills.SkillError("并行核验只接受本次明确指定的工作簿文件名。")
+        if _name(query) in seen:
+            raise skills.SkillError("检测到重复工作簿，请复用已有核验结果。")
+        seen.add(_name(query))
+
+
+@timed("parallel_checks")
+async def run_checks(plan, runtime, item, queries):
+    """Collect separate grants, then run at most two isolated MCPs at a time.
+
+    Do not publish partial results from a cancelled or superseded request.
+    Calls count against the budget as they are actually dispatched.
+    """
+    _validate(plan, item, queries)
+    revision = tuple(plan.updates)
+    policy = getattr(runtime, "policy", None)
+    if not all(policy.allow_tool(i) if policy else i < 12
+               for i in range(plan.calls, plan.calls + len(queries))):
+        raise skills.SkillError("剩余技能调用额度不足，未执行并行核验。")
+
+    async def ready():
+        await runtime._resume_event.wait()
+        cancel = getattr(runtime, "_cancel_event", None)
+        if plan.denied or revision != tuple(plan.updates) or (cancel and cancel.is_set()):
+            raise asyncio.CancelledError
+
+    for query in queries:
+        await ready()
+        await skills._check_approval(item)
+        if not await plan.authorize(runtime, item, query):
+            raise skills.SkillError("未取得全部核验授权，本组工作簿均未读取。")
+
+    await plan.show(runtime, f"正在并行核验 {len(queries)} 份工作簿")
+    route("parallel_checks")
+    slots = asyncio.Semaphore(2)
+
+    async def read(query):
+        async with slots:
+            await ready()
+            plan.calls += 1
+            # run_skill validates the live grant and tool digest again.
+            text, _ = await skills.run_skill((item, query), runtime.llm, confirmed=True)
+            report = json.loads(text)
+            if not isinstance(report, dict) or type(report.get("通过")) is not bool:
+                raise skills.SkillError("核验结果格式错误，请检查工作簿。")
+            return text
+
+    jobs = [asyncio.create_task(read(query)) for query in queries]
+    try:
+        results = await asyncio.gather(*jobs)
+        await ready()
+        return results
+    finally:
+        for job in jobs:
+            if not job.done():
+                job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
