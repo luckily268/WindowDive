@@ -24,11 +24,16 @@ def test_legacy_and_custom_budget(tmp_path):
     config = tmp_path / "config.toml"
     current = (Path(__file__).resolve().parents[1] / "config.toml").read_text(encoding="utf-8")
     assert "max_steps_per_task = 0" in current
-    # The preview template shipped with the original 36-step line.
-    previous = "\n".join("max_steps_per_task = 36" if line.startswith("max_steps_per_task =")
-                         else line for line in current.splitlines())
+    # Reconstruct the shipped preview exactly. A custom cap on the smart template must survive.
+    capped = "\n".join("max_steps_per_task = 36" if line.startswith("max_steps_per_task =")
+                       else line for line in current.splitlines())
+    config.write_text(capped, encoding="utf-8")
+    assert load_config(config).agent.max_steps_per_task == 36
+    old_mode = 'reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"'
+    previous = "\n".join(old_mode if line.startswith("reflect_mode =") else line for line in capped.splitlines())
     config.write_bytes(previous.replace("\n", "\r\n").encode())
     assert load_config(config).agent.max_steps_per_task == 0
+    assert load_config(config).agent.reflect_mode == "always"
     assert config.read_text(encoding="utf-8") == previous
     config.write_text("[agent]\nmax_steps_per_task = 36\n")
     assert load_config(config).agent.max_steps_per_task == 36

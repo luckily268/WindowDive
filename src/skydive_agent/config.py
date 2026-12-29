@@ -157,7 +157,7 @@ class ASRConfig:
 class AgentConfig:
     max_steps_per_task: int = 0  # 0 disables the task-wide cap. Positive values are opt-in.
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
-    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
+    reflect_mode: str = "smart"  # Eligible Windows edits can be verified at idle. "always" verifies in foreground.
     normalized_pointer_offset_x: float = 0.0
     normalized_pointer_offset_y: float = 0.0
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)

@@ -19,6 +19,42 @@ def node(*children, role="Button", name="Save", **kw):
     return NS(**{**props, **kw})
 
 
+@pytest.mark.parametrize("mode", ["empty", "password", "readonly", "draft", "different", "partial",
+                                  "selected", "page", "address", "outside", "disabled"])
+def test_short_edit_probes_only_the_bound_control(monkeypatch, mode):
+    from contextlib import nullcontext
+    from skydive_agent.actions import windows_executor
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.context import layers
+    from skydive_agent.types import ScreenFrame
+
+    browser = mode in ("page", "address")
+    selection = NS(Compare=lambda _: mode != "partial")
+    value = NS(Value="prior content" if mode in ("draft", "selected", "partial", "address") else "",
+               IsReadOnly=mode == "readonly")
+    parent = NS(NativeWindowHandle=42, ControlTypeName="DocumentControl" if mode == "page" else "WindowControl")
+    target = node(role="Edit", HasKeyboardFocus=True, ProcessId=123, IsPassword=mode == "password",
+                  IsEnabled=mode != "disabled", GetTopLevelControl=lambda: parent, GetParentControl=lambda: parent,
+                  GetValuePattern=Mock(return_value=value),
+                  GetTextPattern=lambda: NS(GetSelection=lambda: [selection], DocumentRange=object()))
+    auto = NS(UIAutomationInitializerInThread=nullcontext, GetFocusedControl=lambda: target,
+              ControlFromPoint=lambda x, y: target, ControlsAreSame=lambda a, b: mode != "different")
+    monkeypatch.setitem(sys.modules, "uiautomation", auto)
+    monkeypatch.setattr(layers, "edit_focus", lambda **kw: (42, 10))
+    monkeypatch.setattr(windows_executor, "get_windows_primary_bounds", lambda: (0, 0, 100, 100))
+    line = ("hotkey ctrl+l" if browser else "hotkey ctrl+a" if mode in ("selected", "partial") else
+            "click 90 90" if mode == "outside" else "click 10 10")
+    args = (parse_action_line(line), ScreenFrame(b"", 100, 100), "pixel")
+    before, after = (layers.inspect_edit(*args, after=flag) for flag in (False, True))
+    if mode in ("empty", "selected", "address"):
+        assert before and after and before[1] == after[1]
+        assert "prior content" not in str(after)
+    else:
+        assert after is None
+    if mode in ("password", "disabled", "page"):
+        target.GetValuePattern.assert_not_called()
+
+
 def test_scan_and_consent():
     private = node(name="secret", IsPassword=True, GetChildren=Mock(side_effect=AssertionError))
     root = node(private, node(name="hide", IsOffscreen=True), node(), role="Window")
