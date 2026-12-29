@@ -63,6 +63,68 @@ def test_first_plan_fuses_only_user_input(monkeypatch, tmp_path):
     assert rt.llm.reflect_low_thinking.await_count == 2 and plan.steps == ["核验"]
 
 
+@pytest.mark.parametrize("mode,followup", [("open", ""), ("viewport", "截图"), ("full", "整页截图")])
+def test_first_page_uses_user_url_and_normal_permissions(monkeypatch, tmp_path, mode, followup):
+    url = "https://example.org/a%20b?ref=3&n=1#intro"
+    goal = f"请用独立浏览器打开{url}，查看内容" + ("并" + followup if followup else "")
+    rt = setup_runtime(monkeypatch, tmp_path, [
+        response(visible=True, acceptance=["查看网页"], artifact=None, first_page=mode),
+        response(steps=["查看", "确认"], completed=0),
+    ], tools=("clipboard", "playwright"))
+    type(rt.llm).initial_task = UnifiedDualModeLLM.initial_task
+    rt._task_browser = NS(revision="", source="https://example.org/a", run=AsyncMock(return_value="Page"))
+    plan = Plan(goal)
+    decisions = []
+
+    async def confirm(runtime, prompt):
+        assert rt.llm.reflect_low_thinking.await_count == 1
+        decisions.append(prompt)
+        return len(decisions) == 1
+
+    plan.confirm = confirm
+    asyncio.run(plan.advance(rt))
+    first = rt.llm.reflect_low_thinking.await_args_list[0].args[0]
+    assert json.loads(first[1]["content"]) == [goal]
+    assert "剪贴板助手" not in str(first) and "Playwright 独立浏览器" not in str(first)
+    assert "first_page" not in plan.contract and plan.completed == 0
+    assert url in decisions[0] and rt._task_browser.run.await_count == 1
+    assert rt._task_browser.run.await_args.args[0] == "打开 " + url
+    if followup:
+        assert plan.denied and len(decisions) == 2 and followup in decisions[1]
+    else:
+        assert not plan.denied and len(decisions) == 1 and rt.llm.reflect_low_thinking.await_count == 2
+
+
+@pytest.mark.parametrize("case", ["absent", "multiple", "credentials", "malformed", "missing_intent",
+                                  "clarify", "cancel", "update", "resume", "disabled", "denied"])
+def test_first_page_does_not_imply_permission(monkeypatch, tmp_path, case):
+    url = {"absent": "", "multiple": "https://a.org https://b.org", "credentials": "https://u:p@a.org",
+           "malformed": "https://example.org:99999"}.get(case, "https://example.org")
+    goal = "查看网页 " + url
+    fields = dict(visible=True, acceptance=["检查网页"], artifact=None)
+    if case != "missing_intent":
+        fields["first_page"] = "open"
+    if case in ("clarify", "cancel"):
+        fields["revision"] = case
+    if case == "disabled":
+        fields["steps"] = ["检查"]
+    rt = setup_runtime(monkeypatch, tmp_path, [response(**fields), response(steps=["检查"], completed=0)],
+                       tools=() if case == "disabled" else ("playwright",))
+    type(rt.llm).initial_task = UnifiedDualModeLLM.initial_task
+    rt._task_browser = NS(revision="", run=AsyncMock())
+    plan = Plan(goal)
+    if case == "update":
+        plan.supplement("取消打开网页")
+    if case == "resume":
+        plan.recovery.append("之前访问过页面")
+    plan.confirm = AsyncMock(return_value=False)
+    asyncio.run(plan.advance(rt))
+    assert plan.confirm.await_count == int(case == "denied")
+    assert plan.denied == (case in ("clarify", "cancel", "denied"))
+    assert not plan.planner_fallbacks and not plan.calls
+    rt._task_browser.run.assert_not_awaited()
+
+
 def test_corrections_replace_the_goal_until_scope_expands(monkeypatch, tmp_path):
     fields = dict(visible=False, single_gui=True, artifact=None)
     rt = setup_runtime(monkeypatch, tmp_path, [

@@ -52,6 +52,25 @@ def guarded_effect(command):
     return None
 
 
+def can_review_at_idle(results):
+    """Require an explicit reversible outcome and check the whole sequence, including earlier steps."""
+    commands = [r.command for r in results if r.command.verb != "say"]
+    if len(commands) < 2 or commands[-1].verb != "done" or commands[-1].args.get("text") != "待核实":
+        return False
+    *prep, last, _ = commands
+    # A final click may commit a change. Never infer its effect from coordinates or screen motion.
+    if last.verb == "type":
+        text = last.args.get("text", "")
+        if not text or not text.isprintable():
+            return False
+        if prep and prep[-1].verb == "hotkey" and prep[-1].args.get("keys") in (["ctrl", "a"], ["ctrl", "l"]):
+            prep.pop()
+    elif last.verb not in ("scroll", "drag"):
+        return False
+    return all(c.verb == "scroll" or (c.verb == "click" and c.args.get("button", "left") == "left")
+               for c in prep)
+
+
 class TaskPolicy:
     def __init__(self, key, goal, complex_task):
         self.automatic = key == "auto"

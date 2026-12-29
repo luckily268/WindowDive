@@ -60,6 +60,78 @@ def edit_focus(*, browser=False):
         return None
 
 
+def _fully_selected(node, focus, value):
+    text = node.GetTextPattern()
+    if text:
+        selection = text.GetSelection()
+        return len(selection) == 1 and selection[0].Compare(text.DocumentRange)
+    # Standard Win32 Edit may expose ValuePattern but no TextPattern. EM_GETSEL
+    # returns selection offsets in UTF-16 units. Only query the actual focus HWND.
+    import ctypes
+    from ctypes import wintypes
+    if node.NativeWindowHandle != focus[1] or node.ClassName.lower() != "edit":
+        return False
+    result = ctypes.c_size_t()
+    ok = ctypes.windll.user32.SendMessageTimeoutW(
+        wintypes.HWND(focus[1]), 0x00B0, 0, 0, 0x0002, 60, ctypes.byref(result))
+    return bool(ok and result.value == (len(value.encode("utf-16-le")) // 2) << 16)
+
+
+def inspect_edit(command, frame, coord_space, *, after):
+    """Read one prospective edit. No tree scan, control text or automation objects leave this worker."""
+    import hashlib
+    from ..actions.windows_executor import get_windows_primary_bounds, map_windows_coords
+
+    address = command.verb == "hotkey" and command.args["keys"] == ["ctrl", "l"]
+    focus = edit_focus(browser=address)
+    if not focus:
+        return None
+    if address and not after:
+        return focus, (focus[0],)
+    import uiautomation as auto
+    with auto.UIAutomationInitializerInThread():
+        if command.verb == "click":
+            point = map_windows_coords(command.args["x"], command.args["y"], frame=frame,
+                                       primary_bounds=get_windows_primary_bounds(), coord_space=coord_space)
+            node = auto.ControlFromPoint(*point)
+        else:
+            node = auto.GetFocusedControl()
+        if (not node or node.ControlTypeName != "EditControl" or node.IsPassword or not node.IsEnabled
+                or node.IsOffscreen or node.GetTopLevelControl().NativeWindowHandle != focus[0]):
+            return None
+        if after and (not node.HasKeyboardFocus or not auto.ControlsAreSame(node, auto.GetFocusedControl())):
+            return None
+        if address:
+            # A browser page can also expose an editable field. Never treat it as browser chrome.
+            parent = node
+            for _ in range(16):
+                parent = parent.GetParentControl()
+                if not parent or parent.ControlTypeName == "DocumentControl":
+                    return None
+                if parent.NativeWindowHandle == focus[0]:
+                    break
+            else:
+                return None
+        pattern = node.GetValuePattern()
+        if not pattern or pattern.IsReadOnly:
+            return None
+        value = pattern.Value
+        if not isinstance(value, str) or len(value) > 4096:
+            return None
+        if command.verb == "click" and value:
+            return None
+        if after and value and not _fully_selected(node, focus, value):
+            return None
+        rid = node.GetRuntimeId()
+        box = node.BoundingRectangle
+        bounds = box.left, box.top, box.right, box.bottom
+        if (not rid or box.right <= box.left or box.bottom <= box.top or edit_focus() != focus
+                or (command.verb == "click" and not (box.left <= point[0] < box.right and box.top <= point[1] < box.bottom))):
+            return None
+        identity = (focus[0], node.ProcessId, tuple(rid), bounds, hashlib.sha256(value.encode()).digest())
+        return focus, (focus[0],) if address else identity
+
+
 def _read_desktop():
     import ctypes
     from ..actions.windows_executor import get_windows_primary_bounds

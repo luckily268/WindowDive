@@ -18,6 +18,7 @@ from skydive_agent.agent.browser import Browser
 from skydive_agent.agent.planner import Plan, Proposal
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.timing import TaskTiming
 
 
 @pytest.mark.skipif(os.getenv("WINDOWDIVE_LIVE_PLANNER") != "1", reason="requires paid model and Chrome")
@@ -49,8 +50,9 @@ def test_live_planner(tmp_path, monkeypatch):
         plan = Plan(f"用独立 Chrome 浏览器技能打开 {start_url} ，沿 Next 链接依次访问共三页。"
                     "每页各保存一张页面截图，在任务事实里分别记下三个产品的名称和价格，并明确指出哪款最便宜。全程可见。")
         actions = []
+        timing = TaskTiming("live_planner")
         start = time.monotonic()
-        record = dict(trial=n, model=cfg.model, actions=actions, success=False)
+        record = dict(trial=n, model=cfg.model, actions=actions, success=False, model_calls=0, model_ms=0)
 
         async def emit(*args, **kwargs):
             pass
@@ -59,7 +61,9 @@ def test_live_planner(tmp_path, monkeypatch):
             op, _, arg = query.strip().partition(" ")
             allowed = (item.folder == skills.bundled() / "playwright" and len(actions) < 10 and
                        ((op == "打开" and arg == start_url) or op in ("点击", "快照", "查找", "截图", "整页截图")))
-            record.setdefault("first_tool_s", round(time.monotonic() - start, 2))
+            if not actions:
+                record.update(first_tool_s=round(time.monotonic() - start, 2),
+                              first_tool_calls=record["model_calls"], first_phases=timing.report()["phases"])
             actions.append(op if allowed else "blocked")
             if op == "点击":
                 record.setdefault("clicks", []).append([arg, list(rt._task_browser.refs)])
@@ -71,11 +75,15 @@ def test_live_planner(tmp_path, monkeypatch):
             generate = client.reflect_low_thinking
 
             async def trace(messages, **kwargs):
+                record["model_calls"] += 1
+                requested = time.monotonic()
                 try:
                     reply = await generate(messages, **kwargs)
                 except Exception as exc:
                     record.setdefault("requests_failed", []).append(type(exc).__name__)
                     raise
+                finally:
+                    record["model_ms"] += round((time.monotonic() - requested) * 1000)
                 if not kwargs.get("extraction"):
                     try:
                         Proposal.model_validate_json(reply.content.strip().removeprefix('```json').removesuffix('```'))
@@ -90,7 +98,8 @@ def test_live_planner(tmp_path, monkeypatch):
                                  _resume_event=asyncio.Event(), llm=client)
             rt._resume_event.set()
             try:
-                await asyncio.wait_for(plan.advance(rt), 150)
+                with timing.bind():
+                    await asyncio.wait_for(plan.advance(rt), 150)
                 facts = [line.casefold().replace(",", "") for line in plan.facts]
                 captures = [folder / e["file"] for e in plan.evidence]
                 complete = ([e["source"] for e in plan.evidence] == list(expected)

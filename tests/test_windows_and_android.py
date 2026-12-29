@@ -663,6 +663,10 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
     ref_frame = ScreenFrame(jpeg_bytes=shot.jpeg_bytes, width=320, height=180, seq=3)
 
     async def run_actions():
+        for raw, allowed in [('type "draft"', False), ('type "' + '😀' * 17 + '"', True)]:
+            result = await ex.execute(parse_action_line(raw), ref_frame, edit_guard=lambda: allowed)
+            assert not result.ok and result.error == "edit_target_changed"
+        assert not fake.sent_inputs
         for raw in (
             "click 160 90",
             "right_click 80 45",
