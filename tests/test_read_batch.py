@@ -74,12 +74,13 @@ def test_bounded_ordered_checks(checker, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["duplicate", "over_limit", "path", "unknown", "mixed", "visible",
-                                  "rejected", "revoked", "budget", "already_checked", "suffix"])
+                                  "rejected", "revoked", "budget", "already_checked", "suffix", "capture_after"])
 def test_batch_rejected_before_dispatch(checker, monkeypatch, case):
     async def run():
         queries = dict(duplicate=["A.xlsx", "a.xlsx|2"], over_limit=["A.xlsx"] * 5,
                        path=["A.xlsx", "../B.xlsx"], unknown=["A.xlsx", "Other.xlsx"])
         plan, runtime = setup_plan(queries.get(case, ["A.xlsx", "B.xlsx"]),
+                                   capture_after="截图" if case == "capture_after" else "",
                                    query="edit" if case == "mixed" else "")
         if case == "visible":
             plan.goal += "，全程可见"

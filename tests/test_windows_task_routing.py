@@ -50,6 +50,7 @@ def test_one_outcome_with_navigation_or_editing(goal):
     "如果没货就选另外一家", "把这些合同按日期归档", "批量给照片重命名",
     "对比A.xlsx和B.xlsx", "请核验 A.xlsx 和 B.xlsx", "核验工作簿 A.xlsx、B.xlsx",
     "/checkxlsx A.xlsx B.xlsx",
+    "请用独立浏览器打开https://example.org/a，查看内容并截图",
     "compare these offers", "research energy prices", "reconcile invoices",
 ])
 def test_dependencies_are_planned_without_a_speculative_click(goal):

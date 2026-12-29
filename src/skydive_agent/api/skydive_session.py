@@ -333,9 +333,17 @@ class _SkydiveWireExecutor:
             self._alt_executors[key] = ex
         return ex
 
-    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+    def can_short_edit(self):
+        s = self._session
+        return (s.latest_app_frame is None and s._local_windows_capture() and s._skills_allowed())
+
+    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+        if edit_guard is not None:
+            if verb != "type" or not self.can_short_edit():
+                return ActionResult(command=cmd, ok=False, error="edit_target_changed")
+            return await self._local_executor().execute(cmd, frame, edit_guard=edit_guard)
 
         if isinstance(cmd, LocalWindowsCommand):
             if self._session.mode == "dry-run" or self._session.runtime.cfg.agent.dry_run:
@@ -675,7 +683,6 @@ class SkydiveAppSession(TaskControl):
             fresh_frame_provider=self._capture_fresh_frame,
         )
         self.runtime.on_event(self._on_runtime_event)
-        self.runtime.defer_review = self._defer_review
 
     def _now(self) -> float:
         return round(time.monotonic() - self._t0, 6)
@@ -1858,6 +1865,9 @@ class SkydiveAppSession(TaskControl):
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.runtime.defer_review = (self._defer_review if "idle_review_v1" in self.client_capabilities
+                                         and self._skills_allowed() and hasattr(self.runtime.llm, "verify_outcome")
+                                         else None)
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:

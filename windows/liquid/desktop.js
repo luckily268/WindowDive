@@ -131,6 +131,7 @@
      milestones:'里程碑规划',replan:'重新规划',idle_review:'空闲核验',clarify:'等待补充',
      cancel:'取消',skill:'技能',attachment:'附件分析',delivery:'合并验收',short_edit:'连续编辑',
      single_scroll:'单次滚动',resume_direct:'继续执行',text_only:'仅回答',backtrack:'返回上个界面',
+     initial_navigation:'打开指定网页',edit_recheck:'重新确认输入目标',
      repeat_guard:'阻止重复操作',progress_guard:'核对进度',draft_guard:'保留草稿'}
    add(row(t.phases?.queue?'前台耗时（含排队）':'本轮前台耗时',el('span','mint',seconds(t.elapsed_ms))))
    const level={L0:'本地指令',L1:'简单操作',L2:'单目标多步',L3:'复杂任务'}[t.level]
@@ -140,6 +141,7 @@
    const phases={queue:'排队等待',asr:'语音识别（另计）',routing:'任务分流',setup:'准备上下文',recall:'记忆检索',
      interpret:'需求理解',planner_model:'规划模型',action_model:'执行模型',observe:'画面变化',
      refresh:'等待新画面',parallel_checks:'并行核验',verification:'文件检查',
+     discovery:'检查模型与工具',edit_probe:'核对输入框',
      capture:'截取画面',action:'桌面操作',settle:'等待界面更新',skill:'技能调用',
      permission:'等待授权',reflection:'结果核验',delivery_review:'交付核验'}
    for(const [k,label] of Object.entries(phases)){

@@ -36,13 +36,13 @@ from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, parse_recall_directive
-from ..context.layers import edit_focus
+from ..context.layers import edit_focus, inspect_edit
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, FastActionHTTPError, UnifiedDualModeLLM
 from ..timing import TaskTiming, measure, reasoning, route, timed
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
-from .policy import guarded_effect
+from .policy import can_review_at_idle, guarded_effect
 from .observation import draft_blocked, edit_shortcut, single_scroll, target_changed
 from .planner import desktop_guidance, execution_summary, visible_steps
 from .reflector import PostActionReflector, ReflectionReport
@@ -725,6 +725,9 @@ class SkyDiveRuntime:
         return True
 
     async def stop_current(self, reason: str = "user_stop", *, emit_event: bool = True) -> None:
+        # A native worker may still be queued after cancellation. Clearing the event
+        # for the next request must never make its old input guard valid again.
+        self._pause_generation += 1
         self._cancel_event.set()
         self._voice_paused = False
         self._pending_partial_text = None
@@ -1709,27 +1712,36 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
-                provisional = (automatic_gui and smart and not policy.sensitive and not restoring
+                provisional = (automatic_gui and smart and not policy.sensitive and not restoring and not text_only
                                and not visible and self.defer_review and not policy.archive
                                and (not plan or independent) and not (self.shelf and self.shelf.queue))
                 if text_only:
                     fast_user_text += '\nText only. Answer with say and done. Never act on the desktop.'
                 if automatic_gui and policy.forbid_submit:
                     fast_user_text += '\nDraft only. Do not press Enter, submit, send, or click after composing the draft.'
+                short_edit = (automatic_gui and not text_only and not visible and not restoring and not early_partial
+                              and not proactive_watch and not policy.archive and (not plan or independent)
+                              and getattr(self.executor, "can_short_edit", lambda: False)())
                 if automatic_gui and not visible:
                     fast_user_text += (
                         '\nIf the target, authorization or user choice is ambiguous, emit only `ask "question"`.'
-                        '\nShort edit allowed: when replacing a focused editable draft, stream hotkey ctrl+a '
-                        'then type "replacement" on its own line. For explicit append to a focused draft, '
-                        'hotkey ctrl+end then type "addition" is allowed. In an active browser, hotkey ctrl+l then '
-                        'type "query" is also allowed. Stop after typing for a new screen. Never chain clicks, '
-                        'window changes, Enter or submissions after a GUI command.')
+                        ' Never chain clicks, window changes, Enter or submissions after a GUI command.')
+                    if short_edit:
+                        fast_user_text += (
+                            '\nShort edit enabled. For a clearly identified empty editable field already on screen, '
+                            'emit `click X Y edit` then `type "text"` on the next line in THIS response. '
+                            'Only for short single-line text (up to 32 characters). Never use for navigation, '
+                            'buttons, password fields or uncertain targets. For an explicitly requested replacement '
+                            'of a focused draft, use hotkey ctrl+a then type. For an explicit append, use '
+                            'hotkey ctrl+end then type. For a browser address bar use '
+                            'hotkey ctrl+l then type. Stop after typing and observe before any submission.')
                     if provisional:
                         fast_user_text += (
-                            '\nProvisional end marker enabled. When the current screen already confirms '
-                            'all prerequisites and this is the final action for the single requested result, '
-                            'append a separate line `done "待核实"` immediately after that action for '
-                            'read-only verification. No success claim. Never do this if another action is needed.')
+                            '\nProvisional end marker enabled ONLY for a reversible draft (type), window '
+                            'reposition (drag) or scroll. If all earlier steps were navigation/focus only, '
+                            'the screen confirms prerequisites and this finishes the sole requested result, '
+                            'append a separate line `done "待核实"` immediately after that action. '
+                            'Never use this marker for submission, external effects or uncertainty. No success claim.')
                 can_route = (step == 1 and policy and policy.automatic and not plan and not offset
                              and (deferred_plan or policy.key in ("speed", "standard")) and not policy.archive
                              and self._resolved_target() == "windows" and hasattr(self.llm, "initial_task"))
@@ -1868,26 +1880,44 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 last_gui_finished = None
                 blocked = ""
+                edit_withheld = False
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 async def executor_worker() -> None:
-                    nonlocal first_action_ms, last_gui_finished, blocked, last_state, wrong_turn, restoring
-                    focus = None
+                    nonlocal first_action_ms, last_gui_finished, blocked, last_state, wrong_turn, restoring, edit_withheld
+                    binding = None
                     paused_at = self._pause_generation
                     edit_started = 0.0
 
-                    def edit_still_focused():
-                        return (paused_at == self._pause_generation and time.monotonic() - edit_started <= 1.5
-                                and edit_focus() == focus)
+                    def edit_current():
+                        return (paused_at == self._pause_generation and self._resume_event.is_set()
+                                and not self._cancel_event.is_set() and not restoring
+                                and 0 <= time.time() - latest_attached.ts <= 5
+                                and time.monotonic() - edit_started <= 1.5 and self.executor.can_short_edit())
+
+                    async def probe(first, after):
+                        try:
+                            with measure("edit_probe"):
+                                return await asyncio.wait_for(asyncio.to_thread(
+                                    inspect_edit, first, latest_attached, self.cfg.agent.coord_space, after=after), .45)
+                        except Exception:
+                            # Provider failures never authorize typing. Only read-only probes may outlive a timeout.
+                            return None
 
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
+                        edit_guard = None
+                        edit_click = automatic_gui and cmd.verb == "click" and cmd.args.get("button") == "edit"
+                        if edit_click:
+                            cmd = parse_action_line(f'click {cmd.args["x"]} {cmd.args["y"]}')
                         # A voice onset can pause the worker just before it consumes done.
                         # Mark the boundary before waiting, without bypassing the pause.
+                        end_marker = (cmd.verb == "done" and provisional and not restoring and step_results
+                                      and step_results[-1].command.verb in ("click", "drag", "type", "press", "hotkey", "scroll"))
                         if (cmd.verb == "done" and not restoring and policy and policy.automatic and not self._voice_paused
-                                and outcome_frame is not None and not step_results):
+                                and (end_marker or (outcome_frame is not None and not step_results))):
                             self.finishing = True
                         if not self._resume_event.is_set():
                             if self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows":
@@ -1902,16 +1932,17 @@ class SkyDiveRuntime:
                         # Speech and annotations do not change the GUI. After the first
                         # desktop command, only a bounded edit or an end marker may follow.
                         if automatic_gui and step_results and step_results[-1].command.verb not in ("say", *_OVERLAY_VERBS):
-                            previous = step_results[-1].command.verb
-                            if (provisional and not restoring and cmd.verb == "done"
-                                    and previous in ("click", "drag", "type", "press", "hotkey", "scroll")):
-                                focus = None
-                                cmd = parse_action_line('done "待核实"')
-                            elif (not focus or cmd.verb != "type" or len(step_results) != 1
-                                  or any(ord(c) < 32 for c in cmd.args.get("text", ""))):
+                            if end_marker:
+                                binding = None
+                            elif cmd.verb != "type" or len(step_results) != 1:
                                 return
-                            elif not edit_still_focused():
-                                return
+                            else:
+                                text = cmd.args.get("text", "")
+                                if (not binding or not edit_current() or not text or not text.isprintable()
+                                        or len(text.encode("utf-16-le")) > 64):
+                                    edit_withheld = True
+                                    route("edit_recheck")
+                                    return
                         early_safe = (_WINDOWS_DUPLEX_EARLY_SAFE_VERBS
                                       if self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows"
                                       else _EARLY_PARTIAL_SAFE_VERBS)
@@ -1983,13 +2014,23 @@ class SkyDiveRuntime:
                                 await self._resume_event.wait()
                             if self._cancel_event.is_set():
                                 return
-                            if focus and not edit_still_focused():
-                                return
-                            if focus and cmd.verb == "type":
-                                route("short_edit")
-                            if not visible and not step_results and edit_shortcut(cmd, goal):
-                                focus = edit_focus(browser=cmd.args["keys"][-1] == "l")
+                            if binding and cmd.verb == "type":
+                                current = await probe(step_results[0].command, True)
+                                if not current or current[1] != binding[1] or not edit_current():
+                                    edit_withheld = True
+                                    route("edit_recheck")
+                                    return
+
+                                def edit_guard():
+                                    return edit_current() and edit_focus() == current[0]
+                            if (short_edit and not restoring and not step_results and latest_attached
+                                    and ((edit_click and cmd.verb == "click") or edit_shortcut(cmd, goal))):
                                 edit_started = time.monotonic()
+                                if edit_current():
+                                    binding = await probe(cmd, False)
+                                    if not edit_current() or (binding and edit_focus() != binding[0]):
+                                        route("edit_recheck")
+                                        return
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
@@ -2033,7 +2074,11 @@ class SkyDiveRuntime:
                                 action = f"{stage} · {cmd.verb}" if stage else cmd.verb
                                 shelf.before(action)
                             with measure("action" if cmd.verb not in ("done", "noop", "escalate", "say") else "signal"):
-                                res = await self.executor.execute(cmd, self._latest_frame)
+                                if edit_guard:
+                                    res = await self.executor.execute(cmd, self._latest_frame, edit_guard=edit_guard)
+                                    route("short_edit" if res.ok else "edit_recheck")
+                                else:
+                                    res = await self.executor.execute(cmd, self._latest_frame)
                             if cmd.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS):
                                 last_gui_finished = time.monotonic()
                             if policy and cmd.verb not in ("noop", "say", "done", "escalate", "move"):
@@ -2342,9 +2387,10 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
-                if (provisional and not plan and not deferred_plan and step == 1 and changed
-                        and len(step_results) == 1 and step_results[0].ok
-                        and step_results[0].command.verb == "scroll" and single_scroll(goal)):
+                implicit_scroll = (provisional and not plan and not deferred_plan and step == 1 and changed
+                                   and len(burst_action_results) == 1 and len(step_results) == 1 and step_results[0].ok
+                                   and step_results[0].command.verb == "scroll" and single_scroll(goal))
+                if implicit_scroll:
                     # No extra action-model call just to print done. This still requires
                     # the idle verifier or a foreground verdict before claiming success.
                     fast_emitted_done = True
@@ -2374,6 +2420,9 @@ class SkyDiveRuntime:
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                    if edit_withheld:
+                        summary += (" Follow-up typing was withheld. Check the new frame for the intended editable "
+                                    "field, focus and existing text. If uncertain, ask. Do not repeat the click.")
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({
@@ -2457,7 +2506,8 @@ class SkyDiveRuntime:
                 # result never triggers skill learning, and delayed review cannot replay actions.
                 self.finishing = fast_emitted_done and not fast_escalated and not had_error
                 deferred = bool(
-                    self.finishing and provisional and not (self.shelf and self.shelf.queue)
+                    self.finishing and provisional and not restoring and not (self.shelf and self.shelf.queue)
+                    and (implicit_scroll or can_review_at_idle(burst_action_results))
                     and (not plan or plan.single_gui_outcome()) and not proactive_watch and not early_partial
                     and (not offset or (source == "voice_revision" and plan and plan.compact))
                     and policy.clean >= step

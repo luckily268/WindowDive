@@ -83,6 +83,11 @@ def classify(goal):
     if _EXPLANATION.search(text) and not sequence and not _GUI.search(text):
         return Route("L1", text_only=not (_SCREEN.search(text) or memory["recall"]), **memory)
 
+    # Let the user-only contract bind the URL and decide whether navigation
+    # is requested. A literal URL by itself never enables a browser tool.
+    if "://" in goal and re.search(r"独立浏览器|playwright|independent browser", text, re.I):
+        return Route("L3", force_plan=True, **memory)
+
     # A result consumed by a later operation or an aggregation has a genuine
     # dependency. Navigation and editing steps alone do not create one.
     derived = bool(_DERIVE.search(text))

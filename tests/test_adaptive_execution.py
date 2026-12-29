@@ -130,6 +130,17 @@ def test_sensitive_action_requires_foreground_evidence(tmp_path, actions):
 
 
 def test_append_is_focus_bound_and_cannot_submit(tmp_path, monkeypatch):
+    from skydive_agent.actions.executor import DryRunExecutor
+    execute = DryRunExecutor.execute
+
+    async def guarded(self, command, frame, *, edit_guard=None):
+        if command.verb == "type":
+            assert edit_guard and edit_guard()
+        return await execute(self, command, frame)
+
+    monkeypatch.setattr(DryRunExecutor, "can_short_edit", lambda self: True, raising=False)
+    monkeypatch.setattr(DryRunExecutor, "execute", guarded)
+    monkeypatch.setattr("skydive_agent.agent.runtime.inspect_edit", lambda *a, **kw: ((20, 21), (20, 42)))
     monkeypatch.setattr("skydive_agent.agent.runtime.edit_focus", lambda **kw: (20, 21))
     model = Replay(['hotkey ctrl+end\ntype "甲"\npress enter', 'done "ok"'])
     rt, result = asyncio.run(replay(tmp_path, "在文末追加甲", model))

@@ -105,7 +105,7 @@ class Fake:
         yield 'say "ok"\ndone "ok"\n'
 
 
-async def session(tmp_path, model):
+async def session(tmp_path, model, *, idle_review=False):
     cfg = AppConfig(vad=VADConfig(backend="energy"))
     cfg.context.runs_dir = str(tmp_path)
     cfg.agent.device_target = "windows"
@@ -117,8 +117,11 @@ async def session(tmp_path, model):
     s.runtime.executor = DryRunExecutor()
     s.runtime._frame_provider = None
     s.runtime._fresh_frame_provider = lambda seq: ScreenFrame(b"synthetic", 2, 2, seq)
+    capabilities = ["windows_skills_v1", "task_plan_v1", "task_shelf_v1"]
+    if idle_review:
+        capabilities.append("idle_review_v1")
     await s.handle_json(json.dumps({"type":"session.create", "data":{
-        "mode":"drive","capabilities":["windows_skills_v1","task_plan_v1","task_shelf_v1"]}}))
+        "mode":"drive","capabilities":capabilities}}))
     return s
 
 
@@ -196,7 +199,83 @@ def test_reconnect_requires_permission(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_idle_review_yields_to_next_voice_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("commands,allowed", [
+    (["click 1 2", "click 3 4", 'type "草稿"'], True),
+    (["hotkey ctrl+a", 'type "替换"'], True),
+    (["scroll 1 2 0 10"], True),
+    (["press enter", 'type "草稿"'], False),
+    (["hotkey ctrl+s", "scroll 1 2 0 10"], False),
+    (['type "草稿"', "click 3 4"], False),
+    (["click 1 2 right", "drag 1 2 3 4"], False),
+])
+def test_idle_review_checks_entire_burst(commands, allowed):
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.agent.policy import can_review_at_idle
+
+    results = [NS(command=parse_action_line(line)) for line in [*commands, 'done "待核实"']]
+    assert can_review_at_idle(results) is allowed
+
+
+@pytest.mark.parametrize("case,command", [
+    ("default", 'type "draft"'), ("always", 'type "draft"'), ("legacy", 'type "draft"'),
+    ("unchanged", 'type "draft"'), ("submit", "press enter"), ("button", "click 5 6"),
+    ("shortcut", "hotkey ctrl+enter"), ("unspecified", 'type "draft"'),
+])
+def test_idle_review_boundary(tmp_path, monkeypatch, case, command):
+    from pathlib import Path
+    from skydive_agent.config import load_config
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        model.verify_outcome = AsyncMock(return_value=LLMCallResult('{"confirmed":false,"observation":""}'))
+        marker = 'done "ok"\n' if case == "unspecified" else 'done "待核实"\n'
+
+        async def action(messages):
+            model.prompts.append(str(messages[-1]))
+            if len(model.prompts) == 1:
+                yield command + "\n"
+            yield marker
+
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(b"same" if case == "unchanged" else str(seq).encode(), 20, 20, seq)
+
+        model.stream_fast_action = action
+        s = await session(tmp_path, model, idle_review=case != "legacy")
+        s.REVIEW_DELAY = .02
+        s.emit = AsyncMock()
+        rt = s.runtime
+        rt._fresh_frame_provider = capture
+        default = load_config(Path(__file__).resolve().parents[1] / "config.toml").agent.reflect_mode
+        assert default == "adaptive"
+        assert AppConfig().agent.reflect_mode == "smart"
+        rt.cfg.agent.reflect_mode = "always" if case == "always" else default
+        try:
+            await s._start_task("操作当前窗口", source="text")
+            tid = s._active_task_id
+            result = await asyncio.wait_for(rt._active_task, 4)
+            assert result["timing"]["review"] == ("always" if case == "always" else "smart")
+            assert ("Provisional end marker enabled" in model.prompts[0]) == (case not in ("legacy", "always"))
+            if case == "default":
+                assert result["status"] == "executed" and len(model.prompts) == 1
+                assert "reflection" not in result["timing"]["phases"]
+                await asyncio.wait_for(s._review_worker, 2)
+                assert s._tasks[tid]["outcome"] == "unverified"
+                model.verify_outcome.assert_awaited_once()
+            else:
+                assert result["timing"]["phases"]["reflection"]["count"] == 1
+                assert not s._reviews and s._review_worker is None
+                model.verify_outcome.assert_not_awaited()
+            assert [c.raw for c in rt.executor.executed if c.verb != "done"] == [command]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["text", "voice"])
+def test_idle_review_yields_to_next_turn(tmp_path, monkeypatch, source):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
     class Quick(Fake):
@@ -204,7 +283,7 @@ def test_idle_review_yields_to_next_voice_turn(tmp_path, monkeypatch):
 
         async def stream_fast_action(self, messages):
             self.turn += 1
-            yield 'click 5 6\n' if self.turn % 2 else 'done "操作结束"\n'
+            yield 'drag 5 6 8 9\n' if self.turn % 2 else 'done "待核实"\n'
 
     async def run():
         model = Quick()
@@ -218,8 +297,7 @@ def test_idle_review_yields_to_next_voice_turn(tmp_path, monkeypatch):
                     cancelled.set()
             return LLMCallResult('{"confirmed":true,"observation":"窗口居中"}')
         model.verify_outcome = AsyncMock(side_effect=review)
-        s = await session(tmp_path, model)
-        s.client_capabilities.add("idle_review_v1")
+        s = await session(tmp_path, model, idle_review=True)
         s.REVIEW_DELAY = .03
         s.emit = AsyncMock()
         rt = s.runtime
@@ -237,7 +315,10 @@ def test_idle_review_yields_to_next_voice_turn(tmp_path, monkeypatch):
             assert rt.is_idle and not s._active_task_id
             model.verify_outcome.assert_not_awaited()
             await asyncio.wait_for(started.wait(), 2)
-            await s._route_final_voice("切到微信小陈的聊天窗口", between_tasks=True)
+            if source == "voice":
+                await s._route_final_voice("把微信窗口移到右边", between_tasks=True)
+            else:
+                await s.handle_json(json.dumps({"type":"input.text.append", "data":{"text":"把微信窗口移到右边"}}))
             second = s._active_task_id
             assert second and second != first
             assert (await rt._active_task)["status"] == "executed"
@@ -366,17 +447,22 @@ def test_unparsed_action_only_retries_format_once(tmp_path, monkeypatch, recover
     asyncio.run(run())
 
 
-def test_speech_pauses_last_done_without_merging_next_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("same_turn", [True, False])
+def test_speech_pauses_last_done_without_merging_next_request(tmp_path, monkeypatch, same_turn):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     async def run():
         model = Fake()
-        s = await session(tmp_path, model)
-        rt = s.runtime
-        s.client_capabilities.add("idle_review_v1")
         model.verify_outcome = AsyncMock()
-        replies = iter(['click 5 6\n', 'done "结束"\n', 'say "回答"\ndone "结束"\n'])
+        s = await session(tmp_path, model, idle_review=True)
+        rt = s.runtime
+        replies = iter(['drag 5 6 8 9\n', 'done "待核实"\n', 'say "回答"\ndone "结束"\n'])
         async def action(messages):
             reply = next(replies)
+            if same_turn and reply.startswith("drag"):
+                yield reply
+                while not rt.executor.executed:
+                    await asyncio.sleep(.001)
+                reply = next(replies)
             if reply.startswith("done"):
                 rt.set_soft_pause(True)
             yield reply
@@ -561,9 +647,9 @@ def test_single_outcome_continues_while_making_progress(tmp_path, monkeypatch, m
             assert timing["routes"][:3] == ["preflight", "interpret", "direct"]
             phases = timing["phases"]
             if moving:
-                assert result["status"] == "executed"
+                assert result["status"] == "completed"
                 assert phases["action"]["count"] == 7 and phases["action_model"]["count"] == 8
-                assert "reflection" not in phases and "planner_model" not in phases
+                assert phases["reflection"]["count"] == 1 and "planner_model" not in phases
             else:
                 assert phases["reflection"]["count"] == 1 and model.turns == 2
             events = [json.loads(line) for line in rt.history.events_path.read_text(encoding="utf8").splitlines()]
@@ -616,11 +702,35 @@ def test_model_can_request_milestones_before_first_action(tmp_path, monkeypatch)
     ("unknown", ["hotkey", "done"]),
     ("newline", ["hotkey", "done"]),
     ("click", ["click", "done"]),
+    ("field", ["click", "type", "done"]),
+    ("address", ["hotkey", "type", "done"]),
+    ("different_control", ["click", "done"]),
+    ("late_switch", ["click", "done"]),
+    ("probe_error", ["click", "done"]),
+    ("unavailable", ["click", "done"]),
+    ("too_long", ["click", "done"]),
+    ("tab", ["click", "done"]),
+    ("slow", ["click", "done"]),
+    ("expired", ["click", "done"]),
+    ("stale_frame", ["click", "done"]),
+    ("revoked", ["click", "done"]),
+    ("visible", ["click", "done"]),
+    ("remote", ["click", "done"]),
 ])
 def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario, expected):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     focus = None if scenario == "unknown" else (10, 20)
     monkeypatch.setattr("skydive_agent.agent.runtime.edit_focus", lambda **_: focus)
+    def probe(command, frame, space, *, after):
+        if scenario == "probe_error":
+            raise OSError("provider disconnected")
+        if scenario == "slow" and after:
+            time.sleep(.6)
+        if not focus or scenario == "unavailable":
+            return None
+        return focus, (focus, 2 if after and scenario == "different_control" else 1)
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.inspect_edit", probe)
 
     class Edit(Fake):
         supports_action_routing = True
@@ -628,8 +738,14 @@ def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario,
         async def stream_fast_action(self, messages):
             self.prompts.append(str(messages))
             if len(self.prompts) == 1:
-                yield "click 2 5\n" if scenario == "click" else "hotkey ctrl+a\n"
-                yield 'type "a\\nb"\n' if scenario == "newline" else 'type "new"\n'
+                if scenario in ("stable", "switched", "speech", "unknown", "newline"):
+                    yield "hotkey ctrl+a\n"
+                elif scenario == "address":
+                    yield "hotkey ctrl+l\n"
+                else:
+                    yield "click 2 5\n" if scenario == "click" else "click 2 5 edit\n"
+                value = {"newline": "a\nb", "tab": "a\tb", "too_long": "😀"*17}.get(scenario, "new")
+                yield 'type "' + value.replace("\n", "\\n") + '"\n'
                 yield 'press enter\nclick 1 2\n'
             else:
                 yield 'done "ok"\n'
@@ -638,8 +754,27 @@ def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario,
         model = Edit()
         s = await session(tmp_path, model)
         rt = s.runtime
+        rt.executor.can_short_edit = lambda: scenario != "remote" and not (scenario == "revoked" and rt.executor.executed)
+        execute = rt.executor.execute
+
+        async def guarded(cmd, frame, *, edit_guard=None):
+            if cmd.verb == "type":
+                assert edit_guard and edit_guard()
+            return await execute(cmd, frame)
+
+        rt.executor.execute = guarded
         async def after(event):
             nonlocal focus
+            if scenario == "late_switch" and event.type == "action.emit" and event.data["verb"] == "type":
+                focus = (11, 22)
+            if scenario in ("expired", "stale_frame") and event.type == "action.result" and event.data["verb"] == "click":
+                from unittest.mock import Mock
+                clock = Mock(wraps=time)
+                if scenario == "expired":
+                    clock.monotonic.side_effect = lambda: time.monotonic() + 2
+                else:
+                    clock.time.side_effect = lambda: time.time() + 10
+                monkeypatch.setattr("skydive_agent.agent.runtime.time", clock)
             if event.type == "action.result" and event.data["verb"] == "hotkey":
                 if scenario == "switched":
                     focus = (10, 21)
@@ -648,14 +783,53 @@ def test_first_action_and_short_edit_boundaries(tmp_path, monkeypatch, scenario,
                     rt.set_soft_pause(False)
         rt.on_event(after)
         try:
-            await s._start_task("打开编辑器然后替换文本", source="voice")
+            await s._start_task("输入新文本，全程可见" if scenario == "visible" else "打开编辑器然后替换文本", source="voice")
             result = await asyncio.wait_for(rt._active_task, 5)
             model.initial_task.assert_not_awaited()
             routes = result["timing"]["routes"]
             assert "direct" in routes and "planner_model" not in result["timing"]["phases"]
-            assert ("short_edit" in routes) == (scenario == "stable")
+            assert ("short_edit" in routes) == ("type" in expected)
+            assert ("Short edit enabled" in model.prompts[0]) == (scenario not in ("visible", "remote"))
             assert [cmd.verb for cmd in rt.executor.executed] == expected
+            assert all(" edit" not in cmd.raw for cmd in rt.executor.executed)
             assert "press enter" not in model.prompts[-1]
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_cancelled_edit_cannot_revive_when_next_task_starts(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr("skydive_agent.agent.runtime.edit_focus", lambda: (10, 20))
+    monkeypatch.setattr("skydive_agent.agent.runtime.inspect_edit", lambda *a, **kw: ((10, 20), (10, 42)))
+
+    async def run():
+        model = Fake()
+        async def action(messages):
+            yield 'click 1 1 edit\ntype "old"\npress enter\n'
+        model.stream_fast_action = action
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.executor.can_short_edit = lambda: True
+        execute = rt.executor.execute
+        queued = asyncio.Event()
+        guards = []
+
+        async def dispatch(cmd, frame, *, edit_guard=None):
+            if edit_guard:
+                assert edit_guard()
+                guards.append(edit_guard)
+                queued.set()
+                await asyncio.Event().wait()
+            return await execute(cmd, frame)
+
+        rt.executor.execute = dispatch
+        try:
+            await s._start_task("在输入框填写内容", source="voice")
+            await asyncio.wait_for(queued.wait(), 3)
+            await rt.stop_current(reason="voice_revision")
+            assert not rt._cancel_event.is_set() and not guards[0]()
+            assert [cmd.verb for cmd in rt.executor.executed] == ["click"]
         finally:
             await rt.aclose()
     asyncio.run(run())
@@ -870,7 +1044,7 @@ def test_moving_desktop_requires_new_progress(tmp_path, monkeypatch, states, exp
             assert [c.verb for c in rt.executor.executed] == expected
             trace = result["timing"]
             assert ("progress_guard" in trace["routes"]) == ("escalate" in expected)
-            assert ("reflection" in trace["phases"]) == ("escalate" in expected)
+            assert trace["phases"]["reflection"]["count"] == 1  # A final click needs verification too.
             assert "目标" not in str(trace)
         finally:
             await rt.aclose()
@@ -927,7 +1101,7 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
                 back = {"escape": ["press esc"], "esc_noop": ["press esc", "click 1 1"]}.get(scenario, ["click 1 1"])
                 assert actions[2:] == [*back, "click 5 9", 'done "ok"']
                 assert "backtrack" in trace["routes"] and "restored" in trace["routes"]
-                assert "reflection" not in trace["phases"] and "planner_model" not in trace["phases"]
+                assert trace["phases"]["reflection"]["count"] == 1 and "planner_model" not in trace["phases"]
             else:
                 assert actions[-1].startswith("escalate") and "reflection" in trace["phases"]
                 assert actions[2:-1] == ([] if scenario == "submit" else ["click 1 1"])
@@ -977,10 +1151,11 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
         try:
             await s._start_task("打开聊天应用然后选中第一个会话", source="text")
             result = await asyncio.wait_for(rt._active_task, 5)
-            assert result["status"] == "executed", result.get("error")
+            assert result["status"] == "completed", result.get("error")
             assert "HINT-chat" in model.prompts[0] and "HINT-other" not in model.prompts[0]
             assert "HINT-" not in model.prompts[1]
-            assert not {"interpret", "planner_model", "reflection"} & result["timing"]["phases"].keys()
+            assert not {"interpret", "planner_model"} & result["timing"]["phases"].keys()
+            assert result["timing"]["phases"]["reflection"]["count"] == 1
         finally:
             await rt.aclose()
     asyncio.run(run())

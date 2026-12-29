@@ -1055,7 +1055,7 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> None:
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         pbounds = get_windows_primary_bounds()
@@ -1189,6 +1189,9 @@ class WindowsExecutor:
             _guard_uipi(None, None)
             text = str(cmd.args.get("text", ""))
             events = self._unicode_inputs(text)
+            # A guarded edit must fit one SendInput call. Recheck after thread scheduling and UIPI.
+            if edit_guard is not None and (len(events) > 64 or not edit_guard()):
+                raise RuntimeError("edit_target_changed")
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
                 self._send_inputs(events[idx : idx + 64])
@@ -1274,7 +1277,7 @@ class WindowsExecutor:
         else:
             webbrowser.open(url)
 
-    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
         if verb in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
@@ -1307,7 +1310,7 @@ class WindowsExecutor:
                 if not local and self.app_open_wait_ms > 0:
                     await asyncio.sleep(self.app_open_wait_ms / 1000.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            await asyncio.to_thread(self._exec_win32_sync, cmd, frame, edit_guard=edit_guard)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:
             return ActionResult(

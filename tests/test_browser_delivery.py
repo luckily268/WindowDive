@@ -253,6 +253,123 @@ def test_private_browser_actions_become_local_guide(tmp_path, monkeypatch):
     assert all(token not in raw for token in ("internal.example", "ABC789", "8765abcd", "内部编号"))
 
 
+def test_capture_reuses_only_intact_matching_evidence(tmp_path):
+    from PIL import Image
+
+    async def run():
+        browser = Browser(None, tmp_path)
+        evidence = []
+        page, color = 1, "white"
+
+        async def call(tool, args):
+            if tool == "browser_snapshot":
+                return f'- Page URL: https://example.org/?page={page}\n- heading "Title" [ref=e2]'
+            assert tool == "browser_take_screenshot"
+            Image.new("RGB", (4, 4), color).save(tmp_path / args["filename"])
+
+        browser.call = call
+        await browser.run("截图", evidence)
+        original = tmp_path / evidence[0]["file"]
+        first_ref = next(iter(browser.refs))
+        assert str(original) in await browser.run("截图", evidence)
+        assert first_ref not in browser.refs and list(tmp_path.glob("*.png")) == [original]
+        original.write_bytes(b"corrupted")
+        await browser.run("截图", evidence)
+        assert len(evidence) == 1 and (tmp_path / evidence[0]["file"]) != original
+        assert original.read_bytes() == b"corrupted"
+        await browser.run("再次截图", evidence)
+        await browser.run("整页截图", evidence)
+        await browser.run("截图 " + next(iter(browser.refs)), evidence)
+        assert len(evidence) == 4 and len({r["scope"] for r in evidence}) == 3
+        page = 2
+        await browser.run("截图", evidence)
+        color = "blue"
+        await browser.run("截图", evidence)
+        assert len(evidence) == 6 and evidence[-2]["sha256"] != evidence[-1]["sha256"]
+        assert all(r["source"] == "https://example.org/" for r in evidence)
+
+    asyncio.run(run())
+
+
+def test_duplicate_capture_cannot_extend_tool_budget(tmp_path, monkeypatch):
+    from PIL import Image
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(s for s in skills.discover()[0] if s.folder.name == "playwright"))
+    plan = Plan("保存页面截图")
+    plan.confirm = AsyncMock(return_value=True)
+    browser = Browser(None, tmp_path)
+
+    async def call(tool, args):
+        if tool == "browser_snapshot":
+            return '- Page URL: https://example.org/\n- heading "Title" [ref=e2]'
+        assert tool == "browser_take_screenshot"
+        Image.new("RGB", (4, 4), "white").save(tmp_path / args["filename"])
+
+    browser.call = call
+    reply = SimpleNamespace(content=json.dumps(dict(steps=["查看"], completed=0, tool=1, query="截图")))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _emit=AsyncMock(), _task_browser=browser,
+                         policy=TaskPolicy("standard", plan.goal, False),
+                         llm=SimpleNamespace(reflect_low_thinking=AsyncMock(return_value=reply)))
+    rt._resume_event.set()
+    asyncio.run(plan.advance(rt))
+    assert plan.denied and plan.calls == 4 and plan.stagnant == 3
+    assert rt.policy.tool_progress == len(plan.evidence) == len(list(tmp_path.glob("*.png"))) == 1
+
+
+@pytest.mark.parametrize("case", ["ok", "deny", "cancel", "revoke", "changed", "failure", "budget", "invalid"])
+def test_capture_after_navigation_still_checks_each_operation(tmp_path, monkeypatch, case):
+    from PIL import Image
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(s for s in skills.discover()[0] if s.folder.name == "playwright"))
+    plan = Plan("打开网页并截图")
+    browser = Browser(None, tmp_path)
+    query = "快照" if case == "invalid" else "打开 https://example.org/"
+    replies = [SimpleNamespace(content=json.dumps(dict(steps=["查看"], completed=0, tool=1,
+                                                       query=query, capture_after="截图"))),
+               SimpleNamespace(content=json.dumps(dict(steps=["查看"], completed=0)))]
+    llm = SimpleNamespace(reflect_low_thinking=AsyncMock(side_effect=replies))
+    rt = SimpleNamespace(_resume_event=asyncio.Event(), _cancel_event=asyncio.Event(),
+                         _emit=AsyncMock(), _task_browser=browser, llm=llm)
+    rt._resume_event.set()
+    if case == "budget":
+        plan.calls = 11
+    prompts, calls = [], []
+
+    async def confirm(runtime, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 2:
+            if case == "revoke":
+                skills.toggle(next(s for s in skills.discover()[0] if s.folder.name == "playwright"))
+            return case != "deny"
+        return True
+
+    async def call(tool, args):
+        calls.append(tool)
+        if tool == "browser_navigate" and case == "failure":
+            raise SkillError("加载失败")
+        if tool == "browser_snapshot":
+            if case == "cancel":
+                rt._cancel_event.set()
+            title = "Changed" if case == "changed" and len(prompts) == 2 else "Title"
+            return f'- Page URL: https://example.org/\n- heading "{title}" [ref=e1]'
+        if tool == "browser_take_screenshot":
+            Image.new("RGB", (4, 4), "white").save(tmp_path / args["filename"])
+
+    plan.confirm, browser.call = confirm, call
+    asyncio.run(plan.advance(rt))
+    assert calls.count("browser_navigate") == int(case != "invalid")
+    assert calls.count("browser_take_screenshot") == len(plan.evidence) == int(case == "ok")
+    assert len(prompts) == (0 if case == "invalid" else 1 if case in ("failure", "cancel", "budget") else 2)
+    if len(prompts) == 2:
+        assert "当前网页 https://example.org/" in prompts[-1]
+    if case == "ok":
+        assert not plan.denied and plan.calls == 2 and llm.reflect_low_thinking.await_count == 2
+        assert plan.operations == ["playwright.navigate", "playwright.capture_viewport"]
+    elif case != "cancel":
+        assert plan.denied
+
+
 def test_target_change_before_capture(tmp_path):
     async def run():
         browser = Browser(None, tmp_path)

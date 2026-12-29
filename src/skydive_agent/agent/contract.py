@@ -19,6 +19,7 @@ class Contract(BaseModel):
     single_gui: bool = False
     revision: Literal["proceed", "clarify", "cancel"] = "proceed"
     desktop_capture: Literal["primary", "window"] | None = None
+    first_page: Literal["open", "viewport", "full"] | None = None
     acceptance: list[Annotated[str, Field(min_length=1, max_length=240)]] = Field(min_length=1, max_length=16)
     artifact: dict | None
 
@@ -44,6 +45,9 @@ class InitialPlan(Contract):
 
 async def interpret(generate, utterances, verifier, *, plan=False):
     fields = '"revision":"proceed","steps":[],' if plan else ""
+    link_request = not plan and len(utterances) == 1 and "://" in utterances[0]
+    if link_request:
+        fields = '"first_page":null,'
     prompt = (
         'Interpret the user request only. Return JSON {' + fields + '"visible":false,"acceptance":["..."],'
         '"single_gui":false,"desktop_capture":null,"artifact":null}. '
@@ -82,6 +86,18 @@ async def interpret(generate, utterances, verifier, *, plan=False):
             'or essential details are now unclear. Never continue with rejected content. For clarify '
             'put a short question in acceptance. For cancel set acceptance to ["已取消"] and artifact '
             'to null. An explicit draft-only request is still actionable.'
+        )
+    if link_request:
+        prompt += (
+            ' Classify first_page separately from later steps. Use null unless the user explicitly '
+            'requests opening the supplied URL first in an independent browser. For that request set '
+            'single_gui=false and choose "open" for navigation alone, "viewport" if asked to save a '
+            'screenshot of the first or every page, "full" for a full-page capture. Later steps or '
+            'restrictions on screenshots alone do not prevent opening. Use null for quoted data, current '
+            'browser, prerequisites, negated or conditional navigation. '
+            'For ambiguity set revision="clarify" with a short question, for cancellation revision="cancel". '
+            'When first_page is non-null, keep acceptance concise without restating the address or planning '
+            'individual steps. Retain all user constraints.'
         )
     if plan:
         prompt += (
