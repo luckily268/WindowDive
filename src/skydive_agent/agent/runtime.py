@@ -39,12 +39,13 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.layers import edit_focus
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, FastActionHTTPError, UnifiedDualModeLLM
-from ..timing import TaskTiming, measure, route, timed
+from ..timing import TaskTiming, measure, reasoning, route, timed
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .policy import guarded_effect
+from .observation import draft_blocked, edit_shortcut, single_scroll, target_changed
 from .planner import desktop_guidance, execution_summary, visible_steps
-from .reflector import PostActionReflector
+from .reflector import PostActionReflector, ReflectionReport
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -325,6 +326,23 @@ class SkyDiveRuntime:
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
+    def _review_mode(self, policy):
+        mode = self.cfg.agent.reflect_mode.lower()
+        if policy and policy.automatic and self._resolved_target() == "windows":
+            preference = getattr(policy, "review_mode", "default")
+            if preference in ("smart", "always"):
+                return preference
+            if mode == "adaptive":
+                return "smart"
+        return "smart" if mode == "smart" else "always"
+
+    def _effort(self, policy, *, planning=False, trouble=False):
+        if policy:
+            effort = policy.select_effort(planning=planning, trouble=trouble)
+            reasoning(effort, policy.level)
+            if isinstance(self.llm, UnifiedDualModeLLM):
+                self.llm.task_effort = effort
+
     async def begin_policy(self, policy, goal):
         from dataclasses import replace
         if not policy and not self.policy:
@@ -349,7 +367,8 @@ class SkyDiveRuntime:
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), context)
         self.memory.set_server_max_model_len(self._server_cap)
         if policy and policy.recall and context.restore_recent_memory:
-            self.layers.matches = await asyncio.to_thread(self.layers.lookup, goal)
+            with measure("recall"):
+                self.layers.matches = await asyncio.to_thread(self.layers.lookup, goal)
             if self.layers.matches:
                 self.memory.append_user(self.layers.matches, frame=None, tag="relevant_memory")
                 self.memory.append_assistant("I will verify these recollections.", tag="memory_ack")
@@ -684,6 +703,11 @@ class SkyDiveRuntime:
         if self._state != "running" or not previous or self._active_task is None or self._active_task.done():
             return False
         await self.stop_current(reason="voice_revision", emit_event=False)
+        if self.policy:
+            previous_mode = self.policy.key
+            self.policy.revise(update)
+            if self.policy.key != previous_mode:
+                self._resize_context(self.policy.mode.tokens)
         if (self.plan is None and self.policy and self.policy.automatic
                 and getattr(self.llm, "interpret_task", None)):
             from .planner import Plan
@@ -878,6 +902,7 @@ class SkyDiveRuntime:
         skill=None,
         attachments=None,
         prepared_voice: dict[str, ActionResult] | None = None,
+        timing: TaskTiming | None = None,
     ) -> dict[str, Any]:
         goal = text.strip()
         submitted = time.perf_counter()
@@ -912,10 +937,14 @@ class SkyDiveRuntime:
         prepared = batch.get(local.raw) if source == "voice" and local else None
         if batch is self._voice_prepared:
             self.begin_voice_utterance()
+        timing_task_id = self.timing_task_id
         async def worker():
             path = ("attachment" if attachments is not None else "skill" if skill is not None
                     else "local" if local else "preflight" if self.plan else "direct")
-            trace = TaskTiming(path, submitted)
+            trace = timing or TaskTiming(path, submitted)
+            trace.routes = [path]
+            trace.level = self.policy.level if self.policy else None
+            trace.review = self._review_mode(self.policy)
             status = "error"
             with trace.bind():
                 try:
@@ -935,7 +964,7 @@ class SkyDiveRuntime:
                     raise
                 finally:
                     with suppress(OSError):
-                        self.history.log_timing(source, status, dict(trace.report(), task_id=self.timing_task_id))
+                        self.history.log_timing(source, status, dict(trace.report(), task_id=timing_task_id))
 
         self._active_task = asyncio.create_task(worker())
         if wait:
@@ -1218,22 +1247,56 @@ class SkyDiveRuntime:
             with suppress(TimeoutError), measure("clarification"):
                 await asyncio.wait_for(self._cancel_event.wait(), 20)
 
-    async def _upgrade_policy(self, policy, plan, goal):
+    def _resize_context(self, tokens):
         from dataclasses import replace
+        self.memory.cfg = replace(self.memory.cfg, max_tokens=tokens)
+        self.memory.set_server_max_model_len(self._server_cap or tokens)
+
+    async def _upgrade_policy(self, policy, plan, goal):
         from .planner import Plan
         from .policy import TaskPolicy
         next_key = "standard" if policy.key == "speed" else "deep"
         upgraded = TaskPolicy(next_key, goal, True)
         upgraded.automatic = True
+        upgraded.level = "L3"
+        upgraded.review_mode = getattr(policy, "review_mode", "default")
+        upgraded.sensitive |= policy.sensitive
+        upgraded.forbid_submit |= policy.forbid_submit
+        upgraded.composed = policy.composed
+        upgraded.tool_progress = policy.tool_progress
+        upgraded.failures = policy.failures
+        upgraded.archive = policy.archive
         upgraded.steps = policy.steps
         self.policy = upgraded
-        self.memory.cfg = replace(self.memory.cfg, max_tokens=upgraded.mode.tokens)
-        self.memory.set_server_max_model_len(self._server_cap or upgraded.mode.tokens)
+        self._resize_context(upgraded.mode.tokens)
         if isinstance(self.llm, UnifiedDualModeLLM):
             self.llm.task_effort = upgraded.effort
         self.plan = plan or Plan(goal)
         await self.plan.show(self, "自动切换到" + ("标准" if next_key == "standard" else "深度") + "模式")
         return upgraded, self.plan
+
+    async def _check_delivery(self, plan, evidence, frame, proposed, can_repair):
+        """File receipts and content review share one candidate, never two model verdicts."""
+        stage = "file_check"
+        issue = await plan.verify_completion(self)
+        retry = False
+        if issue:
+            repair = await plan.request_repair(self, issue) if can_repair else ""
+            retry = bool(repair)
+            issue = repair or "交付未确认。" + issue
+        elif plan.needs_review():
+            stage = "milestone_review"
+            if (frame is None or time.time() - frame.ts > 2) and (
+                    self._fresh_frame_provider or self._frame_provider or self.cfg.agent.auto_capture_screen):
+                captured, fresh = await self._capture_post_action_frame(
+                    "delivery_review", fresh_after=time.time() - .02)
+                frame = captured if fresh else None
+            issue, retry = await plan.review(self, evidence, frame, proposed)
+            if not issue and (plan.checks or plan.desktop_receipt):
+                # A mutable artifact could change during model review.
+                issue = await asyncio.to_thread(plan.final_check)
+        return stage, ReflectionDecision(task_completed=not issue, should_continue=retry,
+                                         next_action_plan=issue or proposed)
 
     async def _foreground_goal(self, goal, source):
         # Initial frame capture and model discovery precede the main execution loop.
@@ -1293,7 +1356,10 @@ class SkyDiveRuntime:
             await self._emit("task.started", goal=goal, source=source)
 
         # Capture/prepare initial screenshot for this turn
-        if instant_clear:
+        automatic_gui = bool(policy and policy.automatic and self._resolved_target() == "windows")
+        smart = self._review_mode(policy) == "smart"
+        text_only = automatic_gui and policy.text_only and not plan and source in ("voice", "text")
+        if instant_clear or text_only:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
             compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
@@ -1366,6 +1432,8 @@ class SkyDiveRuntime:
         recent_signatures: list[str] = []
         consecutive_waits = 0
         unchanged_views = 0
+        changed = False
+        uncertain_commit = False
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
@@ -1373,7 +1441,6 @@ class SkyDiveRuntime:
         reflection_retries = 0
         stop_detail = ""
         acted_any = (not proactive_watch) and (not early_partial)
-        automatic_gui = bool(policy and policy.automatic and self._resolved_target() == "windows")
         track_progress = automatic_gui and getattr(self.llm, "supports_action_routing", False)
         last_state = None
         wrong_turn = None
@@ -1409,10 +1476,11 @@ class SkyDiveRuntime:
                     stage = "capture"
                     await plan.show(self, "未能获取当前画面，请检查窗口后恢复")
                 else:
-                    offer = (automatic_gui and not policy.archive and not offset and not instant_clear
+                    offer = (automatic_gui and not policy.force_plan and not policy.archive and not offset and not instant_clear
                              and source in ("voice", "text") and initial_frame is not None
                              and 0 <= time.time() - initial_frame.ts < 1
                              and getattr(self.llm, "supports_action_routing", False))
+                    self._effort(policy, planning=True)
                     choice = await plan.advance(self, "Resume: verify prior actions against the current screen."
                                                 if plan.recovery else "", allow_first_action=offer)
                     if choice == "first_action":
@@ -1641,13 +1709,19 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
-                provisional = (automatic_gui and not restoring and not visible and self.defer_review and not policy.archive
-                               and (not plan or independent) and self.cfg.agent.reflect_mode.lower() == "smart")
+                provisional = (automatic_gui and smart and not policy.sensitive and not restoring
+                               and not visible and self.defer_review and not policy.archive
+                               and (not plan or independent) and not (self.shelf and self.shelf.queue))
+                if text_only:
+                    fast_user_text += '\nText only. Answer with say and done. Never act on the desktop.'
+                if automatic_gui and policy.forbid_submit:
+                    fast_user_text += '\nDraft only. Do not press Enter, submit, send, or click after composing the draft.'
                 if automatic_gui and not visible:
                     fast_user_text += (
                         '\nIf the target, authorization or user choice is ambiguous, emit only `ask "question"`.'
                         '\nShort edit allowed: when replacing a focused editable draft, stream hotkey ctrl+a '
-                        'then type "replacement" on its own line. In an active browser, hotkey ctrl+l then '
+                        'then type "replacement" on its own line. For explicit append to a focused draft, '
+                        'hotkey ctrl+end then type "addition" is allowed. In an active browser, hotkey ctrl+l then '
                         'type "query" is also allowed. Stop after typing for a new screen. Never chain clicks, '
                         'window changes, Enter or submissions after a GUI command.')
                     if provisional:
@@ -1711,7 +1785,12 @@ class SkyDiveRuntime:
                             "\nLatest user wording: " + plan.updates[-1]
                             + "\nVerify the target and replace any superseded draft. If already submitted, "
                             "uncertain about a side effect or the request conflicts with the goal, ask before acting.")
-                    checkpoint = ("When a milestone is reached, escalate for verification before moving on. "
+                    checkpoint = ("Work on the first ready milestone. Skip completed results. Never infer missing "
+                                  "prerequisites. Continue routine navigation without escalating. Escalate only "
+                                  "for a missing dependency, conflict, permission, tool, or blocked path. "
+                                  "Use done when all deliverables are ready for final verification. "
+                                  if automatic_gui and smart and len(plan.steps) > 1 else
+                                  "When a milestone is reached, escalate for verification before moving on. "
                                   if len(plan.steps) > 1 else
                                   "Choose the necessary interactions directly. Check the outcome once, then use done. ")
                     if independent:
@@ -1851,6 +1930,12 @@ class SkyDiveRuntime:
                         effect = guarded_effect(cmd) if policy else None
                         prior = next((r.command for r in reversed(self._revision_actions)
                                       if r.command.verb not in _OVERLAY_VERBS), None) if policy else None
+                        if text_only and cmd.verb not in ("say", "done", "ask", "noop", "escalate"):
+                            blocked = "text_only"
+                            return
+                        if automatic_gui and policy.forbid_submit and draft_blocked(cmd, policy.composed):
+                            blocked = "draft_guard"
+                            return
                         if effect and prior and guarded_effect(prior) == effect:
                             blocked = "repeat_guard"
                         if (not blocked and track_progress and recent_signatures and last_gui_finished is None
@@ -1866,7 +1951,7 @@ class SkyDiveRuntime:
                                 fresh = (before_frame and outcome_frame and latest_attached
                                          and latest_attached.ts >= outcome_frame.ts > before_frame.ts
                                          and 0 <= time.time() - latest_attached.ts <= 5)
-                                changed_view = fresh and outcome_frame.jpeg_bytes != before_frame.jpeg_bytes
+                                changed_view = fresh and changed
                                 click = cmd.verb == "click" and cmd.args.get("button", "left") == "left"
                                 dismiss = cmd.verb == "press" and cmd.args.get("keys") in (["esc"], ["escape"])
                                 if (changed_view and restoring and state and (click or cmd.verb == "scroll")
@@ -1900,8 +1985,9 @@ class SkyDiveRuntime:
                                 return
                             if focus and not edit_still_focused():
                                 return
-                            if (not visible and not step_results and cmd.verb == "hotkey"
-                                    and cmd.args.get("keys") in (["ctrl", "a"], ["ctrl", "l"])):
+                            if focus and cmd.verb == "type":
+                                route("short_edit")
+                            if not visible and not step_results and edit_shortcut(cmd, goal):
                                 focus = edit_focus(browser=cmd.args["keys"][-1] == "l")
                                 edit_started = time.monotonic()
                         if cmd.verb == "wait":
@@ -1937,6 +2023,11 @@ class SkyDiveRuntime:
                             )
                         else:
                             track = shelf and cmd.verb not in ("noop", "say", "done", "escalate", "move")
+                            if automatic_gui and effect and effect[0] in ("type", "paste"):
+                                # Even an interrupted dispatch may leave a draft in the target app.
+                                policy.composed = True
+                                if track and shelf.current:
+                                    shelf.current["composed"] = True
                             if track:
                                 stage = plan.steps[plan.completed] if plan and plan.completed < len(plan.steps) else ""
                                 action = f"{stage} · {cmd.verb}" if stage else cmd.verb
@@ -1968,6 +2059,7 @@ class SkyDiveRuntime:
 
                 @timed("action_model")
                 async def stream_commands(messages):
+                    self._effort(policy, trouble=restoring)
                     parser = LineActionParser()
                     dispatched = False
                     async for delta in self.llm.stream_fast_action(messages):
@@ -2029,6 +2121,13 @@ class SkyDiveRuntime:
 
                 if self._cancel_event.is_set():
                     final_status = "stopped"
+                    break
+
+                if blocked in ("draft_guard", "text_only"):
+                    route(blocked)
+                    final_status, stage = "paused", "restriction"
+                    stop_detail = ("已拦截可能提交草稿的操作，请确认当前内容。"
+                                   if blocked == "draft_guard" else "问答模式下未执行桌面操作，请明确操作目标。")
                     break
 
                 fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
@@ -2141,6 +2240,7 @@ class SkyDiveRuntime:
                     else:
                         policy, plan = await self._upgrade_policy(policy, plan, goal)
                     limit = policy.mode.limit
+                    self._effort(policy, planning=True)
                     await plan.advance(self, require_plan=True)
                     all_steps.append(dict(step=step, actions=[r.to_dict() for r in step_results],
                                           fast_ttft_ms=ttft_ms, fast_usage=fast_usage, reflection=None))
@@ -2176,9 +2276,26 @@ class SkyDiveRuntime:
                 if had_gui_action:
                     before_frame = outcome_frame or latest_attached
                     outcome_frame = post_frame if post_frame_fresh and not is_pure_wait else None
-                    if independent and not is_pure_wait:
-                        changed = (before_frame and outcome_frame and outcome_frame.ts > before_frame.ts
-                                   and outcome_frame.jpeg_bytes != before_frame.jpeg_bytes)
+                    if automatic_gui and not is_pure_wait:
+                        last_action = next(r.command for r in reversed(step_results)
+                                           if r.command.verb not in ("say", "done", "noop", "escalate"))
+                        uncertain_commit |= guarded_effect(last_action) == ("enter",)
+                        with measure("observe"):
+                            changed = await asyncio.to_thread(target_changed, before_frame, outcome_frame, last_action,
+                                                              self.cfg.agent.coord_space, simulated=isinstance(self.executor, DryRunExecutor))
+                        if (not changed and smart and not isinstance(self.executor, DryRunExecutor) and self._fresh_frame_provider
+                                and not visible and not self._cancel_event.is_set()
+                                and not any(not r.ok for r in step_results)):
+                            # One late paint costs a local observation, never another click.
+                            with measure("refresh"):
+                                await asyncio.sleep(.09)
+                                retry_frame, fresh = await self._capture_post_action_frame(
+                                    "settled", fresh_after=time.time() - .02)
+                                if fresh and retry_frame:
+                                    outcome_frame = post_frame = retry_frame
+                                    post_frame_fresh = True
+                                    changed = await asyncio.to_thread(target_changed, before_frame, outcome_frame,
+                                                                      last_action, self.cfg.agent.coord_space)
                         unchanged_views = 0 if changed else unchanged_views + 1
                 if (visible and had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run
                         and (not post_frame_fresh or post_frame is None)):
@@ -2225,13 +2342,19 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                if (provisional and not plan and not deferred_plan and step == 1 and changed
+                        and len(step_results) == 1 and step_results[0].ok
+                        and step_results[0].command.verb == "scroll" and single_scroll(goal)):
+                    # No extra action-model call just to print done. This still requires
+                    # the idle verifier or a foreground verdict before claiming success.
+                    fast_emitted_done = True
+                    route("single_scroll")
                 failed = not step_results or any(not r.ok for r in step_results)
                 correct = False
-                stalled = independent and (unchanged_views >= 2 or bool(post_action_stale_note))
+                stalled = (independent or (automatic_gui and smart and plan is not None)) and (
+                    unchanged_views >= 2 or bool(post_action_stale_note))
                 if policy:
                     correct = policy.observe(failed, repeated_same_action or stalled or bool(blocked), bool(post_action_stale_note))
-                    if isinstance(self.llm, UnifiedDualModeLLM):
-                        self.llm.task_effort = "high" if automatic_gui and (fast_escalated or correct) else policy.effort
                 fast_stopped = (
                     correct or bool(not policy and plan and (burst_steps >= 4 or failed)) or
                     (not step_results)
@@ -2271,7 +2394,8 @@ class SkyDiveRuntime:
                 empty_stop = not step_results
                 fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
                 needs_reflect = (
-                    self.cfg.agent.reflect_mode.lower() == "always"
+                    not smart
+                    or (automatic_gui and policy.sensitive)
                     or any_gui_executed_in_task
                     or fast_escalated
                     or fast_gave_up_noop
@@ -2285,6 +2409,7 @@ class SkyDiveRuntime:
                 if (
                     any_overlay_executed_in_task
                     and not any_gui_executed_in_task
+                    and not (automatic_gui and policy.sensitive)
                     and not had_error
                     and not fast_escalated
                     and (fast_emitted_done or (not had_gui_action and had_overlay))
@@ -2332,14 +2457,13 @@ class SkyDiveRuntime:
                 # result never triggers skill learning, and delayed review cannot replay actions.
                 self.finishing = fast_emitted_done and not fast_escalated and not had_error
                 deferred = bool(
-                    self.finishing and self.defer_review and policy and policy.automatic
-                    and self.cfg.agent.reflect_mode.lower() == "smart" and not policy.archive
+                    self.finishing and provisional and not (self.shelf and self.shelf.queue)
                     and (not plan or plan.single_gui_outcome()) and not proactive_watch and not early_partial
                     and (not offset or (source == "voice_revision" and plan and plan.compact))
                     and policy.clean >= step
                     and step == burst_steps and (step <= 5 or deferred_plan or (plan and independent))
                     and before_frame is not None and outcome_frame is not None
-                    and outcome_frame.ts > before_frame.ts and before_frame.jpeg_bytes != outcome_frame.jpeg_bytes
+                    and changed and not uncertain_commit
                     and 0 <= time.time() - outcome_frame.ts <= 5
                     and self.defer_review(goal, before_frame, outcome_frame))
                 if deferred:
@@ -2443,25 +2567,42 @@ class SkyDiveRuntime:
                             if saved.seq != prev_seq:
                                 think_captured_frames.append(saved)
 
+                # A clean candidate with an independent delivery audit does not need
+                # a second general-purpose model to decide whether to start that audit.
+                audit_only = bool(automatic_gui and smart and plan and plan.needs_review()
+                                  and self.finishing and not policy.archive and not blocked
+                                  and not (attempts or repeated_same_action or stalled or restoring)
+                                  and (any_gui_executed_in_task or plan.results or plan.checks)
+                                  and not post_action_stale_note)
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
+                    self._effort(policy, planning=True, trouble=bool(fast_escalated or correct or had_error))
                     await self._emit("reflection.started", step=step)
                     if plan:
                         await plan.show(self, f"正在核验第 {offset + step} 步")
                     if policy:
                         self.memory.expire_visuals(time.time() - 5)
-                    report = await self.reflector.evaluate(
-                        goal=goal,
-                        step=step,
-                        action_results=burst_action_results,
-                        memory=self.memory,
-                        post_action_frame=post_frame,
-                        history_path=str(self.history.history_path),
-                        loop_note=loop_note,
-                        frame_warning=post_action_stale_note,
-                        history_bounds=self.history.time_bounds() if archive else None,
-                        session_index=self.history.session_index() if archive else None,
-                    )
+                    if audit_only:
+                        route("delivery")
+                        start_review = time.perf_counter()
+                        stage, verdict = await self._check_delivery(
+                            plan, execution_summary(burst_action_results), outcome_frame, "",
+                            limit <= 0 or step + offset < limit)
+                        report = ReflectionReport(verdict, "", "", (time.perf_counter()-start_review)*1000,
+                                                  {}, 0, False)
+                    else:
+                        report = await self.reflector.evaluate(
+                            goal=goal,
+                            step=step,
+                            action_results=burst_action_results,
+                            memory=self.memory,
+                            post_action_frame=post_frame,
+                            history_path=str(self.history.history_path),
+                            loop_note=loop_note,
+                            frame_warning=post_action_stale_note,
+                            history_bounds=self.history.time_bounds() if archive else None,
+                            session_index=self.history.session_index() if archive else None,
+                        )
                     if report.decision.next_action_plan.startswith("invalid reflection JSON:"):
                         reflection_retries += 1
                         # Retry only the judgement, never the desktop action.
@@ -2501,7 +2642,7 @@ class SkyDiveRuntime:
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
                     tool_rounds = 0
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+                    while not audit_only and decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         if (plan.visible() if plan else visible_steps(goal)) and parse_bash_directive(decision.next_action_plan):
                             decision.next_action_plan = "继续使用可见桌面操作，先检查当前窗口，不运行后台命令。"
@@ -2621,30 +2762,13 @@ class SkyDiveRuntime:
                                 think_captured_frames.append(saved_end)
                 post_think_frames = think_captured_frames
 
-                stage = "reflection"
-                if plan and decision.task_completed:
-                    stage = "file_check"
-                    issue = await plan.verify_completion(self)
-                    retry = False
-                    if issue:
-                        repair = await plan.request_repair(self, issue) if limit <= 0 or step + offset < limit else ""
-                        retry = bool(repair)
-                        issue = repair or "交付未确认。" + issue
-                    elif plan.needs_review():
-                        stage = "milestone_review"
+                if not audit_only:
+                    stage = "reflection"
+                    if plan and decision.task_completed:
                         latest = post_think_frames[-1] if post_think_frames else post_frame
-                        if latest is None or not post_frame_fresh:
-                            latest = None
-                            if self._fresh_frame_provider or self._frame_provider or self.cfg.agent.auto_capture_screen:
-                                captured, fresh = await self._capture_post_action_frame(
-                                    "delivery_review", fresh_after=time.time() - .02)
-                                if fresh and captured:
-                                    latest = captured
-                                    post_think_frames = [captured]
-                        issue, retry = await plan.review(self, evidence, latest, decision.next_action_plan)
-                    if issue:
-                        decision = ReflectionDecision(task_completed=False, should_continue=retry,
-                                                      next_action_plan=issue)
+                        stage, decision = await self._check_delivery(
+                            plan, evidence, latest if post_frame_fresh else None, decision.next_action_plan,
+                            limit <= 0 or step + offset < limit)
                 if attempts >= 3 and not decision.task_completed and decision.should_continue:
                     stage = "no_progress"
                     decision = ReflectionDecision(task_completed=False, should_continue=False,
@@ -2686,7 +2810,14 @@ class SkyDiveRuntime:
                     # Keep the current transcript, step count and pending plan.
                     policy, plan = await self._upgrade_policy(policy, plan, goal)
                     limit = policy.mode.limit
-                if plan and not decision.task_completed and decision.should_continue and (limit <= 0 or step + offset < limit):
+                continue_direct = (automatic_gui and smart and plan and plan.single_gui_outcome()
+                                   and not policy.sensitive and not (failed or attempts or blocked or stalled
+                                   or fast_escalated or correct or plan.review_feedback) and hit_burst_cap)
+                if continue_direct and decision.should_continue:
+                    route("resume_direct")
+                if (plan and not continue_direct and not decision.task_completed and decision.should_continue
+                        and (limit <= 0 or step + offset < limit)):
+                    self._effort(policy, planning=True)
                     await plan.advance(self, evidence, suggestion=decision.next_action_plan)
                     if plan.denied:
                         stage = "planning"

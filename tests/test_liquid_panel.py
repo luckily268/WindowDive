@@ -106,6 +106,13 @@ def test_desktop_controls_use_real_callbacks(tk_host):
         bridge.dispatch(dict(action="save", value={"model":"test-model", "token":"test-only"}))
         assert saved[0]["model"]=="test-model" and saved[0]["token"]=="test-only"
         assert not v.vars["token"].get()
+        v.save_menu = Mock(return_value=True)
+        bridge.dispatch(dict(action="review", value="smart"))
+        v.save_menu.assert_called_once_with({"review_mode": "smart"})
+        assert calls[-1] == ("task.mode", {"review_mode": "smart"})
+        assert liquid_panel.snapshot(v)["review"] == "smart"
+        bridge.dispatch(dict(action="review", value="invalid"))
+        assert v.review_mode == "smart"
     finally:
         root.destroy()
 
@@ -260,6 +267,7 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
           for(let i=0;i<9;i++){
             all('.pref')[i].click()
             if(!$('#back')||!$('#detail').children[1])throw Error('page '+i)
+            if(i===1)all('#detail .segments button').find(b=>b.textContent==='严格').click()
             $('#back').click()
           }
           all('.pref')[0].click()
@@ -304,6 +312,7 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
         assert host.loaded and not host.closed and v.cached_panel is host
         assert not v.tab and v.web_draft=="draft"
         assert v.reasoning_mode=="deep" and v.vars["model"].get()=="demo-custom"
+        assert v.review_mode=="always"
         assert v.chat.turns[-1].prompt=="框选翻译第一段"
         assert v.chat.turns[-1].result=="已完成"
         start = time.monotonic()

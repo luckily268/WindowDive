@@ -318,6 +318,9 @@ class Companion:
         self.save_appearance = save_appearance
         self.save_reasoning = save_reasoning
         self.reasoning_mode = (initial or {}).get("reasoning_mode", "auto")
+        self.review_mode = (initial or {}).get("review_mode", "default")
+        if self.review_mode not in ("smart", "always"):
+            self.review_mode = "default"
         self.pet = PetMotion()
         self.task_paused = False
         self.pet_timer = None
@@ -1045,12 +1048,16 @@ class Companion:
             self.plan = {}
         if kind == "task.review" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             if value.get("confirmed") is True:
+                self.plan.pop("milestones", None)
                 self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
+            else:
+                self.plan["status"] = "已执行 · 未能核实"
         if kind == "task.outcome" and self.plan and value.get("task_id") == self.plan.get("task_id"):
             self.plan.pop("code", None)
             self.plan.pop("permission", None)
             outcome, reason = value.get("outcome"), value.get("reason")
             if outcome == "completed":
+                self.plan.pop("milestones", None)
                 self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
             elif outcome == "executed":
                 self.plan["status"] = "已执行 · 未核实"
@@ -1882,8 +1889,23 @@ class Companion:
             self.tip = "保存失败"
         self.draw()
 
+    def choose_review(self, value):
+        if value not in ("default", "smart", "always"):
+            return
+        if self.preview or (self.save_menu and self.save_menu({"review_mode": value})):
+            self.review_mode = value
+            if self.task_control and not self.preview:
+                self.task_control("task.mode", {"review_mode": value})
+            self.tip = "下个任务生效"
+        else:
+            self.tip = "保存失败"
+        self.draw()
+
     def draw_reasoning(self):
-        self.text(19, 158, self.tip or "下个任务生效 · 思考总开关优先", MUTED, 12)
+        self.text(19, 155, self.tip or "自动模式核验", MUTED, 12)
+        for i, (key, label) in enumerate((("default", "默认"), ("smart", "按需"), ("always", "严格"))):
+            self.button(158+65*i, 141, 62, 27, label, lambda k=key: self.choose_review(k),
+                        AQUA if key == self.review_mode else MUTED)
         for i, (key, name, detail) in enumerate((
             ("auto", "自动", "按任务选择极速、标准或深度 · 默认"),
             ("speed", "极速", "16K · 最多 10 步 · 关闭推理和检索"),

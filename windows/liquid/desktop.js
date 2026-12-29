@@ -129,11 +129,17 @@
    const seconds=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(2)+' 秒'
    const routes={local:'本地指令',direct:'直接执行',preflight:'检查环境',interpret:'理解目标',escalate:'升级',
      milestones:'里程碑规划',replan:'重新规划',idle_review:'空闲核验',clarify:'等待补充',
-     cancel:'取消',skill:'技能',attachment:'附件分析'}
-   add(row('本轮前台耗时',el('span','mint',seconds(t.elapsed_ms))))
+     cancel:'取消',skill:'技能',attachment:'附件分析',delivery:'合并验收',short_edit:'连续编辑',
+     single_scroll:'单次滚动',resume_direct:'继续执行',text_only:'仅回答',backtrack:'返回上个界面',
+     repeat_guard:'阻止重复操作',progress_guard:'核对进度',draft_guard:'保留草稿'}
+   add(row(t.phases?.queue?'前台耗时（含排队）':'本轮前台耗时',el('span','mint',seconds(t.elapsed_ms))))
+   const level={L0:'本地指令',L1:'简单操作',L2:'单目标多步',L3:'复杂任务'}[t.level]
+   if(level)add(row(level,t.review==='always'?'严格核验':'按需核验'))
    add(el('small','',(t.routes||[]).map(k=>routes[k]||k).join(' → ')))
    if(t.first_action_ms!=null)add(row('首个操作等待',seconds(t.first_action_ms)))
-   const phases={interpret:'需求理解',planner_model:'规划模型',action_model:'执行模型',
+   const phases={queue:'排队等待',asr:'语音识别（另计）',routing:'任务分流',setup:'准备上下文',recall:'记忆检索',
+     interpret:'需求理解',planner_model:'规划模型',action_model:'执行模型',observe:'画面变化',
+     refresh:'等待新画面',parallel_checks:'并行核验',verification:'文件检查',
      capture:'截取画面',action:'桌面操作',settle:'等待界面更新',skill:'技能调用',
      permission:'等待授权',reflection:'结果核验',delivery_review:'交付核验'}
    for(const [k,label] of Object.entries(phases)){
@@ -186,7 +192,7 @@
    $('#reset').title=v.busy?'停止任务':'清空当前视图，保留历史'
    updateButtons()
    const total=v.plan.steps?.length||0
-   const progress=total?'进度 '+(v.plan.completed||0)+'/'+total:'查看任务进度'
+   const progress=total?'进度 '+(v.plan.milestones?.done?.length??v.plan.completed??0)+'/'+total:'查看任务进度'
    const queue=v.queued.length?'排队 '+v.queued.length:''
    const badge=v.plan.pending?'任务等待授权':v.busy?[progress,queue].filter(Boolean).join(' · '):
      [queue,v.saved.length?v.saved.length+' 项待恢复':''].filter(Boolean).join(' · ')
@@ -212,7 +218,7 @@
    task.prepend(summary)
    if(v.shelf)summary.append(el('p','mint',v.shelf))
    if(v.busy||p.goal){
-     const list=p.steps||[],done=p.completed||0
+     const list=p.steps||[],graph=p.milestones,done=graph?.done?.length??p.completed??0
      summary.append(row(p.status||v.phase,el('small','mint',list.length?done+' / '+list.length:'')))
      summary.append(el('h2','',p.goal||v.turns.at(-1)?.prompt||'当前任务'))
      if(p.acceptance)summary.append(el('p','mint','验收要求 · '+p.acceptance))
@@ -226,7 +232,13 @@
      if(list.length){
        const bar=el('progress');bar.max=list.length;bar.value=done
        const ol=el('ol');ol.id='steps'
-       list.forEach((s,i)=>{const li=el('li',i===done?'mint':'');li.append(i<done?svg('check'):i===done?svg('star'):String(i+1),s);ol.append(li)})
+       list.forEach((s,i)=>{
+         const complete=graph?graph.done.includes(graph.ids[i]):i<done
+         const ready=graph?graph.ready.includes(graph.ids[i]):i===done
+         const li=el('li',ready?'mint':'')
+         li.append(complete?svg('check'):ready?svg('star'):String(i+1),s)
+         ol.append(li)
+       })
        summary.append(bar,ol)
      }
      for(const change of p.updates||[])summary.append(el('p','mint','补充 · '+change))
@@ -441,6 +453,13 @@
    detail.append(btn(current.checking?'检查或下载中…':'检查更新',()=>post('check'),'row'))
    const action=current.downloaded?(current.installable?'安装并重启':'打开下载目录'):(current.installable?'下载并重启 ':'下载更新 ')+current.newVersion
    if(current.newVersion&&!current.checking)detail.append(btn(action,()=>post('update'),'row primary'))
+ }
+ const reasoningOptions=screens[1]
+ screens[1]=()=>{
+   reasoningOptions()
+   const options=['default','smart','always'], selection={mode:Math.max(0,options.indexOf(current.review))}
+   segment('自动模式 · 结果核验',['跟随配置','按需','严格'],selection,'mode',()=>post('review',options[selection.mode]))
+   detail.append(el('p','','按需核验会把低风险操作留到空闲时确认。严格核验会在前台等待结果。下个任务生效。'))
  }
  screens[7]=()=>{
    toggle('完成提示音',state,'sound',()=>setConfig({sound:state.sound}))

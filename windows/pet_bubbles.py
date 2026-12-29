@@ -37,6 +37,12 @@ class Stack:
         self.parts = []
 
     def update(self, kind, data, now):
+        if kind == "task.review":
+            for item in reversed(self.items):
+                if item.key == str(data["task_id"]) and item.progress == "已执行 · 待核实":
+                    item.progress = "已完成" if data.get("confirmed") is True else "已执行 · 未能核实"
+                    break
+            return
         if kind == "task.updated" and data.get("state") == "active":
             key = str(data["task_id"])
             if self.current != key:
@@ -60,9 +66,11 @@ class Stack:
                     reason = data["reason"]
             if reason:
                 self.update("task.plan", {"status": "已停止 · " + reason, "steps": []}, now)
+            elif data.get("outcome") == "executed":
+                self.update("task.plan", {"status": "已执行 · 待核实"}, now)
             elif self.items and self.items[-1].key == self.current:
                 item = self.items[-1]
-                item.progress = "" if item.text else ("已执行" if data.get("outcome") == "executed" else "已完成")
+                item.progress = "" if item.text else "已完成"
             self.finish(now)
             return
         if kind == "task.plan":
@@ -71,7 +79,14 @@ class Stack:
             steps = data.get("steps", [])
             n = max(0, data.get("completed", 0))
             progress = data.get("status") or "正在规划"
-            if n < len(steps):
+            graph = data.get("milestones") or {}
+            ids = graph.get("ids", [])
+            ready = graph.get("ready", [])
+            if steps and len(ids) == len(steps):
+                progress += f" · 已完成 {len(graph.get('done', []))}/{len(steps)}"
+                if ready and ready[0] in ids:
+                    progress += f"  {steps[ids.index(ready[0])]}"
+            elif n < len(steps):
                 progress += f" · {n+1}/{len(steps)}  {steps[n]}"
         elif kind in ("say", "say.preview"):
             if not data.strip() or data.startswith("Opening "):

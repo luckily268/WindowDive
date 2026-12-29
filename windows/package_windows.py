@@ -55,6 +55,11 @@ def build(uv: Path, models: Path) -> None:
         tracked = sorted(set(tracked) | {
             "src/skydive_agent/actions/voice_interaction.py",
             "src/skydive_agent/actions/tab_target.py",
+            "src/skydive_agent/agent/milestones.py",
+            "src/skydive_agent/agent/observation.py",
+            "src/skydive_agent/agent/read_batch.py",
+            "src/skydive_agent/agent/routing.py",
+            "src/skydive_agent/timing_report.py",
         })
         for filename in ("MiniSkydiveKuro.exe", "KUROCAT_LICENSE.txt", "THREE_LICENSE.txt",
                          "THIRD_PARTY.txt", "WEB_INPUTS.txt"):

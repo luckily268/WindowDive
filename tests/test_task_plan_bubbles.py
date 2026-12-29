@@ -25,6 +25,22 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
 
+def test_bubble_review_updates_only_original_task_and_keeps_lifetime():
+    stack = pet_bubbles.Stack()
+    stack.update("task.updated", dict(state="active", task_id="1"), 0)
+    stack.update("task.outcome", dict(task_id="1", outcome="executed"), 1)
+    assert stack.items[0].progress == "已执行 · 待核实"
+    stack.update("task.updated", dict(state="active", task_id="2"), 2)
+    stack.update("task.plan", dict(steps=["查询", "排序", "记录"], completed=0,
+                                   milestones=dict(ids=[3, 1, 2], ready=[1], done=[2])), 3)
+    stack.update("task.review", dict(task_id="1", confirmed=True), 4)
+    assert stack.items[0].progress == "已完成" and stack.items[0].finished == 1
+    assert "1/3  排序" in stack.items[1].progress and stack.current == "2"
+    stack.expire(32)
+    stack.update("task.review", dict(task_id="1", confirmed=False), 33)
+    assert len(stack.items) == 1 and stack.items[0].key == "2"
+
+
 def test_stream_lifetime_and_fifo():
     parser = LineActionParser()
     parser.feed('type "not for display')

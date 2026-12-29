@@ -32,7 +32,7 @@ def skill_id(item):
 def snapshot(v):
     # Only the current on-screen voice prompt is shared, never stored provider keys.
     plan = {k: v.plan[k] for k in ("task_id", "goal", "steps", "updates", "status", "completed",
-                                   "permission", "acceptance", "screenshots", "guides", "receipt") if k in v.plan}
+                                   "permission", "acceptance", "screenshots", "guides", "receipt", "milestones") if k in v.plan}
     code = v.plan.get("code") or ""
     plan["pending"] = bool(code and v.chat.active)
     plan["amendable"] = v.can_amend()
@@ -44,7 +44,7 @@ def snapshot(v):
                 live=v.live, standby=v.standby, hearing=v.hearing, notice=v.chat.notice,
                 turns=transcript(v.visible_turns()[-8:]), phase=v.chat.phase, version=v.version,
                 queued=v.queued_tasks, saved=v.saved_tasks, confirm=v.confirm_resume, plan=plan,
-                shelf=v.shelf_note, mode=v.reasoning_mode, config={k:v.vars[k].get() for k in FIELDS},
+                shelf=v.shelf_note, mode=v.reasoning_mode, review=v.review_mode, config={k:v.vars[k].get() for k in FIELDS},
                 tint=v.glass_tint, opacity=v.glass_opacity, sound=v.chat.sound, motion=v.motion, appearance=v.appearance, keyboard=v.keyboard,
                 usage=v.usage, update=v.update_status, newVersion=v.new_version,
                 checking=v.checking, downloaded=bool(v.downloaded), installable=bool(v.install_update),
@@ -282,6 +282,8 @@ class LiquidPanel:
             v.stop()
         elif a == "mode" and val in MODES:
             v.choose_reasoning(val)
+        elif a == "review":
+            v.choose_review(val)
         elif a == "usage" and not v.preview:
             v.usage_visible = True
             v.refresh_usage()

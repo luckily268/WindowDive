@@ -25,7 +25,9 @@ def test_legacy_and_custom_budget(tmp_path):
     current = (Path(__file__).resolve().parents[1] / "config.toml").read_text(encoding="utf-8")
     assert "max_steps_per_task = 0" in current
     # The preview template shipped with the original 36-step line.
-    previous = "\n".join("max_steps_per_task = 36" if line.startswith("max_steps_per_task =")
+    previous = "\n".join('reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"'
+                         if line.startswith("reflect_mode =") else
+                         "max_steps_per_task = 36" if line.startswith("max_steps_per_task =")
                          else line for line in current.splitlines())
     config.write_bytes(previous.replace("\n", "\r\n").encode())
     assert load_config(config).agent.max_steps_per_task == 0

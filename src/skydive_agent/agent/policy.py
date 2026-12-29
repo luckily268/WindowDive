@@ -2,6 +2,9 @@
 from dataclasses import dataclass
 import re
 
+from ..actions.local_windows import match_windows_command
+from .routing import classify, restrictions
+
 
 @dataclass(frozen=True)
 class Mode:
@@ -22,17 +25,17 @@ MODES = {
 }
 
 
+def _mode_for(route, complex_task):
+    if complex_task and route.force_plan:
+        return "deep"
+    if complex_task or route.recall or route.level in ("L2", "L3"):
+        return "standard"
+    return "speed"
+
+
 def automatic_mode(goal, complex_task):
     """Estimate work from scope and dependencies. Unlimited execution is opt-in."""
-    if complex_task:
-        return "deep" if re.search(
-            r"批量|分别|汇总|对比|调研|排序|导出|发送|发给|逐个|每个|多个|多份|[两二三四五六七八九十\d]+[家公司份页条个]|"
-            r"compare|research|export|each", goal, re.I) else "standard"
-    if re.search(r"上次|之前|刚才|继续|常用|默认|习惯|偏好|记住|我的|以前|往常|历史", goal):
-        return "standard"
-    if re.search(r"^(什么是|解释一下|你好|打开|关闭|点击|切换|滚动|按下|最小化|向[上下])", goal) or len(goal) < 7:
-        return "speed"
-    return "standard"
+    return _mode_for(classify(goal), complex_task)
 
 
 def guarded_effect(command):
@@ -53,10 +56,18 @@ def guarded_effect(command):
 
 
 class TaskPolicy:
-    def __init__(self, key, goal, complex_task):
+    def __init__(self, key, goal, complex_task, *, local=None):
         self.automatic = key == "auto"
+        route = classify(goal)
+        if local is None:
+            local = bool(match_windows_command(goal))
+        self.level = "L0" if local else route.level
+        self.force_plan = bool(self.automatic and not local and complex_task and route.force_plan)
+        self.forbid_submit, self.sensitive = restrictions(goal)
+        self.composed = False
+        self.text_only = route.text_only and not (local or complex_task or self.sensitive)
         if self.automatic:
-            key = automatic_mode(goal, complex_task)
+            key = "speed" if local else _mode_for(route, complex_task)
         self.key = key
         self.mode = mode = MODES[key]
         self.tool_limit = {"speed": 3, "standard": 15, "deep": 40, "autonomous": 60}[key]
@@ -71,6 +82,38 @@ class TaskPolicy:
                 r"上次|之前|刚才|继续|接着|偏好|习惯|常用|默认|记得|以前|我的|往常|照旧|平时|usual|previous|continue", goal, re.I))))
         self.archive = mode.recall != "off" and bool(re.search(
             r"历史记录|回放|之前的截图|查看历史|recall history", goal, re.I))
+        if self.automatic:
+            self.recall = not local and route.recall
+            self.archive = not local and route.archive
+
+    def revise(self, update):
+        """Tighten restrictions without resetting progress or granting permission."""
+        draft, sensitive = restrictions(update)
+        self.forbid_submit |= draft
+        self.sensitive |= sensitive
+        self.text_only = False
+        if self.automatic and classify(update).force_plan:
+            self.force_plan = self.plan = True
+            self.level = "L3"
+            if self.key != "deep":
+                # Widen the execution window without erasing work or replenishing grants.
+                self.key, self.mode = "deep", MODES["deep"]
+                self.effort, self.burst = self.mode.effort, self.mode.burst
+                self.tool_ceiling = max(self.tool_ceiling, self.mode.limit)
+
+    def select_effort(self, *, planning=False, trouble=False):
+        """Select for this phase only. Keep the task's budget and manual mode."""
+        if not self.automatic:
+            return self.effort
+        if trouble or self.failures:
+            return "high"
+        if planning:
+            return "high" if self.level == "L3" else "low"
+        if self.level in ("L0", "L1"):
+            return "off"
+        if self.level == "L2" and not self.sensitive and self.clean >= 2:
+            return "off"
+        return "low"
 
     def allow_tool(self, calls):
         if calls < self.tool_limit:
