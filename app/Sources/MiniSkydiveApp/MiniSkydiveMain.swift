@@ -65,7 +65,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] phase in
                 self?.statusItem?.button?.setAccessibilityLabel(
-                    phase == .idle ? "MiniSkydive" : "MiniSkydive, \(phase.displayTitle)"
+                    phase == .idle ? "Windive" : "Windive, \(phase.displayTitle)"
                 )
             }
             .store(in: &cancellables)
@@ -99,7 +99,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Windive", action: #selector(menuQuit), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
@@ -157,12 +157,12 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             if let img = loadBrandMenuIcon() {
                 btn.image = img
             } else {
-                btn.image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "MiniSkydive")
+                btn.image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "Windive")
             }
             btn.target = self
             btn.action = #selector(statusItemClicked(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            btn.setAccessibilityLabel("MiniSkydive")
+            btn.setAccessibilityLabel("Windive")
         }
 
         let menu = NSMenu()
@@ -190,7 +190,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit Windive", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -291,7 +291,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Settings"
+        win.title = "Windive Settings"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: SettingsWindowView(vm: vm))
@@ -312,7 +312,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Task History"
+        win.title = "Windive Task History"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: HistoryWindowView(vm: vm))

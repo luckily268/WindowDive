@@ -121,7 +121,7 @@ if [ -f "$READY_STAMP" ] && [ -x "$VENV_PY" ]; then
   exit 0
 fi
 
-echo "==> MiniSkydive first-launch setup (Linux x86_64)..."
+echo "==> Windive first-launch setup (Linux x86_64)..."
 
 UV_BIN="$(find "$ROOT/runtime" -type f -name uv -perm -111 2>/dev/null | head -n 1 || true)"
 if [ -z "$UV_BIN" ] && command -v uv >/dev/null 2>&1; then
@@ -159,12 +159,12 @@ else
 fi
 
 date -Iseconds > "$READY_STAMP"
-echo "[OK] MiniSkydive Linux runtime ready!"
+echo "[OK] Windive Linux runtime ready!"
 SH
 chmod +x "$PKG/runtime/bootstrap.sh"
 
 # 5. Cross-compile static native Linux x86_64 ELF launcher `MiniSkydive`
-echo "==> Cross-compiling native Linux x86_64 launcher MiniSkydive ..."
+echo "==> Cross-compiling native Linux x86_64 launcher Windive ..."
 (
   cd "$ROOT/linux/launcher"
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$PKG/MiniSkydive" ./cmd/launcher
@@ -226,7 +226,7 @@ if [ "\$ACTUAL_SHA" != "\$EXPECTED_SHA256" ]; then
   exit 1
 fi
 
-echo "==> Installing MiniSkydive into \$INSTALL_DIR ..."
+echo "==> Installing Windive into \$INSTALL_DIR ..."
 mkdir -p "\$INSTALL_DIR"
 tar -xzf "\$TMP_TGZ" --strip-components=1 -C "\$INSTALL_DIR"
 chmod +x "\$INSTALL_DIR/MiniSkydive" "\$INSTALL_DIR/runtime/bootstrap.sh" "\$INSTALL_DIR/linux/start_linux.sh"
@@ -239,7 +239,7 @@ if [ "\$NO_LAUNCH" != "1" ]; then
   cat > "\$APP_DIR/miniskydive.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=MiniSkydive
+Name=Windive
 Comment=7x24 Full-Duplex Desktop & Mobile AI Companion
 Exec=\$INSTALL_DIR/MiniSkydive
 Icon=\$INSTALL_DIR/assets/miniskydive.png
@@ -251,12 +251,12 @@ DESKTOP
   echo "[OK] Installed CLI symlink: \$BIN_DIR/miniskydive"
   echo "[OK] Installed desktop entry: \$APP_DIR/miniskydive.desktop"
   if [ "\$(uname -s)" = "Linux" ]; then
-    echo "==> Launching MiniSkydive..."
+    echo "==> Launching Windive..."
     exec "\$INSTALL_DIR/MiniSkydive"
   fi
 fi
 
-echo "[OK] MiniSkydive extracted cleanly to \$INSTALL_DIR"
+echo "[OK] Windive extracted cleanly to \$INSTALL_DIR"
 exit 0
 __MINISKYDIVE_PAYLOAD_BELOW__
 EOF

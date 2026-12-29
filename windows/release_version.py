@@ -38,8 +38,9 @@ def check(project, runtime):
 
 def archive_version(archive):
     with ZipFile(archive) as bundle:
+        prefix = "Windive-Windows/" if "Windive-Windows/pyproject.toml" in bundle.namelist() else "MiniSkydive-Windows/"
         def read(path):
-            return bundle.read("MiniSkydive-Windows/" + path).decode("utf8").replace("\r\n", "\n")
+            return bundle.read(prefix + path).decode("utf8").replace("\r\n", "\n")
         return check(read("pyproject.toml"), read(INIT))
 
 

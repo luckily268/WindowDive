@@ -28,6 +28,15 @@ def _name(query):
     return query.partition("|")[0].strip().casefold()
 
 
+def requested_workbook(request, query):
+    name = query.partition("|")[0].strip()
+    path = PureWindowsPath(name)
+    return (query.isprintable() and len(query) <= 200 and path.name == name
+            and path.suffix.lower() == ".xlsx" and not path.is_reserved()
+            and not any(c in name for c in ':*?"<>')
+            and bool(re.search(_START + re.escape(name) + _END, request, re.I)))
+
+
 def _validate(plan, item, queries):
     request = plan.updates[-1] if plan.updates else plan.goal
     if (not supports_batch(item) or plan.visible() or plan.pending_recheck
@@ -35,11 +44,7 @@ def _validate(plan, item, queries):
         raise skills.SkillError("仅允许并行核验用户明确指定的 2 至 4 份独立工作簿。")
     seen = {_name(q) for q, report in plan.checks.items() if not report.get("stale")}
     for query in queries:
-        name = query.partition("|")[0].strip()
-        path = PureWindowsPath(name)
-        if (not query.isprintable() or len(query) > 200 or path.name != name
-                or path.suffix.lower() != ".xlsx" or path.is_reserved() or any(c in name for c in ':*?"<>')
-                or not re.search(_START + re.escape(name) + _END, request, re.I)):
+        if not requested_workbook(request, query):
             raise skills.SkillError("并行核验只接受本次明确指定的工作簿文件名。")
         if _name(query) in seen:
             raise skills.SkillError("检测到重复工作簿，请复用已有核验结果。")

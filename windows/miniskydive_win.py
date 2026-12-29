@@ -1,4 +1,4 @@
-"""MiniSkydive Native Windows 10/11 Floating Companion & Click-Through Ink Overlay.
+"""Windive Native Windows 10/11 Floating Companion & Click-Through Ink Overlay.
 
 Zero Electron / zero heavy Qt dependency — runs directly on standard Python (`tkinter` + Win32 `ctypes` + `websockets` + `sounddevice`):
   - Full-screen click-through topmost overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST`)
@@ -51,6 +51,18 @@ from skydive_agent.windows_updates import check_release, download_setup, verifie
 
 MEDIA_HEADER = struct.Struct(">BdI")
 APP_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _confirm_startup():
+    # Only the installer-launched process has a nonce; never accept a path.
+    token = os.environ.pop("WINDIVE_READY_ID", "")
+    if len(token) == 32 and all(c in "0123456789abcdef" for c in token):
+        try:
+            (APP_ROOT / "runs" / ("client-ready-" + token)).touch(exist_ok=False)
+        except OSError:
+            print("[Windive] Unable to acknowledge startup", flush=True)
+
+
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
@@ -154,7 +166,7 @@ def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) 
         return 1.0
     h, w = gray.shape
     mask = np.ones((h, w), dtype=bool)
-    # Mask bottom taskbar strip (bottom ~8%) and bottom-center MiniSkydive floating bar zone
+    # Mask bottom taskbar strip (bottom ~8%) and bottom-center Windive floating bar zone
     taskbar_y = max(1, int(h * 0.92))
     bar_y = max(1, int(h * 0.76))
     bar_x0 = int(w * 0.20)
@@ -404,7 +416,7 @@ class MiniSkydiveWindowsClient:
 
         _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
         self.root = self.tk.Tk()
-        self.root.title("MiniSkydive")
+        self.root.title("Windive")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#111622")
@@ -815,7 +827,7 @@ class MiniSkydiveWindowsClient:
             print(f"[WIN-SETTINGS] {err_msg}", flush=True)
             if not self.panel:
                 self.ui_queue.put(("status", "Offline"))
-                self.ui_queue.put(("say", f"Saved locally — local runtime is offline ({http_base}). Please relaunch MiniSkydive."))
+                self.ui_queue.put(("say", f"Saved locally — local runtime is offline ({http_base}). Please relaunch Windive."))
             return False, err_msg
 
     def _restart_admin(self) -> None:
@@ -844,7 +856,7 @@ class MiniSkydiveWindowsClient:
 
     def _can_update_in_place(self) -> bool:
         return (not is_windows_admin_or_high_integrity() and not (APP_ROOT / ".git").exists()
-                and (APP_ROOT / "MiniSkydive.exe").is_file() and (APP_ROOT / "runtime/uv.exe").is_file()
+                and any((APP_ROOT / name).is_file() for name in ("Windive.exe", "MiniSkydive.exe")) and (APP_ROOT / "runtime/uv.exe").is_file()
                 and urlsplit(self.ws_url).hostname == "127.0.0.1")
 
     def _download_update(self, tag: str) -> None:
@@ -868,19 +880,55 @@ class MiniSkydiveWindowsClient:
         if not self.owns_backend or not self.session_id or not self.panel.ready:
             self.panel.receive("update_download", ("未连接本机主服务，请从主实例更新", package))
             return
+        if getattr(self, "_staging", False):
+            return
+        self._staging = True
+        self.panel.receive("update_progress", "正在校验并预解压新版，当前仍可使用…")
+        session = self.session_id
+        port = urlsplit(self.ws_url).port
+
+        def prepare():
+            proc, error = self._prepare_installer(package, port)
+            self.ui_queue.put(("update_staged", (package, retry, session, proc, error)))
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def _prepare_installer(self, package, port):
         path, digest = package
         try:
             if not self._can_update_in_place() or not verified(path, digest):
-                self.panel.receive("update_download", ("文件已变更，请重新下载", None))
-                return
-            port = urlsplit(self.ws_url).port
+                return None, "文件已变更，请重新下载"
             proc = subprocess.Popen(
-                [str(path), "--update-dir", str(APP_ROOT), "--port", str(port)],
-                cwd=path.parent, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+                [str(path), "--stage-first", "--update-dir", str(APP_ROOT), "--port", str(port)],
+                cwd=path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            # No install instruction until staging succeeds. EOF abandons staging.
+            try:
+                with proc.stdout as output:
+                    if output.readline(16).strip() == b"ready":
+                        return proc, ""
+            except OSError:
+                pass
+            proc.stdin.close()
+            return None, "新版预解压失败，当前版本仍在运行。请检查磁盘或安装锁后重试"
         except (OSError, ValueError):
-            self.panel.receive("update_download", ("安装程序无法启动，请重试", package))
+            return None, "安装程序无法启动，请重试"
+
+    def _finish_update(self, package, retry, session, proc, error):
+        self._staging = False
+        if not proc:
+            self.panel.receive("update_download", (error, None if "文件已变更" in error else package))
             return
+        if self.panel.downloaded != package or self.stop_flag.is_set():
+            proc.stdin.close()
+            return
+        if self.panel.chat.active or self.panel.saving or session != self.session_id or not (
+                self.owns_backend and self.panel.ready):
+            proc.stdin.close()
+            self.root.after(2000, self._resume_update)
+            return
+        self.panel.receive("update_progress", "正在切换版本，完成后将自动重启…")
         # The installer must receive an explicit go-ahead. Closing the pipe aborts it.
         try:
             with proc.stdin as pipe:
@@ -990,7 +1038,7 @@ class MiniSkydiveWindowsClient:
 
         sp = self._sp
         win = tk.Toplevel(self.root)
-        win.title("MiniSkydive Settings")
+        win.title("Windive Settings")
         win.configure(bg="#111622")
         win.attributes("-topmost", True)
         if callable(getattr(win, "resizable", None)):
@@ -1468,7 +1516,13 @@ class MiniSkydiveWindowsClient:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
-            if kind == "tray":
+            if kind == "connected" and payload:
+                _confirm_startup()
+            if kind == "update_staged":
+                self._finish_update(*payload)
+                if self.stop_flag.is_set():
+                    return
+            elif kind == "tray":
                 if payload == "退出":
                     self._quit_app()
                     return
@@ -1675,14 +1729,14 @@ class MiniSkydiveWindowsClient:
                         "id": "win_init",
                         "ts": 0.0,
                         "data": {
-                            "client": "MiniSkydive-Windows/0.1",
+                            "client": "Windive-Windows/0.1",
                             "reasoning_mode": self.reasoning_mode,
                             "review_mode": self.panel.review_mode if self.panel else "default",
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1", "desktop_consent_v1"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1706,14 +1760,17 @@ class MiniSkydiveWindowsClient:
                     frames = _FramePublisher(ws, t0)
                     speech_active = False
                     task_running = False
+                    local_capture = False
 
                     async def sender_loop() -> None:
                         while not self.stop_flag.is_set():
                             kind, payload = await out_queue.get()
                             if kind == "json":
-                                await ws.send(json.dumps(payload))
+                                async with asyncio.timeout(10):
+                                    await ws.send(json.dumps(payload))
                             elif kind == "bytes":
-                                await ws.send(payload)
+                                async with asyncio.timeout(10):
+                                    await ws.send(payload)
 
                     async def screen_loop() -> None:
                         prev_gray: np.ndarray | None = None
@@ -1721,7 +1778,7 @@ class MiniSkydiveWindowsClient:
                         while not self.stop_flag.is_set():
                             # Only an explicit --live launch enables idle screen watching.
                             if frames.latest is not None and not (
-                                self.live_on and (self.continuous_screen or speech_active or task_running)
+                                self.live_on and (self.continuous_screen or (not local_capture and (speech_active or task_running)))
                             ):
                                 prev_gray = None
                                 await asyncio.sleep(0.1)
@@ -1851,6 +1908,12 @@ class MiniSkydiveWindowsClient:
                         asyncio.create_task(screen_loop()),
                         asyncio.create_task(mic_loop()),
                     ]
+                    # A dead sender otherwise leaves the receiver open and newly
+                    # submitted tasks queued forever. Reconnect, never replay.
+                    def sender_finished(task):
+                        if not task.cancelled() and not self.stop_flag.is_set():
+                            asyncio.create_task(ws.close(code=1011, reason="sender stopped"))
+                    tasks[0].add_done_callback(sender_finished)
                     try:
                         async for raw in ws:
                             if not isinstance(raw, str):
@@ -1859,6 +1922,7 @@ class MiniSkydiveWindowsClient:
                             etype = msg.get("type", "")
                             d = msg.get("data") or {}
                             if etype == "session.created":
+                                local_capture = d.get("local_capture") is True
                                 self.session_id = str(msg.get("session") or d.get("session") or "")
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
@@ -2009,9 +2073,16 @@ class MiniSkydiveWindowsClient:
             self.root.after(2000, self._resume_update)
             return
         if getattr(self, "owns_backend", False) and (not self.panel.ready or not self.session_id):
+            if not getattr(self, "_update_wait_since", None):
+                self._update_wait_since = time.monotonic()
+            if time.monotonic() - self._update_wait_since > 45:
+                self._update_wait_since = None
+                self.panel.receive("update_download", ("未连接到本机后台，已保留安装包。重连后可重试", self.panel.downloaded))
+                return
             self.panel.receive("update_progress", "等待本机服务重新连接后更新")
             self.root.after(2000, self._resume_update)
             return
+        self._update_wait_since = None
         self.panel.receive("update_progress", "正在安装，完成后将自动重启…")
         self.panel.install_update(self.panel.downloaded)
 
@@ -2022,12 +2093,12 @@ class MiniSkydiveWindowsClient:
             image = Image.new("RGBA", (64, 64))
             draw = ImageDraw.Draw(image)
             draw.ellipse((2, 2, 61, 61), fill="#112337", outline="#5eead4", width=4)
-            draw.line([(16,42),(16,21),(32,36),(48,21),(48,42)], fill="#5eead4", width=5)
+            draw.line([(14,21),(22,43),(32,29),(42,43),(50,21)], fill="#5eead4", width=5)
             def item(label, action, default=False):
                 return pystray.MenuItem(label, lambda: self.ui_queue.put(("tray", action)), default=default)
             menu = pystray.Menu(item("打开对话", "对话", True), item("任务进度", "任务"),
                                 item("检查更新", "更新"), pystray.Menu.SEPARATOR, item("退出", "退出"))
-            self.tray = pystray.Icon("MiniSkydive", image, "MiniSkydive", menu)
+            self.tray = pystray.Icon("Windive", image, "Windive", menu)
             threading.Thread(target=self.tray.run, daemon=True).start()
         except Exception as exc:
             print("[tray]", exc)
@@ -2035,7 +2106,7 @@ class MiniSkydiveWindowsClient:
     def run(self) -> None:
         if self.panel:
             self.root.after(2000, self._poll_release)
-            if (APP_ROOT / "MiniSkydive.exe").is_file() and not (APP_ROOT / ".git").exists():
+            if any((APP_ROOT / name).is_file() for name in ("Windive.exe", "MiniSkydive.exe")) and not (APP_ROOT / ".git").exists():
                 self.root.after(750, self._poll_maintenance)
             self._start_tray()
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
@@ -2130,7 +2201,7 @@ def main() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    ap = argparse.ArgumentParser(description="MiniSkydive Native Windows Companion")
+    ap = argparse.ArgumentParser(description="Windive Native Windows Companion")
     ap.add_argument("--url", default="ws://127.0.0.1:8790/v1/session")
     ap.add_argument("--max-edge", type=int, default=1280)
     mode = ap.add_mutually_exclusive_group()

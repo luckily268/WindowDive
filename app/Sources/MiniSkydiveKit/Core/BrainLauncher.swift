@@ -165,7 +165,7 @@ public final class BrainLauncher {
                 return .failed("Failed to initialize Python runtime. Check ~/Library/Logs/Skydive-Agent/brain.log")
             }
         }
-        onProgress?("Starting local MiniSkydive engine…")
+        onProgress?("Starting local Windive engine…")
 
         guard FileManager.default.isExecutableFile(atPath: plan.pythonExecutable) else {
             return .failed("Python executable missing at \(plan.pythonExecutable)")

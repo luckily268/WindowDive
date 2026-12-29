@@ -101,7 +101,7 @@ public final class OverlayController {
             root.addSubview(canvas)
             self.inkCanvas = canvas
         } catch {
-            NSLog("MiniSkydive Metal canvas unavailable: %@", error.localizedDescription)
+            NSLog("Windive Metal canvas unavailable: %@", error.localizedDescription)
         }
 
         let labels = SkydiveScreenLabelLayer(frame: root.bounds)

@@ -44,12 +44,14 @@ def foreground_target(*, browser_only=True):
 
 
 def is_companion(name, title):
+    if title and title.startswith("Windive"):
+        title = "MiniSkydive" + title[len("Windive"):]
     if name == "liquidpanel.exe":
         return title == "MiniSkydive Liquid"
     if name == "miniskydivekuro.exe":
         return title == "MiniSkydive Pet"
-    return name in {"python.exe", "pythonw.exe", "miniskydive.exe"} and title in {
-        "MiniSkydive", "MiniSkydive Voice", "MiniSkydive Pet", "MiniSkydive Preview",
+    return name in {"python.exe", "pythonw.exe", "miniskydive.exe", "windive.exe"} and title in {
+        "MiniSkydive", "MiniSkydive Voice", "MiniSkydive Pet", "MiniSkydive Preview", "MiniSkydive · 单次授权",
     }
 
 

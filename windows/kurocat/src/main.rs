@@ -94,5 +94,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("MiniSkydive companion failed");
+        .expect("Windive companion failed");
 }

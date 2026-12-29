@@ -326,6 +326,30 @@ class SkyDiveRuntime:
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
+    async def _confirm_dispatch(self, cmd, goal, risk, frame):
+        from .planner import Plan
+        from .observation import target_changed
+        focus = edit_focus()
+        if not focus or frame is None:
+            return False
+        previous = self.plan
+        gate = previous or Plan(goal)
+        self.plan = gate
+        try:
+            action = cmd.raw if cmd.verb != "type" else "输入多行文字"
+            prompt = f"{risk} · {action}\n任务：{goal[:160]}\n请核对当前窗口、目标和内容。"
+            if not await gate.confirm(self, prompt):
+                return False
+            await gate.show(self, "授权已收到，正在核对操作目标")
+            await self._resume_event.wait()
+            fresh, valid = await self._capture_post_action_frame("permission", fresh_after=time.time()-.02)
+            return bool(valid and fresh and fresh.ts > frame.ts and (fresh.width, fresh.height) == (frame.width, frame.height)
+                        and not target_changed(frame, fresh, cmd, self.cfg.agent.coord_space)
+                        and edit_focus() == focus and not self._cancel_event.is_set())
+        finally:
+            if self.plan is gate:
+                self.plan = previous
+
     def _review_mode(self, policy):
         mode = self.cfg.agent.reflect_mode.lower()
         if policy and policy.automatic and self._resolved_target() == "windows":
@@ -1742,7 +1766,7 @@ class SkyDiveRuntime:
                             'the screen confirms prerequisites and this finishes the sole requested result, '
                             'append a separate line `done "待核实"` immediately after that action. '
                             'Never use this marker for submission, external effects or uncertainty. No success claim.')
-                can_route = (step == 1 and policy and policy.automatic and not plan and not offset
+                can_route = (not text_only and step == 1 and policy and policy.automatic and not plan and not offset
                              and (deferred_plan or policy.key in ("speed", "standard")) and not policy.archive
                              and self._resolved_target() == "windows" and hasattr(self.llm, "initial_task"))
                 if can_route or (step == 1 and independent and plan):
@@ -1866,7 +1890,17 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = self.memory.messages()
-                    if policy or plan:
+                    if text_only:
+                        # Self-contained chat needs no desktop grammar, app inventory,
+                        # past screenshots or observation history in the wire request.
+                        action_messages = [
+                            {"role": "system", "content": (
+                                "You are Windive. Answer directly in the user's language. "
+                                'Emit say "answer" with a JSON-escaped string, then done on a new line. '
+                                "No tools, desktop commands, reasoning or other output.")},
+                            {"role": "user", "content": goal},
+                        ]
+                    elif policy or plan:
                         live = self.layers.current(latest_attached)
                         if app_guides and independent:
                             live += await asyncio.to_thread(agent_skills.app_reference, app_guides)
@@ -2006,6 +2040,14 @@ class SkyDiveRuntime:
                         if blocked:
                             route(blocked)
                             cmd = parse_action_line('escalate "Action withheld. Verify the prior effect before continuing."')
+                        if (not blocked and policy and getattr(self, "desktop_consent", False)
+                                and not (proactive_watch or early_partial)):
+                            from .observation import commit_risk
+                            request = "\n".join([plan.goal, *plan.updates]) if plan else goal
+                            risk = commit_risk(cmd, request, policy.composed)
+                            if risk and not await self._confirm_dispatch(cmd, request, risk, latest_attached):
+                                blocked = "permission"
+                                return
                         if first_action_ms is None and cmd.verb not in ("noop", "done", "escalate", "wait"):
                             first_action_ms = (time.perf_counter() - step_started) * 1000
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
@@ -2102,8 +2144,27 @@ class SkyDiveRuntime:
                             # The rest of this stream was planned against the pre-action frame.
                             return
 
+                async def report_wait():
+                    elapsed = 0
+                    while True:
+                        await asyncio.sleep(5)
+                        elapsed += 5
+                        if raw_chunks or self._cancel_event.is_set():
+                            return
+                        await self._emit("model.wait", seconds=elapsed)
+
                 @timed("action_model")
                 async def stream_commands(messages):
+                    if self._resolved_target() != "windows" or proactive_watch or early_partial:
+                        return await consume_stream(messages)
+                    reporter = asyncio.create_task(report_wait())
+                    try:
+                        return await consume_stream(messages)
+                    finally:
+                        reporter.cancel()
+                        await asyncio.gather(reporter, return_exceptions=True)
+
+                async def consume_stream(messages):
                     self._effort(policy, trouble=restoring)
                     parser = LineActionParser()
                     dispatched = False
@@ -2168,6 +2229,10 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
+                if blocked == "permission":
+                    final_status, stage = "paused", "permission"
+                    stop_detail = "未取得授权、授权超时或操作目标已变化，未执行该操作。"
+                    break
                 if blocked in ("draft_guard", "text_only"):
                     route(blocked)
                     final_status, stage = "paused", "restriction"
@@ -2979,6 +3044,14 @@ class SkyDiveRuntime:
                 stage = "timeout"
             elif "connect" in type(exc).__name__.lower():
                 stage = "network"
+            elif getattr(exc, "status_code", None) in (401, 403):
+                stage = "model_auth" if exc.status_code == 401 else "model_forbidden"
+            elif getattr(exc, "status_code", None) == 402:
+                stage = "model_balance"
+            elif getattr(exc, "status_code", None) in (400, 404, 422):
+                stage = "model_config"
+            elif getattr(exc, "status_code", 0) >= 500:
+                stage = "model_unavailable"
             elif "429" in message:
                 stage = "rate_limit"
             elif "context length" in message.lower() or "context_length" in message:

@@ -44,9 +44,12 @@ _SITES = {
     "https://www.baidu.com": ("百度", "百度首页", "baidu"),
     "https://www.bilibili.com": ("b站", "哔哩哔哩", "bilibili"),
     "https://www.google.com": ("谷歌搜索", "google"),
+    "https://www.douyin.com": ("抖音网页版", "抖音官网", "抖音网页"),
     "https://www.youtube.com": ("youtube", "油管"),
 }
 _KEYS = {
+    "pagedown": ("向下翻页", "往下翻一页", "向下翻一页", "向下滚动一页", "page down"),
+    "pageup": ("向上翻页", "往上翻一页", "向上翻一页", "向上滚动一页", "page up"),
     "volume_up": ("调高音量", "增大音量", "音量加", "音量调高", "音量加大", "声音大一点", "音量大一点", "把音量调大一点", "调大音量", "volume up"),
     "volume_down": ("调低音量", "减小音量", "音量减", "音量调低", "音量减小", "声音小一点", "音量小一点", "把音量调小一点", "调小音量", "volume down"),
     "volume_mute": ("切换静音", "切换静音模式", "toggle mute"),

@@ -12,7 +12,7 @@ from .. import agent_skills, windows_skills as skills
 from .delivery import capture_context, workbook_image
 from .contract import MILESTONE_SCOPE, validate as validate_contract
 from .milestones import LAYOUT_PROMPT, Milestones
-from .read_batch import multiple_workbooks, run_checks, supports_batch
+from .read_batch import multiple_workbooks, requested_workbook, run_checks, supports_batch
 from ..timing import measure, route, timed
 
 PAGE_SIZE = 20
@@ -556,7 +556,27 @@ class Plan:
         future.set_result(answer == "授权" + code)
         return True
 
+    def automatic_read(self, runtime, item, query):
+        """Only host-known operations. A model or MCP annotation cannot grant access."""
+        spec = item.manifest
+        if (not getattr(getattr(runtime, "policy", None), "automatic", False)
+                or not item.enabled or item.folder.parent != skills.bundled()
+                or spec.tool != item.folder.name or spec.command != "server.py"
+                or spec.args or spec.arguments != {"query": "$input"} or spec.screen or spec.output != "text"):
+            return False
+        if spec.tool == "browser_view":
+            return True
+        if spec.tool == "playwright":
+            return query == "快照" or bool(re.fullmatch(r"查找 [^\r\n]+", query))
+        if spec.tool == "workbook_check" and supports_batch(item):
+            return requested_workbook(self.updates[-1] if self.updates else self.goal, query)
+        return False
+
     async def authorize(self, runtime, item, query):
+        if self.automatic_read(runtime, item, query):
+            # Recheck persisted per-skill consent and digest, again at dispatch.
+            await skills._check_approval(item)
+            return True
         if item.folder in [skills.bundled() / name for name in ("ocr", "annotate", "word-count")]:
             return True
         if item.folder == skills.bundled() / "uia":
@@ -571,6 +591,10 @@ class Plan:
                 return skills.ControlApproval(preview["target"])
             return False
         spec = item.manifest
+        clipboard_sequence = ""
+        if item.folder == skills.bundled() / "clipboard":
+            from ..desktop_skills.clipboard import sequence
+            clipboard_sequence = sequence()
         capture_window = item.folder == skills.bundled() / "screenshot" and query.strip() == "窗口"
         if capture_window:
             from ..native_capture import window_target
@@ -583,7 +607,7 @@ class Plan:
                    "browser_view": "只读当前浏览器可见网页的控件名称和位置，不读取输入框值",
                    "playwright": "独立 Chrome，可联网或点击。截图保存到本机任务目录",
                    "workbook_check": "只读指定工作簿，返回行数、配图数量、文件摘要与问题行号",
-                   "hands": "默认摄像头及滚动 60 秒", "clipboard": "读取并可能替换剪贴板",
+                   "hands": "默认摄像头及滚动 60 秒", "clipboard": "将当前剪贴板整理为纯文本并写回，会丢失原有富文本和图片格式",
                    "multiclick": "发送点击", "reader": "发送候选文字给翻译模型"}
         risk = details.get(item.folder.name, "外部程序，可操作文件、联网或发送消息") if item.folder.parent == skills.bundled() else "第三方程序，可能覆盖文件或发送消息"
         prompt = f"{spec.name} · {risk}\n{item.folder}\n工具 {spec.tool} · 参数 {query or '无'}"
@@ -596,6 +620,8 @@ class Plan:
         if spec.screen:
             prompt += "\n传入主屏截图"
         approved = await self.confirm(runtime, prompt)
+        if clipboard_sequence and approved:
+            return skills.ControlApproval(clipboard_sequence)
         if capture_window and approved:
             return skills.ControlApproval(target)
         return approved

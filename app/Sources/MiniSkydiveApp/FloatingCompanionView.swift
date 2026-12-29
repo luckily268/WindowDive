@@ -221,7 +221,7 @@ struct FloatingCompanionView: View {
             .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
 
             // Center: Direct inline prompt input
-            TextField(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
+            TextField(info.busy ? "Ask Windive…" : "Ask Windive, or just speak…", text: $vm.draftText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
@@ -351,13 +351,13 @@ struct FloatingCompanionView: View {
             if micNotDetermined && !needScreen {
                 return "Microphone access required for live voice control."
             } else if needScreen {
-                return "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
+                return "Screen Recording required — enable Windive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
             } else if onlySilent {
                 return "No audio detected from the active microphone — check Sound Input or click Retry."
             } else if onlyAccessibility {
-                return "Accessibility required for desktop control — enable MiniSkydive in System Settings → Accessibility."
+                return "Accessibility required for desktop control — enable Windive in System Settings → Accessibility."
             } else {
-                return "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch."
+                return "Microphone access denied — enable Windive in System Settings → Microphone, then Relaunch."
             }
         }()
 

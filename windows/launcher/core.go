@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +26,7 @@ const (
 )
 
 // ExtractZipSafely extracts zipBytes into destDir, stripping an optional single top-level prefix
-// ("MiniSkydive-Windows/") and rejecting any zip-slip path traversal entries.
+// ("Windive-Windows/") and rejecting any zip-slip path traversal entries.
 func ExtractZipSafely(zipBytes []byte, destDir string, stripPrefix string) (int, error) {
 	if len(zipBytes) == 0 {
 		return 0, errors.New("empty zip payload")
@@ -95,7 +97,7 @@ func ExtractZipSafely(zipBytes []byte, destDir string, stripPrefix string) (int,
 	return written, nil
 }
 
-// IsHealthyMiniSkydive checks whether healthURL returns HTTP 200 with a MiniSkydive JSON status payload.
+// IsHealthyMiniSkydive checks whether healthURL returns HTTP 200 with a Windive JSON status payload.
 func IsHealthyMiniSkydive(healthURL string, reqTimeout time.Duration) bool {
 	if reqTimeout <= 0 {
 		reqTimeout = 900 * time.Millisecond
@@ -207,15 +209,42 @@ func CanBindLoopbackPort(port int) bool {
 	return true
 }
 
-// SelectRuntimePort returns preferredPort if a healthy MiniSkydive brain is already listening on it
+// SelectRuntimePort returns preferredPort if a healthy Windive brain is already listening on it
 // or if it can be bound cleanly; otherwise it automatically falls back to an available loopback port
 // so Windows Hyper-V/WSL2 WinNAT port reservations or port conflicts on 8790 never break startup.
 func SelectRuntimePort(preferredPort int) (port int, alreadyRunning bool, err error) {
+	return selectPort(preferredPort, func(p int) bool {
+		return IsHealthyMiniSkydive(fmt.Sprintf("http://127.0.0.1:%d/health", p), 500*time.Millisecond)
+	})
+}
+
+// Never share model settings with a different checkout listening on the default port.
+func ownsService(logDir string, port int) bool {
+	id, err := os.ReadFile(filepath.Join(logDir, fmt.Sprintf("backend-%d.id", port)))
+	if err != nil || len(id) != 32 || !LogInUse(filepath.Join(logDir, "brain.log")) {
+		return false
+	}
+	if _, err := hex.DecodeString(string(id)); err != nil {
+		return false
+	}
+	client := http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var health struct {
+		ID string `json:"launch_id"`
+	}
+	return resp.StatusCode == 200 && json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&health) == nil && health.ID == string(id)
+}
+
+func selectPort(preferredPort int, reuse func(int) bool) (port int, alreadyRunning bool, err error) {
 	if preferredPort <= 0 {
 		preferredPort = DefaultPort
 	}
-	prefHealth := fmt.Sprintf("http://127.0.0.1:%d/health", preferredPort)
-	if IsHealthyMiniSkydive(prefHealth, 500*time.Millisecond) {
+	if reuse(preferredPort) {
 		return preferredPort, true, nil
 	}
 	if CanBindLoopbackPort(preferredPort) {
@@ -226,7 +255,7 @@ func SelectRuntimePort(preferredPort int) (port int, alreadyRunning bool, err er
 		if cand > 65535 {
 			break
 		}
-		if IsHealthyMiniSkydive(fmt.Sprintf("http://127.0.0.1:%d/health", cand), 150*time.Millisecond) {
+		if reuse(cand) {
 			return cand, true, nil
 		}
 		if CanBindLoopbackPort(cand) {
@@ -310,23 +339,57 @@ func ReadLogTail(logPath string, maxBytes int) string {
 	return strings.TrimSpace(string(trimmed))
 }
 
-// ResolveInstallDir chooses `%LOCALAPPDATA%\Programs\MiniSkydive` on Windows.
+// ResolveInstallDir chooses `%LOCALAPPDATA%\Programs\Windive` on Windows.
 func ResolveInstallDir() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("MINISKYDIVE_INSTALL_DIR")); override != "" {
 		return override, nil
 	}
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-		return filepath.Join(localAppData, "Programs", "MiniSkydive"), nil
+		return programDir(localAppData), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, "AppData", "Local", "Programs", "MiniSkydive"), nil
+	return programDir(filepath.Join(home, "AppData", "Local")), nil
+}
+
+func programDir(local string) string {
+	current := filepath.Join(local, "Programs", "Windive")
+	old := filepath.Join(local, "Programs", "MiniSkydive")
+	if !fileExists(filepath.Join(current, "Windive.exe")) && IsInstallation(old) {
+		return old
+	}
+	return current
+}
+
+func IsInstallation(root string) bool {
+	_, gitErr := os.Lstat(filepath.Join(root, ".git"))
+	return os.IsNotExist(gitErr) &&
+		fileExists(filepath.Join(root, "runtime", "uv.exe")) &&
+		(fileExists(filepath.Join(root, "Windive.exe")) || fileExists(filepath.Join(root, "MiniSkydive.exe")))
+}
+
+// A release number alone doesn't require downloading dependencies again.
+func runtimeStamp(root string) (string, error) {
+	hash := sha256.New()
+	for _, path := range []string{"pyproject.toml", "runtime/bootstrap.ps1"} {
+		data, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			return "", err
+		}
+		for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			if path == "pyproject.toml" && strings.HasPrefix(line, "version = ") {
+				continue
+			}
+			fmt.Fprintln(hash, line)
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // LaunchApp boots first-time setup if needed, ensures the local brain server is running,
-// and launches the MiniSkydive Windows Floating Bar & Overlay.
+// and launches the Windive Windows Floating Bar & Overlay.
 func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	logDir := filepath.Join(rootDir, "runs")
 	_ = os.MkdirAll(logDir, 0o755)
@@ -336,7 +399,12 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	py := filepath.Join(rootDir, ".venv", "Scripts", "python.exe")
 	bootstrapLogPath := filepath.Join(logDir, "bootstrap.log")
 
-	if _, err := os.Stat(readyStamp); err != nil || !fileExists(py) {
+	expected, stampErr := runtimeStamp(rootDir)
+	if stampErr != nil {
+		return fmt.Errorf("安装文件不完整: %w", stampErr)
+	}
+	saved, _ := os.ReadFile(readyStamp)
+	if strings.TrimSpace(string(saved)) != expected || !fileExists(py) {
 		bootstrap := filepath.Join(rootDir, "runtime", "bootstrap.ps1")
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bootstrap)
 		cmd.Dir = rootDir
@@ -356,6 +424,9 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			}
 			return fmt.Errorf("first-launch runtime setup failed: %w (check %s)", runErr, bootstrapLogPath)
 		}
+		if err := os.WriteFile(readyStamp, []byte(expected), 0600); err != nil {
+			return err
+		}
 	}
 
 	// Prefer python.exe launched with CREATE_NO_WINDOW (zero console flash AND valid log streams;
@@ -370,7 +441,9 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 		target = "android"
 	}
 
-	activePort, alreadyRunning, portErr := SelectRuntimePort(port)
+	activePort, alreadyRunning, portErr := selectPort(port, func(p int) bool {
+		return !phoneMode && ownsService(logDir, p)
+	})
 	if portErr != nil {
 		return portErr
 	}
@@ -382,6 +455,7 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	// shutdown_owned checks the recorded ID against the live server again.
 	idFile := filepath.Join(logDir, fmt.Sprintf("backend-%d.id", activePort))
 	var launchID string
+	var started *exec.Cmd
 
 	if !alreadyRunning {
 		var nonce [16]byte
@@ -406,7 +480,7 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			if lf != nil {
 				_ = lf.Close()
 			}
-			return fmt.Errorf("failed to start MiniSkydive brain: %w", err)
+			return fmt.Errorf("failed to start Windive brain: %w", err)
 		}
 		if lf != nil {
 			_ = lf.Close()
@@ -423,13 +497,14 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			time.Sleep(80 * time.Millisecond)
 			tail := ReadLogTail(brainLogPath, 900)
 			if tail != "" {
-				return fmt.Errorf("MiniSkydive local runtime failed on 127.0.0.1:%d (%v).\n\nRecent brain.log:\n%s", activePort, readyErr, tail)
+				return fmt.Errorf("Windive local runtime failed on 127.0.0.1:%d (%v).\n\nRecent brain.log:\n%s", activePort, readyErr, tail)
 			}
 			if bootTail := ReadLogTail(bootstrapLogPath, 600); bootTail != "" {
-				return fmt.Errorf("MiniSkydive local runtime failed on 127.0.0.1:%d (%v).\n\nRecent bootstrap.log:\n%s", activePort, readyErr, bootTail)
+				return fmt.Errorf("Windive local runtime failed on 127.0.0.1:%d (%v).\n\nRecent bootstrap.log:\n%s", activePort, readyErr, bootTail)
 			}
-			return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d (%v; check %s)", activePort, readyErr, brainLogPath)
+			return fmt.Errorf("Windive local runtime did not become ready on 127.0.0.1:%d (%v; check %s)", activePort, readyErr, brainLogPath)
 		}
+		started = brainCmd
 		if !phoneMode {
 			_ = os.WriteFile(idFile, []byte(launchID), 0600)
 			ownsBackend = true
@@ -455,6 +530,20 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	clientCmd := exec.Command(pythonBin, args...)
 	clientCmd.Dir = rootDir
 	clientCmd.Env = pyEnv
+	readyPath := ""
+	if os.Getenv("WINDIVE_VERIFY_START") == "1" && !phoneMode {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			if started != nil {
+				TerminateProcessTree(started)
+			}
+			return err
+		}
+		id := hex.EncodeToString(nonce[:])
+		readyPath = filepath.Join(logDir, "client-ready-"+id)
+		clientCmd.Env = append(pyEnv, "WINDIVE_READY_ID="+id)
+		defer os.Remove(readyPath)
+	}
 	var cf *os.File
 	if f, err := os.OpenFile(filepath.Join(logDir, "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		cf = f
@@ -466,7 +555,45 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 	if cf != nil {
 		_ = cf.Close()
 	}
+	if err == nil && readyPath != "" {
+		// A running interpreter alone doesn't prove that the UI and the
+		// packaged backend negotiated a working session.
+		exited := make(chan error, 1)
+		go func() { exited <- clientCmd.Wait() }()
+		err = waitClient(readyPath, exited, 45*time.Second)
+		if errors.Is(err, errClientTimeout) {
+			TerminateProcessTree(clientCmd)
+			select {
+			case <-exited:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+	if err != nil && started != nil {
+		TerminateProcessTree(started)
+	}
 	return err
+}
+
+var errClientTimeout = errors.New("新版客户端未连接到后台，请检查 runs/client.log")
+
+func waitClient(path string, exited <-chan error, limit time.Duration) error {
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-exited:
+			return errors.New("新版客户端启动后立即退出，请检查 runs/client.log")
+		case <-deadline.C:
+			return errClientTimeout
+		case <-ticker.C:
+			if fileExists(path) {
+				return nil
+			}
+		}
+	}
 }
 
 func fileExists(p string) bool {

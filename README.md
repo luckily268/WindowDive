@@ -1,16 +1,16 @@
-# MiniSkydive for Windows
+# Windive for Windows
 
 **“你好，奶龙，打开记事本。”**
 
-MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
+Windive 是一款支持中文语音和文字输入的 Windows 桌面助手。打开应用、调节音量等常用指令可以在本机执行。配置视觉模型后，你还可以让它看着当前窗口，完成需要多步操作的任务。
 
-[**下载安装版**](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) · [下载 ZIP 版](https://github.com/luckily268/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip) · [版本说明](https://github.com/luckily268/MiniSkydive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
+[**下载安装版、ZIP 和查看版本说明**](https://github.com/luckily268/WindowDive/releases/latest) · [Windows 使用指南](docs/windows.zh-CN.md)
 
 ![悬浮球展开语音条，点击声波收回](docs/WIN-001-wave.gif)
 
 ## 第一次使用
 
-适用于 **Windows 10 / 11 x64**。安装版运行下载的 `Setup.exe` 即可。ZIP 版请完整解压到可写目录，再双击 `MiniSkydive.exe`。两个版本都包含 SenseVoice 语音识别模型和 Silero 语音检测模型，首次启动需要联网安装 Python 和依赖。
+适用于 **Windows 10 / 11 x64**。安装版运行下载的 `Setup.exe` 即可。ZIP 版请完整解压到可写目录，再双击 `Windive.exe`。两个版本都包含 SenseVoice 语音识别模型和 Silero 语音检测模型，首次启动需要联网安装 Python 和依赖。
 
 1. **试一条文字指令。** 右键点击悬浮球，在「对话」里输入「打开计算器」，按 Enter。看到「本地执行」就说明指令已交给 Windows。这一步无需 API Key。
 2. **唤醒语音条。** 默认启用本地唤醒。悬浮球亮绿点时，麦克风正在本地待机。说「你好，奶龙」或左键点球，看到声波后就能连续说「打开记事本」「打开计算器」。也可以直接说「你好，奶龙，打开记事本」。
@@ -48,6 +48,7 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 访问网站 | 打开 GitHub、打开百度、打开 B 站 |
 | 调节音量 | 调高音量、调低音量、切换静音 |
 | 控制播放 | 上一首、下一首、切换播放暂停 |
+| 翻页和常用网站 | 向下翻一页、向上翻页、打开抖音网页版 |
 
 本地执行器只匹配[预设的单条指令](src/skydive_agent/actions/local_windows.py)。例如，「打开记事本」在本机执行，「打开记事本，写一份周会提纲」会交给模型处理。打开应用前需先安装对应程序，访问网站仍需网络。
 
@@ -56,8 +57,8 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 - 小黑猫头顶显示深色半透明字幕。同一任务的回复逐步填入同一框，最多保留三条。回答完成 30 秒后渐隐，完整内容可在面板历史中回看。
 - 右键猫咪打开「任务」，可查看当前步骤并输入「补充要求」。例如先说「对比五款笔记本并整理成表格」，中途再说「预算改到 6000 元，优先轻薄本」。新条件优先，已取得的结果交给模型重新核对。当前源码默认自动选择推理档位。点「暂存」可保存任务，重启后需点击确认或说「恢复任务一」。未完成任务保留 7 天。说「排队，打开记事本」可追加新任务。详见[任务指南](docs/windows.zh-CN.md)。
 - 本机 Windows 控制模式下，多步骤指令会触发规划。也可用「规划」开头显式触发。规划会额外请求已配置的模型。实时语音协议不支持该规划流程。
-- 规划器可以组合已启用的 MCP 技能，工具说明和执行结果可能传给当前模型。第三方调用、摄像头等需单次授权。核对任务页详情后点击确认，或在语音条开启时说「授权」和三位数字。说「拒绝」或 60 秒未确认将停止。授权码仅用于确认当前请求，不具备声纹验证能力。剪贴板写回和多点点击另有最终确认。
-- Windows 通知区域图标可打开对话、查看任务、检查更新和退出。安装版可在「设置 → 应用 → 已安装的应用」卸载，先从托盘退出。卸载保留配置、用户技能和历史文件。
+- 规划器可以组合已启用的 MCP 技能，工具说明和执行结果可能传给当前模型。自动模式可直接执行受信任的网页只读查询和用户明确指定的工作簿核验。涉及摄像头、第三方调用、覆盖剪贴板等操作时，核对独立红色气泡中的详情后点击确认，或在语音条开启时说「授权」和三位数字。说「拒绝」或 60 秒未确认将停止。授权码仅用于确认当前请求，不具备声纹验证能力。剪贴板写回和多点点击另有最终确认。
+- Windows 通知区域图标可打开对话、查看任务、检查更新和退出。安装版可在「设置 → 应用 → 已安装的应用」卸载，卸载程序会请求空闲客户端退出。卸载保留配置、用户技能和历史文件。
 
 ## Windows MCP 技能
 
@@ -104,7 +105,11 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 
 ## 更新与排查
 
-当前源码的安装版启动后每 30 分钟检查一次新版本，可在「设置 → 通用」关闭。也可从托盘手动检查。点击「下载并重启」后自动校验，等任务完成再退出、原地更新并重启。需从拥有本机后台的非管理员实例操作，其他连接未退出时将提示重试。源码版不会自动覆盖工作区。已发布的 v0.3.4 仍需手动点击安装。
+Windive 沿用旧版 MiniSkydive 的本机数据目录。已有安装会在原位置升级，新安装默认位于 `%LOCALAPPDATA%\Programs\Windive`。发布时保留一份旧文件名的相同安装包，供旧客户端自动更新使用。
+
+自动模式下，独立问答（例如「你好」「什么是 Excel」）只发送当前问题和简短回复指令。等待模型期间每 5 秒更新一次耗时。默认配置下，关闭推理的快速请求最多等待 25 秒收到首段正文，输出后连续 30 秒没有新正文会停止。超时不会自动重发已执行的操作。
+
+当前源码的安装版启动后每 30 分钟检查一次新版本，可在「设置 → 通用」关闭。也可从托盘手动检查。点击「下载并重启」后自动校验、预解压，再等任务完成后退出、原地更新并重启。新版启动检查失败时尝试回滚。需从拥有本机后台的非管理员实例操作，其他连接未退出时将提示重试。源码版不会自动覆盖工作区。已发布的 v0.3.4 仍需手动点击安装。
 
 使用 v0.3.1 或更早版本的用户需要先手动升级一次。退出旧版后运行上方安装程序，使用默认安装目录即可覆盖安装。ZIP 用户请将新版 ZIP 完整解压到原目录，保留自己修改过的 `config.toml`。
 
@@ -113,17 +118,17 @@ MiniSkydive 是一款支持中文语音和文字输入的 Windows 桌面助手�
 | 说话没有响应 | 确认 Windows 已允许访问麦克风。若悬浮球没有绿点，先点球展开语音条，再直接说「打开计算器」。 |
 | 本地指令可用，复杂任务返回 HTTP 401 | 在「设置 → 模型」核对接口地址和对应的 API 密钥。 |
 | 首次启动没有出现悬浮球 | 确认网络可用，查看安装目录下的 `runs/bootstrap.log`、`runs/brain.log` 和 `runs/client.log`。 |
-| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/MiniSkydive/releases) 下载。 |
+| 无法连接更新服务 | 直接打开 [GitHub Releases](https://github.com/luckily268/WindowDive/releases) 下载。 |
 
-[v0.3.4](https://github.com/luckily268/MiniSkydive/releases/tag/v0.3.4) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/MiniSkydive/releases/download/v0.3.4/SHA256SUMS.txt)。
+[v0.3.4](https://github.com/luckily268/WindowDive/releases/tag/v0.3.4) 的安装程序尚未进行代码签名。可用 PowerShell 的 `Get-FileHash` 核对下载文件与[同版本的 SHA-256 校验值](https://github.com/luckily268/WindowDive/releases/download/v0.3.4/SHA256SUMS.txt)。
 
 ## 从源码开发
 
 准备 Git 和带 Tkinter 的 Python 3.11 或更高版本。在 PowerShell 中运行以下命令。如果已用 VS Code 打开仓库，直接从第三行开始。
 
 ```powershell
-git clone https://github.com/luckily268/MiniSkydive.git
-cd MiniSkydive
+git clone https://github.com/luckily268/WindowDive.git
+cd WindowDive
 .\windows\install_windows.bat
 .\windows\preview.bat
 ```

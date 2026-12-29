@@ -1,4 +1,4 @@
-# Optional dependency. Use the runtime that launches MiniSkydive.
+# Optional dependency. Use the runtime that launches Windive.
 param([string]$Python = "$PSScriptRoot/../.venv/Scripts/python.exe")
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true

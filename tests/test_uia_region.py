@@ -41,6 +41,8 @@ def test_stale_and_oversized_trees():
 
 def test_skip_only_own_panel():
     assert tab_target.is_companion("liquidpanel.exe", "MiniSkydive Liquid")
+    assert tab_target.is_companion("liquidpanel.exe", "Windive Liquid")
+    assert tab_target.is_companion("python.exe", "Windive · 单次授权")
     assert not tab_target.is_companion("chrome.exe", "MiniSkydive Liquid")
     assert not tab_target.is_companion("notepad.exe", "MiniSkydive")
 

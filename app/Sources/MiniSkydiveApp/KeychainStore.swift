@@ -5,7 +5,7 @@ import MiniSkydiveKit
 ///
 /// Uses `~/Library/Application Support/Skydive-Agent/credentials.json` instead of the legacy
 /// macOS Login Keychain ACL so ad-hoc / open-source builds never trigger repeated
-/// "MiniSkydive wants to access your keychain" password dialogs across updates.
+/// "Windive wants to access your keychain" password dialogs across updates.
 enum KeychainStore {
     private static let lock = NSLock()
 
@@ -62,7 +62,7 @@ enum KeychainStore {
             try data.write(to: storeURL, options: [.atomic])
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
         } catch {
-            NSLog("MiniSkydive: Failed to persist credentials: %@", error.localizedDescription)
+            NSLog("Windive: Failed to persist credentials: %@", error.localizedDescription)
         }
     }
 }

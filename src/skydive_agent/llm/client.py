@@ -259,6 +259,26 @@ class UnifiedDualModeLLM:
         return payload
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        # httpx read timeouts reset on every byte, including SSE keep-alives.
+        # Bound each wait for useful text without cancelling a slow consumer.
+        budget = self.cfg.timeout_s
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 3 * budget
+        first = min(budget, 25.0) if getattr(self, "task_effort", None) == "off" else budget
+        stream = self._action_content(messages)
+        wait = first
+        try:
+            while True:
+                async with asyncio.timeout_at(min(end, loop.time() + wait)):
+                    chunk = await anext(stream, None)
+                if chunk is None:
+                    break
+                yield chunk
+                wait = min(budget, 30.0)
+        finally:
+            await stream.aclose()
+
+    async def _action_content(self, messages):
         self.last_usage = {}
         self.last_ttft_ms = None
         await self._ensure_dedup_probe()
@@ -339,6 +359,10 @@ class UnifiedDualModeLLM:
 
     @timed("reasoning_model")
     async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, extraction=False, brief=False) -> LLMCallResult:
+        async with asyncio.timeout(2 * self.cfg.timeout_s):
+            return await self._reflect(messages, extraction=extraction, brief=brief)
+
+    async def _reflect(self, messages, *, extraction, brief):
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -379,7 +403,7 @@ class UnifiedDualModeLLM:
         assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
-            raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
+            raise FastActionHTTPError(resp.status_code)
         data = resp.json()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage

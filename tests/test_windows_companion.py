@@ -569,8 +569,16 @@ def test_task_panel_permission_and_subtitle_surface(tk_host, monkeypatch):
         view.entry.insert(0, "预算 6000")
         view.submit()
         assert received[-1] == ("task.amend", {"task_id":"t", "text":"预算 6000"})
+        view.layout("对话")
+        view.receive("task.plan", dict(data, code="214", permission="上一次请求"))
+        root.update()
+        previous = view.permission_bubble
+        assert previous.win.winfo_ismapped() and view.tab == "对话"
         view.receive("task.plan", dict(data, code="321", permission="本次授权"))
-        view.reply_permission(True)
+        previous.answer(True)
+        assert received[-1][0] == "task.amend"
+        view.permission_bubble.answer(True)
+        assert view.permission_bubble is None
         assert received[-1] == ("task.permission", {"task_id":"t", "text":"授权321"})
         bubbles = Bubbles(root, 1)
         bubbles.update("say", "轻量测试 123", 0)

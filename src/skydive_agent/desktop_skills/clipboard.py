@@ -1,6 +1,7 @@
 """Operate on plain text only. Clipboard contents never become the MCP response."""
 import csv
 import io
+import os
 import json
 import re
 import tkinter as tk
@@ -46,6 +47,14 @@ def transform(text, mode):
     raise InputError("支持整理、去重、合并、大写、小写、格式化 JSON、压缩 JSON 和 Markdown 表格。")
 
 
+def sequence():
+    import ctypes
+    if os.name != "nt":
+        return ""
+    serial = ctypes.windll.user32.GetClipboardSequenceNumber()
+    return str(serial) if serial else ""
+
+
 def clipboard(query):
     root = tk.Tk()
     root.withdraw()
@@ -60,11 +69,12 @@ def clipboard(query):
         result = transform(original, query)
         if not result or result == original:
             return "无需修改，已保留原文。"
-        if not messagebox.askyesno("剪贴板助手",
+        approved = os.environ.get("WINDIVE_CLIPBOARD_SEQUENCE")
+        if not approved and not messagebox.askyesno("剪贴板助手",
                 f"{query or '整理'} · {len(original)} → {len(result)} 字符\n"
                 "将替换为纯文本，原有富文本、图片等格式会丢失。确定继续吗？", parent=root, default="no"):
             return "已取消，剪贴板未修改。"
-        if root.clipboard_get() != original:
+        if (approved and sequence() != approved) or root.clipboard_get() != original:
             return "剪贴板在确认时已改变，未覆盖新内容。"
         root.clipboard_clear()
         try:

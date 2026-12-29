@@ -471,10 +471,10 @@
      detail.append(btn('打开网页控制台',()=>post('console'),'row'))
      if(current.restart)detail.append(btn('以管理员身份重启',()=>post('restart'),'row'))
    }
-   detail.append(btn(current.preview?'退出预览':'退出 MiniSkydive',()=>confirmAction('确认退出','将关闭本次客户端。',()=>post('exit')),'row warn'))
+   detail.append(btn(current.preview?'退出预览':'退出 Windive',()=>confirmAction('确认退出','将关闭本次客户端。',()=>post('exit')),'row warn'))
  }
  screens[8]=()=>{
-   detail.append(el('h2','','MiniSkydive'),el('p','',current.preview?'Windows 离线预览':current.version||'本地开发版'))
+   detail.append(el('h2','','Windive'),el('p','',current.preview?'Windows 离线预览':current.version||'本地开发版'))
    if(!current.preview)detail.append(btn('GitHub 项目主页',()=>post('repository'),'row'))
    updateControls()
  }

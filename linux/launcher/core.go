@@ -119,7 +119,7 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			if lf != nil {
 				_ = lf.Close()
 			}
-			return fmt.Errorf("failed to start MiniSkydive brain: %w", err)
+			return fmt.Errorf("failed to start Windive brain: %w", err)
 		}
 		if lf != nil {
 			_ = lf.Close()
@@ -130,9 +130,9 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 			}
 			tail := ReadLogTail(brainLogPath, 600)
 			if tail != "" {
-				return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d within 30s.\n\nRecent brain.log:\n%s", port, tail)
+				return fmt.Errorf("Windive local runtime did not become ready on 127.0.0.1:%d within 30s.\n\nRecent brain.log:\n%s", port, tail)
 			}
-			return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d within 30s (check %s)", port, brainLogPath)
+			return fmt.Errorf("Windive local runtime did not become ready on 127.0.0.1:%d within 30s (check %s)", port, brainLogPath)
 		}
 		ownsBackend = true
 	}

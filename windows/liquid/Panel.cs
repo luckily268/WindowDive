@@ -30,7 +30,7 @@ sealed class PanelHost : Form {
 
     PanelHost(Point point) {
         anchor = point;
-        Text = "MiniSkydive Liquid";
+        Text = "Windive Liquid";
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         ShowInTaskbar = false;
@@ -75,9 +75,17 @@ sealed class PanelHost : Form {
         // Only explicit opens should change z-order. Never surface a parked or warming WebView.
         if (!requested || !Visible || exiting) return;
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(Handle);
         view.Focus();
+        PinPanel();
+        // WebView2 can finish its initial activation after Show() and drop
+        // WS_EX_TOPMOST. Reassert once after that message batch, never on hide.
+        BeginInvoke((Action)PinPanel);
+    }
+
+    void PinPanel() {
+        if (!requested || !Visible || exiting) return;
+        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     }
 
     protected override async void OnShown(EventArgs args) {
