@@ -14,6 +14,11 @@ class TaskTiming:
         self.routes = [route]
         self.replans = 0
         self.first_action_ms = None
+        self.first_response_ms = None
+        self.recovery_started = None
+        self.recoveries = 0
+        self.recovery_ms = []
+        self.delivery = {}
         self.phases = {}
         self.level = None
         self.review = None
@@ -33,16 +38,42 @@ class TaskTiming:
 
     def report(self):
         return dict(elapsed_ms=round((perf_counter() - self.started) * 1000, 1),
-                    first_action_ms=self.first_action_ms, routes=list(self.routes),
+                    first_action_ms=self.first_action_ms, first_response_ms=self.first_response_ms,
+                    routes=list(self.routes), delivery=dict(self.delivery),
+                    recovery_attempts=self.recoveries, recovery_ms=list(self.recovery_ms),
                     level=self.level, review=self.review, efforts=dict(self.efforts), replans=self.replans,
                     phases={k: dict(count=n, ms=round(t * 1000, 1)) for k, (n, t) in self.phases.items()})
 
 
+def responded():
+    """First answer or successful action result, including streaming text."""
+    trace = _current.get()
+    if trace and trace.first_response_ms is None:
+        trace.first_response_ms = round((perf_counter() - trace.started) * 1000, 1)
+
+
+def delivery_result(passed, receipt):
+    trace = _current.get()
+    if trace:
+        trace.delivery = dict(attempts=trace.delivery.get("attempts", 0) + 1,
+                              passed=passed, receipt=receipt)
+
+
 def route(name):
     trace = _current.get()
-    if trace and name == "replan":
+    if not trace:
+        return
+    if name == "replan":
         trace.replans += 1
-    if trace and trace.routes[-1] != name and len(trace.routes) < 16:
+    # Count attempts independently of the bounded route display. Esc and Back
+    # during the same detour belong to one recovery.
+    elif name == "detour" and trace.recovery_started is None:
+        trace.recovery_started = perf_counter()
+        trace.recoveries += 1
+    elif name == "restored" and trace.recovery_started is not None:
+        trace.recovery_ms.append(round((perf_counter() - trace.recovery_started) * 1000, 1))
+        trace.recovery_started = None
+    if trace.routes[-1] != name and len(trace.routes) < 16:
         trace.routes.append(name)
 
 

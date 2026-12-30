@@ -131,13 +131,23 @@
      milestones:'里程碑规划',replan:'重新规划',idle_review:'空闲核验',clarify:'等待补充',
      cancel:'取消',skill:'技能',attachment:'附件分析',delivery:'合并验收',short_edit:'连续编辑',
      single_scroll:'单次滚动',resume_direct:'继续执行',text_only:'仅回答',backtrack:'返回上个界面',
-     initial_navigation:'打开指定网页',edit_recheck:'重新确认输入目标',
+     initial_navigation:'打开指定网页',edit_recheck:'重新确认输入目标',verified_navigation:'核对控件',
+     detour:'发现偏航',restored:'恢复操作',back_after_esc:'再次返回',navigation_guard:'核对返回位置',
+     local_correction:'局部纠错',quick_check:'快速核验',parallel_retry:'重试超时项',progress_extension:'继续导航',
+     target_recheck:'重新定位目标',invalid_pointer:'拦截无效坐标',
      repeat_guard:'阻止重复操作',progress_guard:'核对进度',draft_guard:'保留草稿'}
    add(row(t.phases?.queue?'前台耗时（含排队）':'本轮前台耗时',el('span','mint',seconds(t.elapsed_ms))))
    const level={L0:'本地指令',L1:'简单操作',L2:'单目标多步',L3:'复杂任务'}[t.level]
    if(level)add(row(level,t.review==='always'?'严格核验':'按需核验'))
    add(el('small','',(t.routes||[]).map(k=>routes[k]||k).join(' → ')))
+   if(t.first_response_ms!=null)add(row('首次回复或操作反馈',seconds(t.first_response_ms)))
    if(t.first_action_ms!=null)add(row('首个操作等待',seconds(t.first_action_ms)))
+   if(t.delivery?.attempts)add(row('交付核验 · '+t.delivery.attempts+' 次',t.delivery.passed?'通过':'未通过'))
+   if(t.recovery_attempts){
+     const times=t.recovery_ms||[]
+     add(row('偏航后恢复操作',times.length+' / '+t.recovery_attempts+' 次'))
+     if(times.length)add(row('恢复用时',times.map(seconds).join('、')))
+   }
    const phases={queue:'排队等待',asr:'语音识别（另计）',routing:'任务分流',setup:'准备上下文',recall:'记忆检索',
      interpret:'需求理解',planner_model:'规划模型',action_model:'执行模型',observe:'画面变化',
      refresh:'等待新画面',parallel_checks:'并行核验',verification:'文件检查',

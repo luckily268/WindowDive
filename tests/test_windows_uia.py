@@ -57,6 +57,25 @@ def test_short_edit_probes_only_the_bound_control(monkeypatch, mode):
         target.GetValuePattern.assert_not_called()
 
 
+@pytest.mark.parametrize("role,name,ok", [("ListItem", "小陈", True), ("TreeItem", "小陈", True),
+                                           ("ListItem", "小陈同事", False), ("Button", "小陈", False)])
+def test_selection_requires_exact_target(monkeypatch, role, name, ok):
+    from contextlib import nullcontext
+    from skydive_agent.actions import windows_executor
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.context import layers
+    from skydive_agent.types import ScreenFrame
+    target = node(role=role, name=name, GetTopLevelControl=lambda: NS(NativeWindowHandle=42),
+                  GetSelectionItemPattern=lambda: object())
+    monkeypatch.setitem(sys.modules, "uiautomation", NS(UIAutomationInitializerInThread=nullcontext,
+                                                       ControlFromPoint=lambda x, y: target))
+    monkeypatch.setattr(layers, "edit_focus", lambda **kw: (42, 10))
+    monkeypatch.setattr(windows_executor, "get_windows_primary_bounds", lambda: (0, 0, 100, 100))
+    probe = layers.inspect_edit(parse_action_line("click 10 10"), ScreenFrame(b"", 100, 100),
+                                "pixel", after=False, selection="小陈")
+    assert bool(probe) == ok
+
+
 def test_scan_and_consent():
     private = node(name="secret", IsPassword=True, GetChildren=Mock(side_effect=AssertionError))
     root = node(private, node(name="hide", IsOffscreen=True), node(), role="Window")

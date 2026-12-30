@@ -86,6 +86,31 @@ def test_progress_claim_alone_cannot_survive_a_revision():
     assert graph.state()["ready"] == [1, 2]
 
 
+@pytest.mark.parametrize("layout", [(DEPS, INPUTS), (None, None)])
+def test_progress_can_retract_unverified_steps(layout):
+    plan = Plan("查酒店并导出报价")
+    plan.contract = contract()
+    plan._set_steps(STEPS, DEPS, INPUTS, completed=4)
+    plan._set_steps(STEPS, *layout, completed=1)
+    assert plan.completed == 1
+    assert plan.graph.state()["done"] == [1]
+    assert plan.graph.state()["ready"] == [2, 3]
+    plan._set_steps(STEPS, *layout, completed=0)
+    assert plan.completed == 0
+    assert plan.graph.state()["ready"] == [1, 2]
+
+
+def test_retracted_progress_preserves_only_validated_independent_work():
+    graph = Milestones()
+    graph.replace(STEPS, REQUIREMENTS, DEPS, INPUTS)
+    graph.record(["", "评分结果", "", "", ""])
+    graph.replace(STEPS, REQUIREMENTS, completed=4)
+    graph.replace(STEPS, REQUIREMENTS, DEPS, INPUTS, completed=0)
+    assert graph.state()["done"] == [2]
+    assert graph.state()["ready"] == [1]
+    assert graph.reviewed() == ["", "评分结果", "", "", ""]
+
+
 def test_receipt_recheck_propagates_to_dependent_observations():
     graph = Milestones()
     steps = ["导出数据", "计算总数", "生成报告"]

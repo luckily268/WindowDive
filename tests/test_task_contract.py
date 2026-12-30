@@ -45,7 +45,21 @@ def test_empty_acceptance_only_valid_on_cancel():
     for revision in ("proceed", "clarify"):
         with pytest.raises(ValueError):
             validate(dict(value, revision=revision), None, [])
+        with pytest.raises(ValueError):
+            validate(dict(value, acceptance=["   "], revision=revision), None, [])
     assert validate(dict(value, revision="cancel"), None, [])["revision"] == "cancel"
+
+
+def test_fused_cancellation_cannot_trigger_a_second_interpretation(tmp_path, monkeypatch):
+    rt = setup_runtime(monkeypatch, tmp_path, [
+        response(visible=False, revision="cancel", acceptance=[], artifact=None, steps=[]),
+        response(visible=False, acceptance=["执行旧指令"], artifact=None, steps=["执行旧指令"]),
+    ], tools=())
+    type(rt.llm).initial_task = UnifiedDualModeLLM.initial_task
+    plan = Plan("比较两个报价，算了取消吧")
+    asyncio.run(plan.advance(rt))
+    assert plan.denied and not plan.steps and plan.status == "已取消"
+    rt.llm.reflect_low_thinking.assert_awaited_once()
 
 
 def test_first_plan_fuses_only_user_input(monkeypatch, tmp_path):
@@ -301,6 +315,34 @@ def test_quality_checks(names, reasons, links, expected):
         assert expected in issue
     else:
         assert not issue
+
+
+@pytest.mark.parametrize("report", [{}, {"数据行": True}, {"数据行": 0}, {"数据行": 1, "理由完整": "false"}])
+def test_incomplete_workbook_receipt_cannot_confirm_delivery(report):
+    criteria = artifact(rows=0, budget="", pictures=False, desktop=False, sources=False, distinct=False)
+    assert check.verify(criteria, {"A.xlsx": dict(report, 通过=True)}, [])
+
+
+@pytest.mark.parametrize("order", ["AB", "BA"])
+def test_each_matching_delivery_must_pass_in_both_orders(order):
+    plan = Plan("两份工作簿，各一行，逐行填写理由")
+    plan.verifier = check
+    plan.criteria = artifact(rows=1, budget="", pictures=False, desktop=False, sources=False)
+    for name in order:
+        book = Workbook()
+        book.active.append(["名称", "理由"])
+        book.active.append([name, None if name == "A" else "适用"])
+        data = BytesIO()
+        book.save(data)
+        report = check.audit(data.getvalue(), 1)
+        assert report["通过"]
+        plan.record_check(name + ".xlsx|1", json.dumps(report))
+    issue = plan.failed_check()
+    assert "A.xlsx" in issue and "理由" in issue
+    # A named output must not impose its additional requirements on an input file.
+    assert not check.verify(dict(plan.criteria, filename="B.xlsx"), plan.checks, [])
+    plan.record_check("A.xlsx|1", json.dumps(dict(plan.checks["A.xlsx|1"], 理由完整=True)))
+    assert not plan.failed_check()
 
 
 def test_original_false_positive():

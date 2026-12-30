@@ -61,6 +61,10 @@ class DualModeLLM(Protocol):
     async def aclose(self) -> None: ...
 
 
+class FastActionTruncatedError(RuntimeError):
+    """The provider explicitly stopped on its output limit."""
+
+
 class FastActionHTTPError(RuntimeError):
     """Expose the status separately so diagnostics never need to log the response body."""
 
@@ -138,11 +142,18 @@ class UnifiedDualModeLLM:
         # The same dialect also covers local vLLM and third-party proxies.
         return urlsplit(self.cfg.base_url).hostname == "api.deepseek.com"
 
-    async def _ensure_dedup_probe(self) -> bool:
-        if self._is_deepseek_api():
+    def _uses_proxy_extensions(self) -> bool:
+        # Only a custom deployment may advertise image dedup or vLLM's max_model_len.
+        return urlsplit(self.cfg.base_url).hostname not in ("api.openai.com", "api.deepseek.com")
+
+    async def _ensure_dedup_probe(self, messages) -> bool:
+        if not self._uses_proxy_extensions():
             return False
         if self._dedup_checked:
             return self._dedup_enabled
+        if not any(isinstance(part, dict) and part.get("type") == "image_url"
+                   for msg in messages if isinstance(msg.get("content"), list) for part in msg["content"]):
+            return False  # Leave detection open for the first visual turn.
         self._dedup_checked = True
         try:
             resp = await self._client.get(f"{self._base_root()}/_dedup_health", timeout=1.5)
@@ -281,7 +292,7 @@ class UnifiedDualModeLLM:
     async def _action_content(self, messages):
         self.last_usage = {}
         self.last_ttft_ms = None
-        await self._ensure_dedup_probe()
+        await self._ensure_dedup_probe(messages)
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
@@ -307,16 +318,20 @@ class UnifiedDualModeLLM:
                         raise FastActionHTTPError(resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
                     counted = False
+                    stopped = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
+                        if not data_str:
+                            continue
                         if data_str == "[DONE]":
                             break
                         try:
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
-                            continue
+                            # Dropping a delta could splice two pieces of an action.
+                            raise RuntimeError("Fast action LLM stream error") from None
                         if ev.get("error") is not None:
                             # Normal stream completion would flush a potentially truncated action.
                             raise RuntimeError("Fast action LLM stream error")
@@ -328,13 +343,26 @@ class UnifiedDualModeLLM:
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
+                        reason = choices[0].get("finish_reason")
+                        if reason == "length":
+                            raise FastActionTruncatedError("模型输出达到长度限制，请核对已执行的操作。")
+                        if reason is not None and reason != "stop":
+                            raise RuntimeError("模型输出未正常结束，请核对已执行的操作。")
                         delta = choices[0].get("delta") or {}
                         content = delta.get("content")
+                        if stopped and content:
+                            raise RuntimeError("Fast action LLM stream error")
+                        stopped |= reason == "stop"
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
                             yield content
+                    else:
+                        # Returning normally flushes the parser's unterminated line.
+                        # Accept either [DONE] or a successful provider finish marker.
+                        if not stopped:
+                            raise RuntimeError("模型输出未正常结束，请核对已执行的操作。")
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and attempt < 2 and self._activate_fallback(type(exc).__name__):
@@ -363,16 +391,16 @@ class UnifiedDualModeLLM:
             return await self._reflect(messages, extraction=extraction, brief=brief)
 
     async def _reflect(self, messages, *, extraction, brief):
-        await self._ensure_dedup_probe()
+        await self._ensure_dedup_probe(messages)
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
-        resp: httpx.Response | None = None
+        compact_retry = False
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            if brief:
+            if brief or compact_retry:
                 payload = self.build_fast_action_payload(wire_msgs, force_no_thinking=True)
                 payload.pop("stream_options", None)
-                payload.update(stream=False, max_tokens=min(self.cfg.reflect_max_tokens, 192),
+                payload.update(stream=False, max_tokens=min(self.cfg.reflect_max_tokens, 192) if brief else self.cfg.reflect_max_tokens,
                                response_format={"type": "json_object"})
             else:
                 payload = self.build_low_reflect_payload(wire_msgs)
@@ -397,45 +425,36 @@ class UnifiedDualModeLLM:
             if attempt < 2 and resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                 force_keys = None
                 continue
-            if resp.status_code < 400:
-                self._uploaded_img_keys.update(newly_sent)
+            if resp.status_code >= 400:
+                raise FastActionHTTPError(resp.status_code)
+            self._uploaded_img_keys.update(newly_sent)
+            try:
+                data = resp.json()
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                choice = (data.get("choices") or [{}])[0]
+                reason = choice.get("finish_reason")
+                msg = choice.get("message") or {}
+                content = (msg.get("content") or "").strip()
+                reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            except (ValueError, AttributeError, KeyError, TypeError) as exc:
+                raise RuntimeError("模型服务返回了无效的响应。") from exc
+            self.last_usage = usage
+            if self._is_deepseek_api() and usage:
+                record(sanitize_api_token(self.cfg.api_key()), usage)
+            if reason not in (None, "stop", "length") or msg.get("refusal"):
+                raise RuntimeError("模型未正常完成请求，请核对当前进度。")
+            if reason == "length" or (not content and reasoning and not extraction):
+                if brief:
+                    content = ""  # An idle verdict with missing evidence cannot confirm completion.
+                    break
+                if compact_retry or attempt == 2:
+                    raise FastActionTruncatedError("模型连续输出不完整，已停止本次请求。")
+                # Reuse the original user data and schema. A planner, tool argument
+                # or audit response must never be rewritten as a reflection verdict.
+                compact_retry = True
+                continue
             break
-        assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if resp.status_code >= 400:
-            raise FastActionHTTPError(resp.status_code)
-        data = resp.json()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        self.last_usage = usage
-        if self._is_deepseek_api() and usage:
-            record(sanitize_api_token(self.cfg.api_key()), usage)
-        choices = data.get("choices") or []
-        msg = choices[0].get("message") if choices else {}
-        content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
-        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
-        if not content and not extraction:
-            # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
-            rescue_msgs = list(wire_msgs) + [
-                {
-                    "role": "user",
-                    "content": (
-                        f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
-                        "Output ONLY the final valid JSON object with exact keys: "
-                        "task_completed, should_continue, next_action_plan."
-                    ),
-                }
-            ]
-            rescue_payload = self.build_fast_action_payload(rescue_msgs, force_no_thinking=True)
-            rescue_payload["stream"] = False
-            rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
-            rescue_payload["response_format"] = {"type": "json_object"}
-            r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
-            if r2.status_code < 400:
-                c2 = r2.json().get("choices") or []
-                m2 = c2[0].get("message") if c2 else {}
-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
             reasoning_content=reasoning,
@@ -452,7 +471,7 @@ class UnifiedDualModeLLM:
         """
         import asyncio
 
-        await self._ensure_dedup_probe()
+        await self._ensure_dedup_probe(messages)
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
             req_msgs.append({"role": "user", "content": "[PREFILL]"})
@@ -481,9 +500,7 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
-        # DeepSeek exposes context_window, not vLLM's max_model_len. Use the
-        # configured window without blocking the first action on an unused GET.
-        if self._is_deepseek_api():
+        if not self._uses_proxy_extensions():
             return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"

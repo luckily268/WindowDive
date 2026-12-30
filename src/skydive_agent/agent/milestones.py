@@ -41,12 +41,14 @@ class Milestones:
         size = len(steps)
         mapped = (_layout(dependencies, size, lambda index: index)
                   and _layout(inputs, size, lambda _: len(requirements), require_items=True))
+        # A new progress estimate supersedes the old one. Only independently
+        # reviewed observations can keep nodes complete beyond that prefix.
         # Don't discard a validated diagram if a later progress-only reply omits it.
         if (self.mapped and dependencies is None and inputs is None
                 and steps == [n.title for n in self.nodes]
                 and all(req in requirements for n in self.nodes for req in n.inputs)):
             for i, node in enumerate(self.nodes):
-                node.done = node.done or i < completed
+                node.done = i < completed or bool(node.observation)
             return
         labels = [n.title for n in self.nodes]
         old = {n.title: n for n in self.nodes if steps.count(n.title) == labels.count(n.title) == 1}
@@ -63,8 +65,8 @@ class Milestones:
             if (prior and mapped and self.mapped and prior.parents == node.parents
                     and prior.inputs == node.inputs and all(k in reusable for k in node.parents)):
                 reusable.add(node.id)
-                node.done, node.observation = prior.done, prior.observation
-            node.done = node.done or i < completed
+                node.observation = prior.observation
+            node.done = i < completed or bool(node.observation)
             nodes.append(node)
         self.nodes, self.mapped = nodes, mapped
 

@@ -27,6 +27,10 @@ class ScreenFrame:
     mime_type: str = "image/jpeg"
     saved_path: str | None = None
 
+    def coordinate_limits(self, space: str) -> tuple[int, int]:
+        """Inclusive endpoints used by the action protocol."""
+        return (1000, 1000) if space == "normalized" else (self.width - 1, self.height - 1)
+
     @property
     def ts_str(self) -> str:
         return format_ts(self.ts)

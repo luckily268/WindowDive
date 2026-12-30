@@ -63,6 +63,22 @@ def test_read_scope_is_host_decided(tmp_path, monkeypatch, tool, query, automati
             asyncio.run(plan.authorize(runtime, item, query))
 
 
+def test_excluded_workbook_cannot_be_auto_approved(tmp_path, monkeypatch):
+    from test_read_batch import setup_plan
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(i for i in skills.discover()[0] if i.folder.name == "workbook_check"))
+    item = skills.discover(enabled_only=True)[0][0]
+    plan, runtime = setup_plan(["A.xlsx", "C.xlsx"], "核验 A.xlsx，禁止读取 B.xlsx、C.xlsx")
+    assert plan.automatic_read(runtime, item, "A.xlsx")
+    assert not plan.automatic_read(runtime, item, "B.xlsx")
+    assert not plan.automatic_read(runtime, item, "C.xlsx")
+    run = AsyncMock()
+    monkeypatch.setattr(skills, "run_skill", run)
+    asyncio.run(plan.advance(runtime, allow_first_action=True))
+    assert plan.denied
+    run.assert_not_called()
+
+
 def test_desktop_confirmation_boundary():
     request = "给小李发送消息"
     assert not commit_risk(parse_action_line("click 2 3"), request, False)
@@ -71,6 +87,12 @@ def test_desktop_confirmation_boundary():
     assert not commit_risk(parse_action_line("press enter"), "搜索新闻", True)
     assert commit_risk(parse_action_line("hotkey ctrl+s"), "修改文档", True)
     assert commit_risk(parse_action_line("click 2 3"), "确认支付", False)
+    assert not commit_risk(parse_action_line("click 2 3"), "在搜索框输入“支付方式”", False)
+    assert commit_risk(parse_action_line("click 2 3"), "点击“支付”按钮", False)
+    assert commit_risk(parse_action_line("press enter"), "把草稿发出去", True)
+    assert commit_risk(parse_action_line("click 2 3"), "把草稿发出去", False)
+    assert commit_risk(parse_action_line("click 2 3"), "搜索工具，然后选择“付款”", False)
+    assert commit_risk(parse_action_line("click 2 3"), "把内容发到群里", True)
 
 
 @pytest.mark.parametrize("allowed,changed,expected", [(False, False, False), (True, True, False), (True, False, True)])
@@ -109,6 +131,45 @@ def test_exact_local_commands():
     assert match_windows_command("打开抖音网页版").args["text"] == "https://www.douyin.com"
     assert not match_windows_command("不要向下翻一页")
     assert not match_windows_command("向下翻一页，然后发消息")
+
+
+@pytest.mark.parametrize("status,code", [
+    (401, "model_auth"), (429, "rate_limit"), (503, "model_unavailable"),
+    ("timeout", "timeout"), ("invalid", "planning"),
+])
+def test_planning_failure_never_starts_unplanned_desktop_work(tmp_path, monkeypatch, status, code):
+    from test_adaptive_execution import Replay
+    from test_task_recovery import session
+    from skydive_agent.llm.client import FastActionHTTPError, LLMCallResult
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Replay(['click 1 2', 'done "ok"'])
+        model.initial_task = None
+        if status == "invalid":
+            model.reflect_low_thinking = AsyncMock(return_value=LLMCallResult("invalid"))
+        else:
+            error = TimeoutError() if status == "timeout" else FastActionHTTPError(status)
+            model.reflect_low_thinking = AsyncMock(side_effect=error)
+        app = await session(tmp_path, model)
+        app.emit = AsyncMock()
+        rt = app.runtime
+        try:
+            await app._start_task("对比两家报价并汇总差价", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert not rt.executor.executed and not model.prompts
+            assert model.reflect_low_thinking.await_count == (2 if status == "invalid" else 1)
+            if status == "invalid":
+                assert result["status"] == "paused"
+            else:
+                assert result["status"] == "error" and result["error"]
+                assert any(c.args == ("error",) and c.kwargs["code"] == code for c in app.emit.await_args_list)
+            assert app._active_task_id is None
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("status,code", [(200, ""), (401,"model_auth"), (402,"model_balance"),

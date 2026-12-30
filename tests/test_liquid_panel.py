@@ -361,7 +361,8 @@ def test_webview2_timing_in_history_only(tmp_path, monkeypatch, tk_host):
         if(data.history){
           $('dialog .row').click()
           const text=$('dialog').textContent
-          if(['本轮前台耗时','1.23 秒','420 ms','执行模型 · 2 次','直接执行 → 空闲核验']
+          if(['本轮前台耗时','1.23 秒','420 ms','执行模型 · 2 次','直接执行 → 空闲核验',
+              '首次回复或操作反馈','451 ms','偏航后恢复操作','1 / 2 次','恢复用时','352 ms']
             .every(label=>text.includes(label)))$('#fold').click()
         }
       })
@@ -373,6 +374,7 @@ def test_webview2_timing_in_history_only(tmp_path, monkeypatch, tk_host):
         v.chat.sound = False
         v.chat.begin("测试窗口", "1")
         timing = dict(elapsed_ms=1230, first_action_ms=420, routes=["direct", "idle_review"],
+                      first_response_ms=451, recovery_attempts=2, recovery_ms=[352],
                       phases={"action_model": {"ms": 840, "count": 2}})
         v.chat.receive("task.outcome", dict(task_id="1", outcome="executed", timing=timing))
         v.layout("对话")
