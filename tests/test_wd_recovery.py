@@ -1,6 +1,8 @@
 """Scripted desktop frames and responses only. No desktop control, HTTP or paid model."""
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -201,6 +203,33 @@ def test_second_source_same_milestone_then_stop_after_two_lookups(tmp_path, monk
             plan.graph.nodes[0].done = True
             assert not await resume()
             assert research.lookup.await_count == 2
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("advances", [True, False])
+def test_help_capture_retries_equal_windows_tick_but_never_accepts_old_frame(tmp_path, monkeypatch, advances):
+    async def run():
+        rt = desktop(tmp_path, monkeypatch, Script([]))
+        try:
+            tick = time.time()
+            monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: tick))
+            rt._latest_frame = ScreenFrame(b"before", 100, 100, 1, ts=tick)
+            rt._frame_seq = 1
+            rt._fresh_frame_provider = AsyncMock(side_effect=[
+                ScreenFrame(b"equal", 100, 100, 2, ts=tick),
+                ScreenFrame(b"retry", 100, 100, 2, ts=tick + (.016 if advances else 0)),
+            ])
+            verdict = ReflectionDecision(task_completed=False, should_continue=False,
+                                         next_action_plan="[recover:help] 功能位置")
+            result = await recovery.GoalRecovery().resume(rt, rt.plan, rt.plan.goal, verdict)
+            assert bool(result) is advances
+            if advances:
+                assert result[0].jpeg_bytes == b"retry"
+            assert rt._fresh_frame_provider.await_count == 2
+            assert research.lookup.await_count == 1
+            assert not rt.executor.executed
         finally:
             await rt.aclose()
     asyncio.run(run())

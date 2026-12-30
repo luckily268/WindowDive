@@ -1558,6 +1558,7 @@ class SkyDiveRuntime:
         discover_window = not (instant_clear or text_only or self._server_len_checked)
         if discover_window:
             self.warm_model()
+        expired_initial = False
         if instant_clear or text_only:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
@@ -1582,6 +1583,7 @@ class SkyDiveRuntime:
             if initial_frame is None:
                 initial_frame, _ = await self._capture_post_action_frame("initial", fresh_after=time.time() - .02)
             if initial_frame and time.time() - initial_frame.ts > 2:
+                expired_initial = True
                 initial_frame = None
         elif early_partial:
             # Reuse the fresh cached frame (< 3.0s old) for zero synchronous capture latency and 100% KV-cache hit!
@@ -1675,6 +1677,16 @@ class SkyDiveRuntime:
 
         try:
             reference_issue = ""
+            can_offer_direct = (plan is not None and automatic_gui and not policy.force_plan and not policy.archive
+                                and not offset and not instant_clear and source in ("voice", "text")
+                                and getattr(self.llm, "supports_action_routing", False))
+            # Saving the initial frame can consume the direct-action freshness
+            # budget. Refresh once before resolving any references or scanning MCPs.
+            if (can_offer_direct and self._fresh_frame_provider and not plan.recovery and not plan.updates
+                    and (expired_initial or (initial_frame is not None and time.time() - initial_frame.ts >= 1))):
+                refreshed, fresh = await self._capture_post_action_frame(
+                    "before_routing", fresh_after=time.time() - .02)
+                initial_frame = refreshed if fresh and refreshed and 0 <= time.time() - refreshed.ts < 1 else None
             if self._resolved_target() == "windows" and (plan or policy):
                 request = plan.updates[-1] if plan and plan.updates else goal
                 reference_issue = self.layers.desktop.resolve(
@@ -1694,10 +1706,7 @@ class SkyDiveRuntime:
                     stage = "capture"
                     await plan.show(self, "未能获取当前画面，请检查窗口后恢复")
                 else:
-                    offer = (automatic_gui and not policy.force_plan and not policy.archive and not offset and not instant_clear
-                             and source in ("voice", "text") and initial_frame is not None
-                             and 0 <= time.time() - initial_frame.ts < 1
-                             and getattr(self.llm, "supports_action_routing", False))
+                    offer = can_offer_direct and initial_frame is not None and 0 <= time.time() - initial_frame.ts < 1
                     self._effort(policy, planning=True)
                     choice = await self._await_model("规划", plan.advance(
                         self, "Resume: verify prior actions against the current screen."

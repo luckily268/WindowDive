@@ -109,11 +109,16 @@ class Fake:
         yield 'say "ok"\ndone "ok"\n'
 
 
-async def session(tmp_path, model, *, idle_review=False):
+async def session(tmp_path, model, *, idle_review=False, synthetic_navigation=False):
     cfg = AppConfig(vad=VADConfig(backend="energy"))
     cfg.context.runs_dir = str(tmp_path)
     cfg.agent.device_target = "windows"
     cfg.agent.auto_capture_screen = False
+    if synthetic_navigation:
+        # Scripted views change on capture. There is no live GUI animation or
+        # cross-session state to wait for in these navigation tests.
+        cfg.agent.post_action_settle_ms = 0
+        cfg.context.persistent_desktop_memory = False
     base = SkyDiveRuntime(cfg, llm=model, asr=MockASR(), executor=DryRunExecutor())
     ws = AsyncMock()
     ws.client, ws.headers = NS(host="127.0.0.1"), {}
@@ -1105,7 +1110,7 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
                 yield 'done "ok"\n'
 
     async def run():
-        s = await session(tmp_path, Navigate())
+        s = await session(tmp_path, Navigate(), synthetic_navigation=True)
         rt = s.runtime
         rt.defer_review = lambda *args: True
         async def capture(seq):
@@ -1161,8 +1166,11 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("tools", [(), ("browser_view", "workbook_check")])
-def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch, tools):
+@pytest.mark.parametrize("tools,archive_delay", [
+    ((), 0), (("browser_view", "workbook_check"), 0),
+    (("browser_view", "workbook_check"), 1.1), (("browser_view", "workbook_check"), 2.1),
+])
+def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch, tools, archive_delay):
     from skydive_agent import agent_skills, windows_skills
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     for item in windows_skills.discover()[0]:
@@ -1189,12 +1197,23 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
 
     async def run():
         model = Guided()
-        s = await session(tmp_path, model)
+        s = await session(tmp_path, model, synthetic_navigation=True)
         rt = s.runtime
         def unexpected_scan(**kwargs):
             raise AssertionError("direct execution should not scan MCP packages")
         monkeypatch.setattr(windows_skills, "discover", unexpected_scan)
         rt.defer_review = lambda *args: True
+        captures = []
+        if archive_delay:
+            # Model a delayed write after the on-demand capture passed the provider check.
+            from dataclasses import replace
+            store = rt._store_captured_frame
+            def store_frame(frame, label):
+                captures.append(label)
+                if label == "initial":
+                    frame = replace(frame, ts=frame.ts - archive_delay)
+                return store(frame, label)
+            monkeypatch.setattr(rt, "_store_captured_frame", store_frame)
         async def capture(seq):
             await asyncio.sleep(.01)
             return ScreenFrame(str(seq).encode(), 20, 20, seq)
@@ -1203,6 +1222,8 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
             await s._start_task("打开聊天应用然后选中第一个会话", source="text")
             result = await asyncio.wait_for(rt._active_task, 5)
             assert result["status"] == "completed", result.get("error")
+            if archive_delay:
+                assert captures[:2] == ["initial", "before_routing"]
             assert "HINT-chat" in model.prompts[0] and "HINT-other" not in model.prompts[0]
             assert "HINT-" not in model.prompts[1]
             assert not {"interpret", "planner_model"} & result["timing"]["phases"].keys()

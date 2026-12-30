@@ -153,9 +153,12 @@ class GoalRecovery:
             return None
         prior = runtime._latest_frame
         start = time.time() - .02
+        if prior:
+            # Pass the actual freshness boundary to the capture layer. It can
+            # re-pull once on an equal Windows tick without repeating the lookup.
+            start = max(start, prior.ts)
         frame, fresh = await runtime._capture_post_action_frame("recovery", fresh_after=start)
-        if (not current() or not fresh or not frame or frame.ts <= start
-                or (prior and (frame.seq <= prior.seq or frame.ts <= prior.ts))):
+        if not current() or not fresh or not frame or frame.ts <= start or (prior and frame.seq <= prior.seq):
             return None
         self.pending, self.reference = method, reference
         route("recover_" + method)
@@ -191,7 +194,8 @@ class GoalRecovery:
             goal, frame, category, label, x, y, width, height))
         if not verified:
             return None
-        fresh, valid = await runtime._capture_post_action_frame("recovery_target", fresh_after=time.time() - .02)
+        fresh, valid = await runtime._capture_post_action_frame(
+            "recovery_target", fresh_after=max(frame.ts, time.time() - .02))
         if not valid or not await asyncio.to_thread(same_approval_frame, frame, fresh):
             return None
         at = time.monotonic()
