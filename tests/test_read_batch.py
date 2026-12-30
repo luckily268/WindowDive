@@ -36,6 +36,19 @@ def setup_plan(queries, goal="对比 A.xlsx、B.xlsx、C.xlsx、D.xlsx", **other
     return plan, runtime
 
 
+@pytest.mark.parametrize("mode", ["standard", "deep", "auto", "autonomous"])
+def test_explicit_read_of_normal_workbook_needs_no_per_file_grant(checker, mode):
+    plan = Plan("核验月报.xlsx、机密月报.xlsx")
+    rt = NS(policy=TaskPolicy(mode, plan.goal, True))
+    assert plan.automatic_read(rt, checker, "月报.xlsx")
+    assert not plan.automatic_read(rt, checker, "机密月报.xlsx")
+    assert not plan.automatic_read(rt, checker, "其他.xlsx")
+    assert not plan.automatic_read(rt, replace(checker, enabled=False), "月报.xlsx")
+    assert not Plan("核验月报.xlsx，请保密").automatic_read(rt, checker, "月报.xlsx")
+    plan.supplement("这是机密文件，核验月报.xlsx")
+    assert not plan.automatic_read(rt, checker, "月报.xlsx")
+
+
 def test_bounded_ordered_checks(checker, monkeypatch):
     async def run():
         queries = ["A.xlsx", "B.xlsx|2", "C.xlsx", "D.xlsx"]

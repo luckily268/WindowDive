@@ -45,5 +45,30 @@ dialog{overscroll-behavior:contain}
 .attachments small{width:100%}
 .attachments button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #log .me{white-space:pre-wrap;overflow-wrap:anywhere}
+.activity{flex:none;display:grid;gap:6px;padding:10px 12px;border:1px solid #a4ffed33;border-radius:19px;
+ background:linear-gradient(115deg,#72f6db14,#10344238),#061f3033}
+.activity.consent{border-color:#ff9c9277;background:#84243744}
+.task-head{width:100%;padding:0;color:var(--mint);font-size:13px;text-align:left}
+.task-head span,.current-step{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-head span{flex:1}
+.task-head svg{width:14px;height:14px}
+.task-clock{font-variant-numeric:tabular-nums;color:var(--dim)}
+.activity progress{height:4px}
+.task-actions{display:flex;gap:6px;margin-top:2px}
+.task-actions .pill,#tasks .task-actions .pill{font-size:12px;flex:1;padding:6px 4px}
+.receipt-note{font-size:12px;color:#ffe0a6;padding:2px 6px;overflow-wrap:anywhere}
+.receipt-note:empty{display:none}
+#log .result{color:#ffceab}
+#log .stream:after{content:"";display:inline-block;width:2px;height:1em;background:var(--mint);
+ margin-left:4px;vertical-align:middle;border-radius:1px}
+#chat:has(.activity:not([hidden])) #log{margin-top:0;min-height:60px}
 .skill-item span{min-width:0;overflow-wrap:anywhere;white-space:normal}
 .skill-item>small{flex-shrink:0}
+.target-choices{display:grid;gap:5px;margin:4px 0 10px}
+.target-choice{width:100%;min-width:0;padding:9px 12px;text-align:left;justify-content:flex-start;
+ gap:10px;border:1px solid #91f9de30;background:#72f6db10;border-radius:15px;font-size:13px;line-height:1.5}
+.target-choice:hover,.target-choice:focus-visible{background:#72f6db25;border-color:#91f9de80}
+.target-choice b{font-variant-numeric:tabular-nums;color:var(--mint)}
+.target-choice span,.alias-item span,.alias-item small{min-width:0;white-space:normal;overflow-wrap:anywhere}
+.target-choices .pill{justify-self:start}
+.alias-item svg{flex:none}

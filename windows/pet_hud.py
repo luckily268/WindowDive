@@ -8,10 +8,10 @@ from PIL import Image, ImageDraw
 
 if __package__:
     from .light_art import ribbon_image
-    from .pet_bubbles import font, monitor_area
+    from .pet_bubbles import elapsed_label, font, monitor_area, task_progress
 else:
     from light_art import ribbon_image
-    from pet_bubbles import font, monitor_area
+    from pet_bubbles import elapsed_label, font, monitor_area, task_progress
 
 MINT = "#91EFDB"
 AMBER = "#FFD699"
@@ -238,15 +238,20 @@ class PetHUD:
                 return "已停止", INK, 0
             return "执行失败", RED, 0
         self.result = ""
+        clock = elapsed_label(now - v.chat.active.started)
         if plan.get("code"):
-            return "等待授权", RED, 0
+            return f"{clock}  {v.task_phase()}", RED, 0
         if v.task_paused or v.hearing:
-            return "等待补充" if v.hearing else "已暂停", AMBER, 0, "pause"
-        steps = plan.get("steps") or []
-        done = min(len(steps), max(0, plan.get("completed", 0)))
-        if done < len(steps):
-            return steps[done], INK, done/len(steps), "progress", f"{done+1}/{len(steps)}"
-        return (plan.get("status") or v.chat.phase or "思考中") + "."*(1+int(now*3)%3), INK, None
+            return clock + ("  等待补充" if v.hearing else "  已暂停"), AMBER, 0, "pause"
+        graph = task_progress(plan)
+        done, total = len(graph["done"]), graph["total"]
+        phase = v.task_phase()
+        if total:
+            caption = graph["step"] or phase
+            if phase and phase not in ("执行中", "思考中", caption):
+                caption = f"{phase} · {caption}"
+            return caption, INK, done/total, "progress", f"{done}/{total}  {clock}"
+        return f"{clock}  {phase or '思考中'}", INK, None
 
     @staticmethod
     @lru_cache(maxsize=12)

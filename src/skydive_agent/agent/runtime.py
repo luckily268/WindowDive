@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import suppress
+from copy import deepcopy
 import inspect
 import io
 import math
 import time
 from typing import Any, Awaitable, Callable
 
+import httpx
 from PIL import Image, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
@@ -30,7 +32,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.local_windows import LocalWindowsCommand, match_windows_command, tab_close_intent
+from ..actions.local_windows import LocalWindowsCommand, bind_dispatch, match_windows_command, tab_close_intent
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
@@ -38,16 +40,17 @@ from ..config import AppConfig
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.layers import edit_focus, inspect_edit
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, FastActionHTTPError, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, FastActionHTTPError, ModelOutputInterrupted, UnifiedDualModeLLM
 from ..timing import TaskTiming, measure, reasoning, route, timed
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .policy import can_review_at_idle, guarded_effect
-from .observation import draft_blocked, edit_shortcut, single_scroll, target_changed
+from .observation import commit_risk, draft_blocked, edit_shortcut, same_approval_frame, single_scroll, target_changed
 from .planner import desktop_guidance, execution_summary, visible_steps
 from .reflector import PostActionReflector, ReflectionReport
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+_WAIT_INTERVAL = 5.0
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -326,29 +329,81 @@ class SkyDiveRuntime:
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
-    async def _confirm_dispatch(self, cmd, goal, risk, frame):
+    async def _confirm_dispatch(self, cmd, goal, risk, frame, *, checks=None):
         from .planner import Plan
-        from .observation import target_changed
         focus = edit_focus()
         if not focus or frame is None:
             return False
         previous = self.plan
         gate = previous or Plan(goal)
+        revision = gate.goal, tuple(gate.updates)
+        arguments = deepcopy(cmd.args)
+        def latest_text():
+            if cmd.verb == "type":
+                return cmd.args["text"]
+            return next((r.command.args["text"] for r in reversed(getattr(self, "_revision_actions", ()))
+                         if r.ok and r.command.verb == "type"), "")
+
+        body = latest_text()
         self.plan = gate
         try:
             action = cmd.raw if cmd.verb != "type" else "输入多行文字"
-            prompt = f"{risk} · {action}\n任务：{goal[:160]}\n请核对当前窗口、目标和内容。"
+            summary = goal if len(goal) <= 160 else goal[:80] + "…" + goal[-80:]
+            prompt = f"{risk} · {action}\n任务：{summary}"
+            if body and "发送" in risk:
+                preview = " ".join(body.split())
+                prompt += "\n输入预览：" + preview[:100] + ("…" if len(preview) > 100 else "")
+            prompt += "\n请核对当前窗口、目标和内容。"
             if not await gate.confirm(self, prompt):
                 return False
             await gate.show(self, "授权已收到，正在核对操作目标")
             await self._resume_event.wait()
+            generation = getattr(self, "_pause_generation", 0)
             fresh, valid = await self._capture_post_action_frame("permission", fresh_after=time.time()-.02)
-            return bool(valid and fresh and fresh.ts > frame.ts and (fresh.width, fresh.height) == (frame.width, frame.height)
-                        and not target_changed(frame, fresh, cmd, self.cfg.agent.coord_space)
-                        and edit_focus() == focus and not self._cancel_event.is_set())
+            if not valid or not await asyncio.to_thread(same_approval_frame, frame, fresh):
+                return False
+            approved_at = time.monotonic()
+
+            def still_valid():
+                return (time.monotonic() - approved_at < 2 and self._resume_event.is_set()
+                        and not self._cancel_event.is_set() and generation == getattr(self, "_pause_generation", 0)
+                        and (self.plan is gate or self.plan is previous)
+                        and revision == (gate.goal, tuple(gate.updates)) and cmd.args == arguments
+                        and latest_text() == body and edit_focus() == focus)
+
+            if not still_valid():
+                return False
+            if checks is not None:
+                checks.append(still_valid)
+            return True
         finally:
             if self.plan is gate:
                 self.plan = previous
+
+    async def _await_model(self, phase, call, *, chunks=None):
+        """Report quiet periods, including a stalled response after its first token."""
+        if self._resolved_target() != "windows" or self._state != "running":
+            return await call
+
+        async def report_wait():
+            started = time.monotonic()
+            previous = 0
+            while not self._cancel_event.is_set():
+                await asyncio.sleep(_WAIT_INTERVAL)
+                count = len(chunks) if chunks is not None else 0
+                if (not self._resume_event.is_set() or getattr(self.plan, "pending", None)
+                        or previous != count):
+                    previous = count
+                    continue
+                if not self._cancel_event.is_set():
+                    await self._emit("model.wait", phase=phase, seconds=int(time.monotonic() - started))
+
+        reporter = asyncio.create_task(report_wait())
+        try:
+            return await call
+        finally:
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
 
     def _review_mode(self, policy):
         mode = self.cfg.agent.reflect_mode.lower()
@@ -701,10 +756,14 @@ class SkyDiveRuntime:
         batch = self._voice_prepared if batch is None else batch
         if cmd.raw in batch:
             return True
-        if cmd.verb not in ("open_app", "open_url") or self._voice_paused or not self.is_idle:
+        # "打开抖音" can still become "打开抖音网页版" in the final transcript.
+        if (cmd.verb not in ("open_app", "open_url") or cmd.args.get("text") == "Douyin"
+                or self._voice_paused or not self.is_idle):
             return False
         try:
-            result = await self.executor.execute(cmd, None)
+            from ..actions.app_windows import suppress_task_view
+            with suppress_task_view():
+                result = await self.executor.execute(cmd, None)
         except Exception:
             return False
         if not result.ok:
@@ -828,6 +887,19 @@ class SkyDiveRuntime:
             self.memory.append_user(f"[Local Windows command] {goal}", frame=None, tag="local_request")
             self.memory.append_assistant(cmd.raw if result.ok else "# local action failed", tag="local_result")
             await self._emit("action.result", step=1, **result.to_dict())
+            if not result.ok and (result.error in ("task_view_required", "window_activation_required")
+                                  or (result.error == "douyin_not_found" and cmd.args.get("text") == "Douyin")):
+                question = {
+                    "task_view_required": "应用已在运行。请在任务视图中选择要使用的窗口。",
+                    "window_activation_required": "应用已在运行，未能切到前台。请按 Win+Tab 选择对应窗口。",
+                    "douyin_not_found": "未在常用安装位置找到抖音客户端。要使用网页，请说或输入「打开抖音网页版」。",
+                }[result.error]
+                if self.shelf:
+                    self.shelf.after(question)
+                await self._emit("assistant.reply", step=1, source="clarification", text=question)
+                await self._emit("task.completed", status="paused", goal=goal, total_steps=1, detail=question)
+                return {"status": "paused", "goal": goal, "local": True, "total_steps": 1,
+                        "outcome_stage": "clarification", "steps": [{"step": 1, "actions": [result.to_dict()]}]}
             if not result.ok:
                 stage = "tab_target" if cmd.verb in ("close_current_tab", "ambiguous_tab_close") else "local"
                 message = ("未能确认目标标签已关闭，已停止。请检查浏览器和当前选中的标签。"
@@ -847,6 +919,7 @@ class SkyDiveRuntime:
             self._current_goal = None
 
     async def _run_skill(self, goal, source, skill):
+        from .context_read import ContextRead, answer
         from ..windows_skills import SkillError, run_skill
         from ..skill_install import Package, install
         from ..native_capture import CaptureRequest, execute
@@ -856,7 +929,9 @@ class SkyDiveRuntime:
         try:
             await self._emit("task.started", goal=goal, source=source)
             try:
-                if isinstance(skill, CaptureRequest):
+                if isinstance(skill, ContextRead):
+                    text, notes = await answer(self, goal, skill), []
+                elif isinstance(skill, CaptureRequest):
                     if self.shelf:
                         self.shelf.before("本地截图")
                     try:
@@ -874,7 +949,7 @@ class SkyDiveRuntime:
                     await self.plan.show(self, "技能执行中")
                     if self.shelf:
                         self.shelf.before("直接调用技能 · " + skill[0].manifest.name)
-                    text, notes = await run_skill(skill, self.llm, confirmed=approval)
+                    text, notes = await self.plan.invoke_skill(self, *skill, confirmed=approval)
                     await self.plan.show(self, "已完成")
                 else:
                     if self.shelf and isinstance(skill, tuple):
@@ -901,10 +976,23 @@ class SkyDiveRuntime:
 
     async def _analyze_files(self, goal, messages):
         """Read-only turn. Do not parse the answer as executable commands."""
+        from ..attachments import IndependentFiles
+        from .read_batch import analyze_independent_files
         try:
             await self._emit("task.started", goal=goal, source="attachment")
+            if isinstance(messages, IndependentFiles):
+                text, failed = await self._await_model("分析附件", analyze_independent_files(self, goal, messages))
+                status = "error" if failed else "completed"
+                await self._emit("skill.result", text=text, notes=[])
+                await self._emit("task.completed", status=status, goal=goal, total_steps=len(messages.names),
+                                 detail=f"{failed} 份附件未完成，已保留其他结果。" if failed else "")
+                return {"status": status}
             try:
-                chunks = [chunk async for chunk in self.llm.stream_fast_action(messages)]
+                chunks = []
+                async for chunk in self.llm.stream_fast_action(messages):
+                    chunks.append(chunk)
+                    if len(chunks) == 1 or len(chunks) % 5 == 0:
+                        await self._emit("say.preview", text="".join(chunks))
                 text = "".join(chunks).strip()
                 if not text:
                     raise ValueError("empty response")
@@ -920,6 +1008,40 @@ class SkyDiveRuntime:
             self._current_goal = None
             self.last_action_finished_at = time.monotonic()
 
+    async def _open_confidential(self, goal, source, request, launch):
+        """Only the selected file is approved, never a write or subsequent submission."""
+        from ..context.desktop import speech_frame
+        gate = self.plan
+        revision = tuple(gate.updates)
+        standalone = request.kind == "open"
+        scope = ("仅在本机打开文件。" if standalone else
+                 "打开文件并继续当前任务。文件名和窗口内容可能提供给当前模型。")
+        prompt = f"这份文件可能涉及敏感信息。\n{request.message}\n{scope}"
+        reason = "未授权或已超时，没有打开文件。"
+        status = "paused"
+        if standalone:
+            await self._emit("task.started", goal=goal, source=source)
+        if (await gate.confirm(self, prompt) and self.plan is gate and not self.cfg.agent.dry_run
+                and not self._cancel_event.is_set() and revision == tuple(gate.updates)):
+            await gate.show(self, "正在打开已确认的文件")
+            try:
+                reason = await launch()
+            except (ValueError, OSError):
+                status, reason = "error", "未能打开已确认的文件，请核对文件位置后重试。"
+            else:
+                if not standalone:
+                    speech_frame.set(None)
+                    gate.recovery.append("已请求打开选定文件。先核实应用和文件名，勿重复打开。")
+                    return await self._foreground_goal(goal, source)
+                status = "executed"
+        await self._emit("assistant.reply", step=1, source="clarification", text=reason)
+        await self._emit("task.completed", status=status, goal=goal, total_steps=int(status == "executed"),
+                         detail=reason)
+        self._state = "idle"
+        self._current_goal = None
+        self.last_action_finished_at = time.monotonic()
+        return {"status": status, "goal": goal, "local": True}
+
     async def submit_text(
         self,
         text: str,
@@ -928,6 +1050,7 @@ class SkyDiveRuntime:
         wait: bool = True,
         skill=None,
         attachments=None,
+        private_open=None,
         prepared_voice: dict[str, ActionResult] | None = None,
         timing: TaskTiming | None = None,
     ) -> dict[str, Any]:
@@ -975,7 +1098,9 @@ class SkyDiveRuntime:
             status = "error"
             with trace.bind():
                 try:
-                    if attachments is not None:
+                    if private_open:
+                        result = await self._open_confidential(goal, source, *private_open)
+                    elif attachments is not None:
                         result = await self._analyze_files(goal, attachments)
                     elif skill is not None:
                         result = await self._run_skill(goal, source, skill)
@@ -1353,6 +1478,9 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
     ) -> dict[str, Any]:
+        from .recovery import GoalRecovery, WINDOW_HANDOFF, navigation_allowed
+        from .prompts import RECOVERY_ACTION, RECOVERY_REFLECTION
+
         policy = self.policy if not proactive_watch and not early_partial else None
         plan = self.plan if not proactive_watch and not early_partial and source in ("voice", "text", "voice_revision") else None
         step_started = time.perf_counter()
@@ -1386,6 +1514,10 @@ class SkyDiveRuntime:
         automatic_gui = bool(policy and policy.automatic and self._resolved_target() == "windows")
         smart = self._review_mode(policy) == "smart"
         text_only = automatic_gui and policy.text_only and not plan and source in ("voice", "text")
+        recovery = GoalRecovery() if (policy and (automatic_gui or plan) and not policy.archive
+                                      and self._resolved_target() == "windows"
+                                      and source in ("text", "voice", "voice_revision")
+                                      and not (text_only or instant_clear)) else None
         if instant_clear or text_only:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
@@ -1508,8 +1640,9 @@ class SkyDiveRuntime:
                              and 0 <= time.time() - initial_frame.ts < 1
                              and getattr(self.llm, "supports_action_routing", False))
                     self._effort(policy, planning=True)
-                    choice = await plan.advance(self, "Resume: verify prior actions against the current screen."
-                                                if plan.recovery else "", allow_first_action=offer)
+                    choice = await self._await_model("规划", plan.advance(
+                        self, "Resume: verify prior actions against the current screen."
+                        if plan.recovery else "", allow_first_action=offer))
                     if choice == "first_action":
                         deferred_plan, plan = plan, None
                         route("direct")
@@ -1736,15 +1869,22 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
+                recovery_step = recovery.pending if recovery else ""
+                if recovery:
+                    recovery.pending = ""
+                    fast_user_text += RECOVERY_ACTION
+                if recovery_step:
+                    # A reference or old detour is a one-turn hint, never a standing order.
+                    active_plan = ""
                 provisional = (automatic_gui and smart and not policy.sensitive and not restoring and not text_only
-                               and not visible and self.defer_review and not policy.archive
+                               and not visible and self.defer_review and not policy.archive and not recovery_step
                                and (not plan or independent) and not (self.shelf and self.shelf.queue))
                 if text_only:
                     fast_user_text += '\nText only. Answer with say and done. Never act on the desktop.'
                 if automatic_gui and policy.forbid_submit:
                     fast_user_text += '\nDraft only. Do not press Enter, submit, send, or click after composing the draft.'
                 short_edit = (automatic_gui and not text_only and not visible and not restoring and not early_partial
-                              and not proactive_watch and not policy.archive and (not plan or independent)
+                              and not proactive_watch and not policy.archive and (not plan or independent) and not recovery_step
                               and getattr(self.executor, "can_short_edit", lambda: False)())
                 if automatic_gui and not visible:
                     fast_user_text += (
@@ -1853,6 +1993,10 @@ class SkyDiveRuntime:
                         await self._emit("queue.changed", note="正在插队执行 · " + side["goal"][:30])
                         response = await self.executor.execute(shortcut, None)
                         await self._emit("queue.changed", note="插队指令已完成" if response.ok else "插队指令执行失败")
+                        if response.error in WINDOW_HANDOFF:
+                            final_status, stage = "paused", "window"
+                            stop_detail = WINDOW_HANDOFF[response.error]
+                            break
                         attach_frame, fresh = await self._capture_post_action_frame("after_shortcut", fresh_after=time.time()-.02)
                         attach_extra_frames = []
                         if not fresh or not attach_frame:
@@ -1902,6 +2046,8 @@ class SkyDiveRuntime:
                         ]
                     elif policy or plan:
                         live = self.layers.current(latest_attached)
+                        if recovery_step:
+                            live += recovery.take_reference()
                         if app_guides and independent:
                             live += await asyncio.to_thread(agent_skills.app_reference, app_guides)
                         if live:
@@ -1914,13 +2060,17 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 last_gui_finished = None
                 blocked = ""
+                dismissing = False
                 edit_withheld = False
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
+                stream_generation = self._pause_generation
+
                 async def executor_worker() -> None:
                     nonlocal first_action_ms, last_gui_finished, blocked, last_state, wrong_turn, restoring, edit_withheld
+                    nonlocal dismissing
                     binding = None
-                    paused_at = self._pause_generation
+                    paused_at = stream_generation
                     edit_started = 0.0
 
                     def edit_current():
@@ -1954,7 +2104,7 @@ class SkyDiveRuntime:
                                 and (end_marker or (outcome_frame is not None and not step_results))):
                             self.finishing = True
                         if not self._resume_event.is_set():
-                            if self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows":
+                            if self._voice_paused or (self.cfg.agent.windows_duplex_voice and self._resolved_target() == "windows"):
                                 await self._resume_event.wait()
                             else:
                                 try:
@@ -1998,17 +2148,47 @@ class SkyDiveRuntime:
                         if text_only and cmd.verb not in ("say", "done", "ask", "noop", "escalate"):
                             blocked = "text_only"
                             return
-                        if automatic_gui and policy.forbid_submit and draft_blocked(cmd, policy.composed):
+                        if policy and policy.forbid_submit and draft_blocked(cmd, policy.composed):
                             blocked = "draft_guard"
+                            return
+                        target_action = bool(policy and self._resolved_target() == "windows"
+                                             and cmd.verb not in ("say", "done", "noop", "wait", "escalate", *_OVERLAY_VERBS))
+                        if target_action and paused_at != self._pause_generation:
+                            blocked = "stale_target"
                             return
                         if effect and prior and guarded_effect(prior) == effect:
                             blocked = "repeat_guard"
-                        if (not blocked and track_progress and recent_signatures and last_gui_finished is None
+                        head = "".join(raw_chunks).lstrip().partition("\n")[0].strip().casefold()
+                        dismissing = head.startswith("# state: dismiss")
+                        if recovery_step and cmd.verb != "escalate":
+                            navigation = cmd.verb == "scroll" or (cmd.verb == "click" and cmd.args.get("button", "left") == "left")
+                            if (cmd.verb != "wait" and (not navigation or edit_click
+                                    or (recovery_step == "dismiss" and not dismissing)
+                                    or recovery_step == "wait")):
+                                blocked = "recovery_guard"
+                                return
+                        popup_guard = None
+                        if dismissing or (recovery_step and cmd.verb == "click"):
+                            if (not recovery or blocked or edit_click or step_results or restoring
+                                    or not navigation_allowed(policy, goal, plan, uncertain_commit)
+                                    or not self._resume_event.is_set()):
+                                blocked = "popup_guard" if dismissing else "recovery_guard"
+                                return
+                            # Use the unannotated pixels for the stability comparison.
+                            original = (outcome_frame if outcome_frame and latest_attached
+                                        and outcome_frame.seq == latest_attached.seq
+                                        and outcome_frame.ts == latest_attached.ts else latest_attached)
+                            popup_guard = await recovery.check_click(self, goal, head, cmd, original, dismiss=dismissing)
+                            if not popup_guard or not popup_guard():
+                                blocked = "popup_guard" if dismissing else "recovery_guard"
+                                return
+                            if dismissing:
+                                route("dismiss")
+                        if (not blocked and not dismissing and track_progress and recent_signatures and last_gui_finished is None
                                 and cmd.verb not in ("say", "noop", "escalate", "wait", *_OVERLAY_VERBS)
                                 and (restoring or cmd.verb != "done")):
                             # A model observation can trigger a review, never authorize an action.
                             # Allow one omitted observation for older prompts, except before Enter.
-                            head = "".join(raw_chunks).lstrip().partition("\n")[0].strip().casefold()
                             tag = "# state: restored " if restoring else "# state: progress "
                             state = head[len(tag):].strip()[:160] if head.startswith(tag) else ""
                             must_confirm = effect == ("enter",) or head.startswith("# state:")
@@ -2040,14 +2220,19 @@ class SkyDiveRuntime:
                         if blocked:
                             route(blocked)
                             cmd = parse_action_line('escalate "Action withheld. Verify the prior effect before continuing."')
+                        checks = []
+                        dispatch_generation = paused_at
                         if (not blocked and policy and getattr(self, "desktop_consent", False)
                                 and not (proactive_watch or early_partial)):
-                            from .observation import commit_risk
                             request = "\n".join([plan.goal, *plan.updates]) if plan else goal
                             risk = commit_risk(cmd, request, policy.composed)
-                            if risk and not await self._confirm_dispatch(cmd, request, risk, latest_attached):
+                            if risk and not await self._confirm_dispatch(cmd, request, risk, latest_attached, checks=checks):
                                 blocked = "permission"
                                 return
+                            if checks:
+                                # Spoken approval can barge in. Only the approved command
+                                # was re-bound to a freshly verified target, never its tail.
+                                dispatch_generation = self._pause_generation
                         if first_action_ms is None and cmd.verb not in ("noop", "done", "escalate", "wait"):
                             first_action_ms = (time.perf_counter() - step_started) * 1000
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
@@ -2106,7 +2291,15 @@ class SkyDiveRuntime:
                             )
                         else:
                             track = shelf and cmd.verb not in ("noop", "say", "done", "escalate", "move")
-                            if automatic_gui and effect and effect[0] in ("type", "paste"):
+                            def current_dispatch(generation=dispatch_generation, approvals=tuple(checks), popup=popup_guard):
+                                return (generation == self._pause_generation and self._resume_event.is_set()
+                                        and not self._cancel_event.is_set() and (not popup or popup())
+                                        and all(check() for check in approvals))
+
+                            if target_action and not current_dispatch():
+                                blocked = "stale_target"
+                                return
+                            if policy and effect and effect[0] in ("type", "paste"):
                                 # Even an interrupted dispatch may leave a draft in the target app.
                                 policy.composed = True
                                 if track and shelf.current:
@@ -2115,17 +2308,26 @@ class SkyDiveRuntime:
                                 stage = plan.steps[plan.completed] if plan and plan.completed < len(plan.steps) else ""
                                 action = f"{stage} · {cmd.verb}" if stage else cmd.verb
                                 shelf.before(action)
-                            with measure("action" if cmd.verb not in ("done", "noop", "escalate", "say") else "signal"):
+                            with (measure("action" if cmd.verb not in ("done", "noop", "escalate", "say") else "signal"),
+                                  bind_dispatch(current_dispatch if target_action else None)):
                                 if edit_guard:
                                     res = await self.executor.execute(cmd, self._latest_frame, edit_guard=edit_guard)
                                     route("short_edit" if res.ok else "edit_recheck")
                                 else:
                                     res = await self.executor.execute(cmd, self._latest_frame)
+                            if res.error in WINDOW_HANDOFF:
+                                blocked = res.error
+                            elif checks and not res.ok:
+                                # A key chord or a double-click may have partly landed.
+                                # Retain the checkpoint's inflight marker for manual review.
+                                blocked = "uncertain_commit"
+                            elif res.error == "dispatch_target_changed":
+                                blocked = "stale_target"
                             if cmd.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS):
                                 last_gui_finished = time.monotonic()
                             if policy and cmd.verb not in ("noop", "say", "done", "escalate", "move"):
                                 self._revision_actions.append(res)
-                            if track:
+                            if track and blocked != "uncertain_commit":
                                 shelf.after(action + (" 成功" if res.ok else " 未确认"))
                         step_results.append(res)
                         if (plan or policy) and res.ok and cmd.verb in ("pen", "marker", "label"):
@@ -2133,7 +2335,7 @@ class SkyDiveRuntime:
                         if policy:
                             self.layers.record(res)
                         await self._emit("action.result", step=step, **res.to_dict())
-                        if blocked or (automatic_gui and cmd.verb in ("done", "escalate")):
+                        if dismissing or recovery_step or blocked or (automatic_gui and cmd.verb in ("done", "escalate")):
                             return
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
@@ -2144,25 +2346,14 @@ class SkyDiveRuntime:
                             # The rest of this stream was planned against the pre-action frame.
                             return
 
-                async def report_wait():
-                    elapsed = 0
-                    while True:
-                        await asyncio.sleep(5)
-                        elapsed += 5
-                        if raw_chunks or self._cancel_event.is_set():
-                            return
-                        await self._emit("model.wait", seconds=elapsed)
-
                 @timed("action_model")
                 async def stream_commands(messages):
-                    if self._resolved_target() != "windows" or proactive_watch or early_partial:
-                        return await consume_stream(messages)
-                    reporter = asyncio.create_task(report_wait())
                     try:
-                        return await consume_stream(messages)
-                    finally:
-                        reporter.cancel()
-                        await asyncio.gather(reporter, return_exceptions=True)
+                        return await self._await_model("执行", consume_stream(messages), chunks=raw_chunks)
+                    except (TimeoutError, httpx.TransportError) as exc:
+                        if raw_chunks:
+                            raise ModelOutputInterrupted("connection") from exc
+                        raise
 
                 async def consume_stream(messages):
                     self._effort(policy, trouble=restoring)
@@ -2229,9 +2420,24 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
-                if blocked == "permission":
+                if blocked in WINDOW_HANDOFF or blocked in ("popup_guard", "recovery_guard"):
+                    final_status, stage = "paused", "window" if blocked in WINDOW_HANDOFF else "recovery"
+                    stop_detail = WINDOW_HANDOFF.get(blocked) or (
+                        "未能确认遮挡内容可安全关闭，请检查弹窗后继续。" if blocked == "popup_guard" else
+                        "恢复操作超出安全导航范围，请检查当前窗口后继续。")
+                    self.history.log_actions(
+                        step, "\n".join(r.command.raw for r in step_results), step_results,
+                        ttft_ms=self.llm.last_ttft_ms, first_action_ms=first_action_ms,
+                        elapsed_ms=(time.perf_counter() - step_started) * 1000, outcome="finished")
+                    break
+                if blocked == "uncertain_commit":
                     final_status, stage = "paused", "permission"
-                    stop_detail = "未取得授权、授权超时或操作目标已变化，未执行该操作。"
+                    stop_detail = "已授权操作的结果未知，未自动重试。请先核对目标应用再恢复。"
+                    break
+                if blocked in ("permission", "stale_target"):
+                    final_status, stage = "paused", "permission"
+                    stop_detail = ("暂停期间目标可能已变化，已拦截后续操作。请核对当前窗口后继续。"
+                                   if blocked == "stale_target" else "未取得授权、授权超时或操作目标已变化，未执行该操作。")
                     break
                 if blocked in ("draft_guard", "text_only"):
                     route(blocked)
@@ -2351,7 +2557,7 @@ class SkyDiveRuntime:
                         policy, plan = await self._upgrade_policy(policy, plan, goal)
                     limit = policy.mode.limit
                     self._effort(policy, planning=True)
-                    await plan.advance(self, require_plan=True)
+                    await self._await_model("规划", plan.advance(self, require_plan=True))
                     all_steps.append(dict(step=step, actions=[r.to_dict() for r in step_results],
                                           fast_ttft_ms=ttft_ms, fast_usage=fast_usage, reflection=None))
                     if plan.denied:
@@ -2407,7 +2613,7 @@ class SkyDiveRuntime:
                                     changed = await asyncio.to_thread(target_changed, before_frame, outcome_frame,
                                                                       last_action, self.cfg.agent.coord_space)
                         unchanged_views = 0 if changed else unchanged_views + 1
-                if (visible and had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run
+                if ((dismissing or recovery_step or visible) and had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run
                         and (not post_frame_fresh or post_frame is None)):
                     stop_detail = "无法确认操作后的新画面，已暂停以避免重复点击。请检查屏幕捕获权限或窗口状态。"
                     stage = "capture"
@@ -2461,6 +2667,15 @@ class SkyDiveRuntime:
                     fast_emitted_done = True
                     route("single_scroll")
                 failed = not step_results or any(not r.ok for r in step_results)
+                if recovery and had_gui_action and not failed:
+                    if dismissing and automatic_gui and not changed:
+                        final_status, stage = "paused", "recovery"
+                        stop_detail = "关闭弹层后没有看到界面变化，已停止重复点击。请检查后继续。"
+                        break
+                    if dismissing or recovery_step:
+                        recovery.remember("dismiss" if dismissing else recovery_step)
+                    elif restoring:
+                        recovery.remember("back")
                 correct = False
                 stalled = (independent or (automatic_gui and smart and plan is not None)) and (
                     unchanged_views >= 2 or bool(post_action_stale_note))
@@ -2489,6 +2704,9 @@ class SkyDiveRuntime:
                         summary += (" Follow-up typing was withheld. Check the new frame for the intended editable "
                                     "field, focus and existing text. If uncertain, ask. Do not repeat the click.")
                     pending_fast_summary = summary
+                    if dismissing:
+                        pending_fast_summary += (" Verify the overlay is gone and the intended task is visible "
+                                                 "before continuing. If uncertain, ask. Never repeat the click.")
                     from_reflect = False
                     all_steps.append({
                         "step": step,
@@ -2626,6 +2844,8 @@ class SkyDiveRuntime:
 
                 if policy:
                     loop_note += " " + policy.correction_note()
+                    if recovery and navigation_allowed(policy, goal, plan, uncertain_commit):
+                        loop_note += RECOVERY_REFLECTION
                     if restoring:
                         loop_note += (" Return to the last confirmed view before continuing: "
                                       + (last_state or "the prior screen") + ". Avoid " + wrong_turn.raw[:80])
@@ -2700,13 +2920,13 @@ class SkyDiveRuntime:
                     if audit_only:
                         route("delivery")
                         start_review = time.perf_counter()
-                        stage, verdict = await self._check_delivery(
+                        stage, verdict = await self._await_model("复核", self._check_delivery(
                             plan, execution_summary(burst_action_results), outcome_frame, "",
-                            limit <= 0 or step + offset < limit)
+                            limit <= 0 or step + offset < limit))
                         report = ReflectionReport(verdict, "", "", (time.perf_counter()-start_review)*1000,
                                                   {}, 0, False)
                     else:
-                        report = await self.reflector.evaluate(
+                        report = await self._await_model("复核", self.reflector.evaluate(
                             goal=goal,
                             step=step,
                             action_results=burst_action_results,
@@ -2717,20 +2937,20 @@ class SkyDiveRuntime:
                             frame_warning=post_action_stale_note,
                             history_bounds=self.history.time_bounds() if archive else None,
                             session_index=self.history.session_index() if archive else None,
-                        )
+                        ))
                     if report.decision.next_action_plan.startswith("invalid reflection JSON:"):
                         reflection_retries += 1
                         # Retry only the judgement, never the desktop action.
                         if plan:
                             await plan.show(self, "复盘格式异常，正在重新核验")
-                        report = await self.reflector.evaluate(
+                        report = await self._await_model("复核", self.reflector.evaluate(
                             goal=goal, step=step, action_results=burst_action_results,
                             memory=self.memory, post_action_frame=post_frame,
                             history_path=str(self.history.history_path),
                             loop_note='Your last reply failed validation. Only output a JSON object like '
                                       '{"task_completed":false,"should_continue":false,"next_action_plan":"missing evidence"}. '
                                       "Verify the goal from evidence. If uncertain, explain the missing evidence in Chinese. "
-                                      "Do not repeat any executed actions.", frame_warning=post_action_stale_note)
+                                      "Do not repeat any executed actions.", frame_warning=post_action_stale_note))
                     evidence = execution_summary(burst_action_results) if plan or (policy and policy.automatic) else ""
                     burst_action_results = []
                     burst_steps = 0
@@ -2793,14 +3013,14 @@ class SkyDiveRuntime:
                                 matched_lines=recalled.total_matched_lines,
                                 attached_frames=len(recalled.frames),
                             )
-                            report = await self.reflector.evaluate_with_recall(
+                            report = await self._await_model("复核", self.reflector.evaluate_with_recall(
                                 goal=goal,
                                 step=step,
                                 memory=self.memory,
                                 recalled=recalled,
                                 history_path=str(self.history.history_path),
                                 recall_index=tool_rounds,
-                            )
+                            ))
                         else:
                             assert bash_cmd is not None
                             await self._emit("bash.started", step=step, command=bash_cmd)
@@ -2830,13 +3050,13 @@ class SkyDiveRuntime:
                                 timed_out=bash_res.timed_out,
                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
                             )
-                            report = await self.reflector.evaluate_with_bash(
+                            report = await self._await_model("复核", self.reflector.evaluate_with_bash(
                                 goal=goal,
                                 step=step,
                                 memory=self.memory,
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
-                            )
+                            ))
                         if report.evicted_before_call:
                             st = self.memory.stats()
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
@@ -2881,9 +3101,25 @@ class SkyDiveRuntime:
                     stage = "reflection"
                     if plan and decision.task_completed:
                         latest = post_think_frames[-1] if post_think_frames else post_frame
-                        stage, decision = await self._check_delivery(
+                        stage, decision = await self._await_model("复核", self._check_delivery(
                             plan, evidence, latest if post_frame_fresh else None, decision.next_action_plan,
-                            limit <= 0 or step + offset < limit)
+                            limit <= 0 or step + offset < limit))
+                failure_limit = {"basic": 2, "standard": 4, "enhanced": 6}[policy.mode.correction] if policy else 0
+                if (recovery and stage == "reflection" and not audit_only and not decision.task_completed
+                        and not (blocked or post_action_stale_note or stream_generation != self._pause_generation)
+                        and navigation_allowed(policy, goal, plan, uncertain_commit)
+                        and attempts < 3 and policy.failures < failure_limit and (limit <= 0 or step + offset < limit)):
+                    resume = await recovery.resume(self, plan, goal, decision)
+                    if resume:
+                        fresh, instruction = resume
+                        post_think_frames = [fresh]
+                        decision = ReflectionDecision(task_completed=False, should_continue=True,
+                                                      next_action_plan=instruction)
+                if (not decision.task_completed and decision.next_action_plan.strip().lower().startswith("[recover:")):
+                    # A rejected recovery suggestion is never a planner or tool invocation.
+                    reason = decision.next_action_plan.partition("]")[2].strip()
+                    decision = ReflectionDecision(task_completed=False, should_continue=False,
+                                                  next_action_plan=reason or "暂时无法安全继续，请核对当前窗口。")
                 if attempts >= 3 and not decision.task_completed and decision.should_continue:
                     stage = "no_progress"
                     decision = ReflectionDecision(task_completed=False, should_continue=False,
@@ -2910,7 +3146,7 @@ class SkyDiveRuntime:
                     "reflection_usage": report.usage,
                 })
 
-                if policy and policy.failures >= {"basic": 2, "standard": 4, "enhanced": 6}[policy.mode.correction] and not decision.task_completed:
+                if policy and policy.failures >= failure_limit and not decision.task_completed:
                     stop_detail = "连续多次操作未能验证成功，已暂停，请检查当前窗口。"
                     stage = "execution"
                     final_status = "paused"
@@ -2930,10 +3166,11 @@ class SkyDiveRuntime:
                                    or fast_escalated or correct or plan.review_feedback) and hit_burst_cap)
                 if continue_direct and decision.should_continue:
                     route("resume_direct")
-                if (plan and not continue_direct and not decision.task_completed and decision.should_continue
+                if (plan and not continue_direct and not (recovery and recovery.pending)
+                        and not decision.task_completed and decision.should_continue
                         and (limit <= 0 or step + offset < limit)):
                     self._effort(policy, planning=True)
-                    await plan.advance(self, evidence, suggestion=decision.next_action_plan)
+                    await self._await_model("规划", plan.advance(self, evidence, suggestion=decision.next_action_plan))
                     if plan.denied:
                         stage = "planning"
                         final_status = "paused"
@@ -3007,8 +3244,10 @@ class SkyDiveRuntime:
             if policy:
                 result["total_steps"] = policy.steps
                 result["reasoning_mode"] = policy.key
-                if final_status == "completed":
+                if final_status == "completed" and not getattr(plan, "private_document", False):
                     from ..context.layers import private_request
+                    if plan and recovery:
+                        plan.recovery_methods.extend(m for m in recovery.methods if m not in plan.recovery_methods)
                     if not plan or not any(map(private_request, plan.updates)):
                         facts = plan.facts if plan and not plan.recheck_facts else ()
                         await asyncio.to_thread(self.layers.save, goal, facts)
@@ -3037,6 +3276,22 @@ class SkyDiveRuntime:
             return result
         except asyncio.CancelledError:
             raise
+        except ModelOutputInterrupted as exc:
+            # A fully received earlier line may already have landed. Leave a
+            # recoverable boundary instead of replaying this model turn.
+            reason = {"length": "模型回复达到长度上限", "content_filter": "模型回复受到限制",
+                      "connection": "模型连接中断"}.get(exc.reason, "模型输出中断")
+            detail = f"{reason}，已暂停并丢弃不完整指令。继续前请核对已完成的操作。"
+            if acted_any:
+                if plan:
+                    await plan.show(self, detail)
+                    with suppress(OSError):
+                        self.history.log_task_outcome("paused", "model_stream", step + offset, plan, reflection_retries)
+                await self._emit("error", stage="model_stream", message=detail, step=step)
+                await self._emit("task.completed", status="paused", goal=goal, total_steps=step + offset, detail=detail)
+            return {"status": "paused", "goal": goal, "total_steps": step + offset, "outcome_stage": "model_stream",
+                    "error": detail, "history_file": str(self.history.history_path),
+                    "steps": list(all_steps), "context": self.memory.stats()}
         except Exception as exc:
             message = str(exc)
             stage = "runtime"

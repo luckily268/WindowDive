@@ -259,7 +259,10 @@ def test_completion_uses_missing_check_once(tmp_path, monkeypatch, rows, expecte
             plan.confirm = AsyncMock(return_value=True)
             result = await rt.submit_text(goal, wait=True)
             assert result["status"] == expected, result["last_reflection"]
-            assert plan.calls == plan.confirm.await_count == 1
+            # The built-in verifier only reads this named, non-sensitive workbook.
+            # Standard mode must still verify exactly once without interrupting the user.
+            assert plan.calls == 1
+            plan.confirm.assert_not_awaited()
             assert plan.checks[file.name + "|2|200"]["数据行"] == rows
             assert file.read_bytes() == original
             # A failed file check must stop before the upstream milestone review.

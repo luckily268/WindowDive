@@ -615,3 +615,124 @@ def test_webview2_queue_and_amend(tmp_path, monkeypatch, tk_host):
         assert v.cached_panel and not v.web_draft
     finally:
         root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_local_file_and_alias_controls(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let phase=0
+      chrome.webview.addEventListener('message',({data})=>{
+        if(phase===0&&data.state){
+          phase=1
+          all('.target-choice')[1].click()
+          all('nav button')[2].click()
+          all('.pref')[1].click()
+          all('#detail input[type="checkbox"]').at(-1).click()
+          $('#back').click()
+          all('.pref')[2].click()
+          all('#detail button').find(b=>b.textContent.includes('个人词典')).click()
+        }else if(phase===1&&data.dictionary){
+          phase=2
+          $('dialog .primary').click()
+          all('dialog input')[0].value='小绿'
+          all('dialog input')[1].value='微信'
+          $('dialog .primary').click()
+        }else if(phase===2&&data.dictionary&&$('.alias-item')?.textContent.includes('小绿')){
+          phase=3
+          pop.close()
+          $('#fold').click()
+        }
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    calls = []
+
+    def control(kind, data):
+        calls.append((kind, data))
+        if kind == "target.dictionary":
+            items = {} if data["op"] == "list" else {data["alias"]: data["target"]}
+            view.receive(kind, dict(items=items, persistent=True))
+        return True
+
+    try:
+        view = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True,
+                         task_control=control, save_menu=lambda _: True)
+        view.receive("connected", True)
+        view.receive("target.choices", dict(token="unique", choices=["报价单1.xlsx", "报价单2.xlsx"]))
+        view.open_panel()
+        deadline = time.monotonic() + 12
+        while view.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert calls == [("target.pick", dict(token="unique", index=2)),
+                         ("task.mode", dict(online_help=False)), ("target.dictionary", dict(op="list")),
+                         ("target.dictionary", dict(op="set", alias="小绿", target="微信"))]
+        assert not view.liquid
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_live_card_and_handoff(tmp_path, monkeypatch, tk_host):
+    """Click the actual WebView controls against simulated service events."""
+    import tkinter as tk
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let phase=0
+      const action=text=>Array.from(document.querySelectorAll('#activity button')).find(b=>b.textContent===text)
+      chrome.webview.addEventListener('message',({data})=>{
+        if(!data.state)return
+        if(!phase){
+          if($('#activity progress').value!==2||!$('#notice').textContent.includes('2/4'))throw Error('graph')
+          if($('#log .stream').textContent!=='临时回复')throw Error('stream')
+          phase=1
+          action('暂停').click()
+        }else if(phase===1&&data.state.plan.paused){
+          phase=2
+          action('继续').click()
+        }else if(phase===2&&!data.state.plan.paused){
+          phase=3
+          action('我来操作').click()
+        }else if(phase===3&&!data.state.busy&&action('交还 AI')){
+          phase=4
+          action('交还 AI').click()
+          $('#fold').click()
+        }
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    calls = []
+
+    def control(kind, data):
+        calls.append((kind, data))
+        if kind == "task.pause":
+            view.receive("status", "Task paused" if data["paused"] else "Working")
+        if kind == "task.takeover":
+            view.receive("task.shelf", dict(queue=[], saved=[
+                dict(id="saved", goal="复核", reason="已交给你操作", inflight="")]))
+            view.receive("task.outcome", dict(task_id="test", outcome="paused", reason="已交给你操作"))
+        return True
+
+    try:
+        view = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True, task_control=control)
+        view.receive("connected", True)
+        view.receive("task.updated", dict(task_id="test", title="复核", state="active",
+                                          can_pause=True, can_takeover=True))
+        view.receive("task.plan", dict(task_id="test", goal="复核", steps=["A", "B", "C", "汇总"], completed=0,
+                                       milestones=dict(ids=[1, 2, 3, 4], done=[2, 3], ready=[1])))
+        view.receive("say.preview", dict(task_id="test", text="临时回复"))
+        view.open_panel()
+        deadline = time.monotonic() + 12
+        while view.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert calls == [("task.pause", dict(task_id="test", paused=True)),
+                         ("task.pause", dict(task_id="test", paused=False)),
+                         ("task.takeover", dict(task_id="test")),
+                         ("task.resume", dict(id="saved", checked=False))]
+    finally:
+        root.destroy()

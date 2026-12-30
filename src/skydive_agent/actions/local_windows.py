@@ -3,8 +3,29 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from ..types import ActionCommand
+
+
+# A guard follows this dispatch into asyncio.to_thread, never a later command.
+_dispatch_check = ContextVar("windive_dispatch_check", default=None)
+
+
+@contextmanager
+def bind_dispatch(check):
+    token = _dispatch_check.set(check)
+    try:
+        yield
+    finally:
+        _dispatch_check.reset(token)
+
+
+def check_dispatch():
+    check = _dispatch_check.get()
+    if check is not None and not check():
+        raise RuntimeError("dispatch_target_changed")
 
 
 class LocalWindowsCommand(ActionCommand):
@@ -13,6 +34,8 @@ class LocalWindowsCommand(ActionCommand):
     @property
     def display_name(self) -> str:
         if self.verb == "hotkey":
+            if self.args["keys"] == ["win", "tab"]:
+                return "打开任务视图"
             return "打开系统截图工具"
         if self.verb == "close_current_tab":
             return "关闭当前浏览器标签页"
@@ -34,17 +57,21 @@ _APPS = {
     "Google Chrome": ("chrome", "谷歌浏览器", "chrome浏览器", "google chrome"),
     "Firefox": ("火狐", "火狐浏览器", "firefox"),
     "Visual Studio Code": ("vs code", "vscode", "visual studio code"),
+    "Excel": ("Excel", "Microsoft Excel"),
+    "WINWORD": ("Word", "Microsoft Word"),
+    "POWERPNT": ("PowerPoint", "Microsoft PowerPoint", "PPT"),
     "WeChat": ("微信", "wechat"),
     "QQ": ("qq",),
     "Feishu": ("飞书", "feishu"),
     "DingTalk": ("钉钉", "dingtalk"),
+    "Douyin": ("抖音", "抖音客户端", "抖音电脑版", "抖音桌面版", "douyin"),
 }
 _SITES = {
     "https://github.com": ("github",),
     "https://www.baidu.com": ("百度", "百度首页", "baidu"),
     "https://www.bilibili.com": ("b站", "哔哩哔哩", "bilibili"),
     "https://www.google.com": ("谷歌搜索", "google"),
-    "https://www.douyin.com": ("抖音网页版", "抖音官网", "抖音网页"),
+    "https://www.douyin.com": ("抖音网页版", "抖音官网", "抖音网页", "网页版抖音", "douyin web"),
     "https://www.youtube.com": ("youtube", "油管"),
 }
 _KEYS = {
@@ -108,6 +135,8 @@ def match_windows_command(text: str) -> LocalWindowsCommand | None:
         return LocalWindowsCommand("close_current_tab", {}, "close_current_tab")
     if instruction in {"打开截图工具", "打开系统截图工具"}:
         return LocalWindowsCommand("hotkey", {"keys": ["win", "shift", "s"]}, "hotkey win+shift+s")
+    if instruction in {"任务视图", "打开任务视图", "显示任务视图", "查看已打开的窗口", "查看所有窗口", "win+tab"}:
+        return LocalWindowsCommand("hotkey", {"keys": ["win", "tab"]}, "hotkey win+tab")
     if key := _MEDIA.get(instruction):
         return LocalWindowsCommand("press", {"keys": [key]}, f"press {key}")
     launch = _LAUNCH.match(instruction)

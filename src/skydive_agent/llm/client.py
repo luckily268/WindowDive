@@ -61,6 +61,24 @@ class DualModeLLM(Protocol):
     async def aclose(self) -> None: ...
 
 
+class ModelOutputInterrupted(RuntimeError):
+    """Never include untrusted model output in the error or flush its action tail."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"Fast action LLM stream error ({reason})")
+
+
+def _normal_finish(choice: dict[str, Any]) -> bool:
+    reason = choice.get("finish_reason")
+    if reason is None:
+        return False
+    if reason != "stop":
+        # A length-limited prefix can still be syntactically valid, e.g. click 200 1.
+        raise ModelOutputInterrupted(reason if reason in ("length", "content_filter") else "incomplete")
+    return True
+
+
 class FastActionHTTPError(RuntimeError):
     """Expose the status separately so diagnostics never need to log the response body."""
 
@@ -307,19 +325,23 @@ class UnifiedDualModeLLM:
                         raise FastActionHTTPError(resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
                     counted = False
+                    finished = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            finished = True
                             break
                         try:
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
-                            continue
+                            # Dropping a damaged middle delta would join unrelated fragments.
+                            raise ModelOutputInterrupted("invalid_event") from None
+                        if not isinstance(ev, dict):
+                            raise ModelOutputInterrupted("invalid_event")
                         if ev.get("error") is not None:
-                            # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
+                            raise ModelOutputInterrupted("upstream")
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
                             if not counted and self._is_deepseek_api() and type(self.last_usage.get("total_tokens")) is int:
@@ -328,13 +350,25 @@ class UnifiedDualModeLLM:
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
-                        delta = choices[0].get("delta") or {}
+                        if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                                or choices[0].get("index", 0) != 0 or finished):
+                            raise ModelOutputInterrupted("invalid_choice")
+                        finished = _normal_finish(choices[0])
+                        delta = choices[0].get("delta", {})
+                        if not isinstance(delta, dict) or delta.get("refusal") or delta.get("tool_calls"):
+                            raise ModelOutputInterrupted("invalid_delta")
                         content = delta.get("content")
+                        if content is not None and not isinstance(content, str):
+                            raise ModelOutputInterrupted("invalid_content")
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
                             yield content
+                    # Some compatible servers close immediately after finish_reason=stop,
+                    # others send [DONE] only. A bare EOF proves neither completion.
+                    if not finished:
+                        raise ModelOutputInterrupted("unexpected_eof")
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and attempt < 2 and self._activate_fallback(type(exc).__name__):
@@ -410,6 +444,8 @@ class UnifiedDualModeLLM:
         if self._is_deepseek_api() and usage:
             record(sanitize_api_token(self.cfg.api_key()), usage)
         choices = data.get("choices") or []
+        if choices:
+            _normal_finish(choices[0])
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""

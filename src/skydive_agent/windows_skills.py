@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,6 +27,57 @@ from .timing import timed
 
 class SkillError(Exception):
     """A message safe to display without forwarding tool output or tracebacks."""
+
+
+class NotStarted(SkillError):
+    """The request did not reach tools/call."""
+
+
+class UncertainOutcome(SkillError):
+    """An effect may have happened. Keep the pending receipt for human review."""
+
+
+@dataclass
+class Invocation:
+    """Transport state local to one coroutine, including concurrently running calls."""
+    progress: Any
+    token: str = field(default_factory=lambda: secrets.token_hex(12))
+    sent: bool = False
+    text: str = ""
+    structured: dict | None = None
+    _last: float = -math.inf
+    _value: float = -1
+    _final: bool = False
+
+    async def notify(self, params):
+        if (not isinstance(params, dict) or params.get("progressToken") != self.token
+                or not self.sent or self._final):
+            return
+        value, total = params.get("progress"), params.get("total")
+        # Never display server-authored instructions or arbitrary text in status bubbles.
+        if type(value) not in (float, int) or not self._value < value <= 1e15 or value < 0:
+            return
+        if total is not None and (type(total) not in (float, int) or not 0 < total <= 1e15 or value > total):
+            return
+        now = time.monotonic()
+        self._value = value
+        self._final = total is not None and value == total
+        if not self._final and now - self._last < .35:
+            return
+        self._last = now
+        await self.progress(f"{int(value / total * 100)}%" if total else f"{value:g}")
+
+
+_invocation: ContextVar[Invocation | None] = ContextVar("mcp_invocation", default=None)
+
+
+@contextmanager
+def observe_call(state):
+    token = _invocation.set(state)
+    try:
+        yield
+    finally:
+        _invocation.reset(token)
 
 
 @dataclass(frozen=True)
@@ -157,6 +213,8 @@ def _digest(folder: Path) -> str:
         # These thin entry scripts also run code from the application's Python package.
         module = "vision" if folder.name in {"ocr", "annotate", "reader"} else folder.name
         modules = ["__init__", module]
+        if folder.name in {"browser_view", "uia"}:
+            modules.append("context_text")
         if folder.name in {"annotate", "uia"}:
             h.update((Path(__file__).parent / "actions/tab_target.py").read_bytes())
             modules.append("uia_region")
@@ -273,15 +331,25 @@ async def _rpc(proc, number, method, params):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", **obj}, ensure_ascii=False).encode() + b"\n")
         await proc.stdin.drain()
 
+    invocation = _invocation.get() if method == "tools/call" else None
+    if invocation:
+        params = {**params, "_meta": {"progressToken": invocation.token}}
+        invocation.sent = True
     msg = {"method": method, "params": params}
     if number is None:
         await send(msg)
         return
     await send({"id": number, **msg})
-    for _ in range(64):
+    # A long export can emit hundreds of notifications. Bound traffic by bytes
+    # and the enclosing deadline, independently of the progress refresh rate.
+    remaining = 8 * 1024 * 1024
+    for _ in range(8192):
         line = await proc.stdout.readline()
         if not line:
             raise SkillError("技能进程提前退出，请检查依赖。")
+        remaining -= len(line)
+        if remaining < 0:
+            break
         obj = json.loads(line)
         if obj.get("jsonrpc") != "2.0":
             raise ValueError
@@ -291,11 +359,19 @@ async def _rpc(proc, number, method, params):
                     await send({"id": obj["id"], "result": {}})
                 else:
                     await send({"id": obj["id"], "error": {"code": -32601, "message": "Unsupported"}})
+            elif invocation and obj["method"] == "notifications/progress":
+                await invocation.notify(obj.get("params"))
             continue
         if obj.get("id") == number and isinstance(obj.get("result"), dict):
             return obj["result"]
+        if obj.get("id") == number and isinstance(obj.get("error"), dict):
+            code = obj["error"].get("code")
+            if code == -32602:
+                raise SkillError("MCP 参数不匹配，请核对工具参数和版本。")
+            if code == -32601:
+                raise SkillError("MCP 服务不支持该方法，请在技能页测试连接。")
         raise SkillError("MCP 请求失败，请检查工具名、参数和协议版本。")
-    raise ValueError
+    raise SkillError("MCP 通知过多或响应过大，请缩小查询范围。")
 
 
 def tool_catalog(items):
@@ -354,6 +430,14 @@ def validate_arguments(schema, values):
         raise SkillError("无法在本地验证工具参数定义。") from exc
     if error is not None:
         raise SkillError(f"工具参数不符合要求（{error.validator}）。")
+
+
+def validate_result(schema, result):
+    """Only use output matching the tool's declared schema. Do not fetch remote refs."""
+    try:
+        validate_arguments(schema, result.get("structuredContent"))
+    except SkillError as exc:
+        raise SkillError("工具返回的结构化数据与输出定义不符，未交给后续步骤。") from exc
 
 
 async def _check_approval(skill: Skill):
@@ -456,11 +540,15 @@ async def _exchange(skill, arguments, *, confirmed=False):
             params = {"cursor": listing["nextCursor"]}
         else:
             raise SkillError("工具列表过长。")
+        entries = discovered if spec.tool == "managed_dispatch" else listing["tools"]
+        definition = next(t for t in entries if t.get("name") == tool)
         result = await _rpc(proc, 10, "tools/call", {"name": tool, "arguments": arguments})
         if result.get("isError"):
             if skill.folder.parent == bundled() and result.get("content"):
                 raise SkillError(str(result["content"][0].get("text", "技能执行失败。"))[:160])
             raise SkillError("技能执行失败，请检查依赖和输入内容。")
+        if definition.get("outputSchema") is not None:
+            await asyncio.to_thread(validate_result, definition["outputSchema"], result)
         return result
     except asyncio.CancelledError:
         if isinstance(confirmed, ControlApproval) and proc.returncode is None:
@@ -568,13 +656,21 @@ async def run_skill(match_result, llm, *, confirmed=False):
         result = await call_tool(skill, args, confirmed=confirmed)
         if spec.output == "text":
             text = "\n".join(x["text"] for x in result.get("content", []) if x.get("type") == "text")
-            if not text.strip() and isinstance(result.get("structuredContent"), dict):
-                text = json.dumps(result["structuredContent"], ensure_ascii=False)
+            structured = result.get("structuredContent")
+            if not isinstance(structured, dict):
+                structured = None
+            invocation = _invocation.get()
+            if invocation and capability(skill) == "act":
+                invocation.text, invocation.structured = text, structured
+            if not text.strip() and structured is not None:
+                text = json.dumps(structured, ensure_ascii=False)
             if not text.strip():
                 raise SkillError("该工具没有返回文本。")
             # A verifier returns structured JSON within the MCP transport limit.
             # Only the compact summary goes to the model, never slice the proof array.
-            return (text if capability(skill) == "verify" else text[:4000]), []
+            if capability(skill) != "verify" and len(text) > 4000:
+                text = text[:3950] + f"…（共 {len(text)} 字符，仅显示预览）"
+            return text, []
         data = result.get("structuredContent")
         if data is None:
             data = json.loads(result["content"][0]["text"])
