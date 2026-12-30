@@ -38,9 +38,8 @@ class Point:
     source: str
 
     def project(self, frame, space):
-        w, h = (1000, 1000) if space == "normalized" else (frame.width, frame.height)
-        return [min(n - 1, round(value * n / extent))
-                for value, extent, n in zip(self.xy, self.size, (w, h))]
+        return [round(value * limit / max(1, extent - 1))
+                for value, extent, limit in zip(self.xy, self.size, frame.coordinate_limits(space))]
 
 
 def point(data, ts, source):
@@ -75,12 +74,15 @@ class Desktop:
 
     def observe(self, frame, data):
         if frame and isinstance(data, dict):
-            self.samples.append((frame.ts, {k: data[k] for k in ("window", "size", "cursor") if k in data}))
+            # Multiple Windows captures can share a wall-clock tick, even
+            # across a foreground window change.
+            self.samples.append(((frame.ts, frame.seq), {k: data[k] for k in ("window", "size", "cursor") if k in data}))
 
     def sample(self, frame):
         if frame is None or not 0 <= time.time() - frame.ts <= 5:
             return None
-        return next((d for ts, d in reversed(tuple(self.samples)) if ts == frame.ts), None)
+        key = (frame.ts, frame.seq)
+        return next((d for identity, d in reversed(tuple(self.samples)) if identity == key), None)
 
     def resolve(self, text, frame, space, *, voice=False, amendment=False):
         self.target = None
@@ -129,9 +131,8 @@ class Desktop:
             points = [(cmd.args["x"], cmd.args["y"])]
         if not points:
             return
-        w, h = (1000, 1000) if self.space == "normalized" else (frame.width, frame.height)
-        xy = [round((min(axis) + max(axis)) * n / (2 * extent))
-              for axis, n, extent in zip(zip(*points), data["size"], (w, h))]
+        xy = [round((min(axis) + max(axis)) * (n - 1) / (2 * max(1, limit)))
+              for axis, n, limit in zip(zip(*points), data["size"], frame.coordinate_limits(self.space))]
         self.last_target = point({**data, "cursor": xy}, frame.ts, "上次标注的中心")
         self.signature = _appearance(frame, self.last_target) if self.last_target else None
 

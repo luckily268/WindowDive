@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
+from itertools import count
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -134,15 +137,28 @@ def toggle(skill: Skill):
 def _digest(folder: Path) -> str:
     # Code or configuration changes require a new confirmation.
     h = hashlib.sha256()
+    # DirEntry already carries file type and size on Windows. Do not repeat
+    # several filesystem queries per wheel file. Always hash actual contents.
+    limit = (256 if (folder / "tools.json").is_file() else 64) * 1024 * 1024
     total = 0
-    for path in sorted(folder.rglob("*")):
-        if path.is_symlink():
-            raise ValueError("Links unsupported")
-        if not path.is_file() or "__pycache__" in path.parts:
-            continue
-        total += path.stat().st_size
-        if total > (256 if (folder / "tools.json").is_file() else 64) * 1024 * 1024:
-            raise ValueError("Skill too large")
+    pending = [folder]
+    files = []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+                    raise ValueError("Links unsupported")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                    continue
+                path = Path(entry.path)
+                if not entry.is_file(follow_symlinks=False) or "__pycache__" in path.parts:
+                    continue
+                total += entry.stat(follow_symlinks=False).st_size
+                if total > limit:
+                    raise ValueError("Skill too large")
+                files.append(path)
+    for path in sorted(files):
         h.update(path.relative_to(folder).as_posix().encode() + b"\0")
         with path.open("rb") as f:
             h.update(hashlib.file_digest(f, "sha256").digest())
@@ -168,13 +184,15 @@ def _digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-def discover(*, enabled_only=False) -> tuple[list[Skill], list[str]]:
+def discover(*, enabled_only=False, only: Path | None = None) -> tuple[list[Skill], list[str]]:
     state = approvals()
     skills, invalid = [], []
     if enabled_only and all(key.endswith("SKILL.md") for key in state):
         return skills, invalid
     for root in (bundled(), home() / "skills"):
-        for path in sorted(root.glob("*/skill.json")):
+        if only is not None and only.parent != root:
+            continue
+        for path in ([only / "skill.json"] if only is not None else sorted(root.glob("*/skill.json"))):
             try:
                 folder = path.parent
                 if folder.is_symlink():
@@ -219,7 +237,9 @@ def match_screen_task(text: str, *, partial=False):
             return '请输入「截图标注 关键词|旁注 并保存」或四个区域百分比和旁注。'
     else:
         return None
-    for item in discover(enabled_only=True)[0]:
+    # Recognition runs on the voice/event loop. Never hash an unrelated
+    # installed MCP package just to resolve one built-in screen command.
+    for item in discover(enabled_only=True, only=bundled() / folder)[0]:
         if item.folder == bundled() / folder and item.enabled:
             return replace(item, save_annotated=save), query
     name = {'ocr': '高精度中英 OCR', 'reader': '英文段落框选翻译', 'annotate': '屏幕区域标注'}[folder]
@@ -387,19 +407,23 @@ async def call_tool(skill: Skill, arguments: dict, *, confirmed=False):
     return await _exchange(skill, arguments, confirmed=confirmed)
 
 
-async def _exchange(skill, arguments, *, confirmed=False):
-    """None is installation-time discovery only, never a tool invocation."""
-    spec = skill.manifest
-    tool = spec.tool
-    if arguments is not None and tool == "managed_dispatch":
-        expected = managed_tools(skill)
+_managed = ContextVar("managed_mcp", default=None)
+
+
+@asynccontextmanager
+async def managed_session():
+    """Keep at most one managed stdio connection for this planning round."""
+    async with AsyncExitStack() as stack:
+        token = _managed.set((asyncio.current_task(), stack, {}))
         try:
-            request = json.loads(arguments["request"])
-            tool = request["name"]
-            arguments = request["arguments"]
-            validate_arguments(expected[tool], arguments)
-        except (TypeError, KeyError, ValueError):
-            raise SkillError("MCP 参数无效，请用标准或深度模式描述具体需求。")
+            yield
+        finally:
+            _managed.reset(token)
+
+
+@asynccontextmanager
+async def _stdio(skill, confirmed):
+    spec = skill.manifest
     entry = str(skill.folder / spec.command)
     cmd = [sys.executable, "-I", "-B", entry] if entry.endswith(".py") else [entry]
     env = {k: v for k, v in os.environ.items() if k.upper() in {
@@ -437,10 +461,54 @@ async def _exchange(skill, arguments, *, confirmed=False):
         if intro.get("protocolVersion") not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
             raise SkillError("不支持该 MCP 协议版本。")
         await _rpc(proc, None, "notifications/initialized", {})
+        yield proc, count(2)
+    except asyncio.CancelledError:
+        if (isinstance(confirmed, ControlApproval) or spec.tool == "managed_dispatch") and proc.returncode is None:
+            proc.kill()  # An interrupted scan must not later issue the pending action.
+        raise
+    finally:
+        proc.stdin.close()
+        try:
+            await asyncio.wait_for(proc.wait(), .5)
+        except TimeoutError:
+            if proc.returncode is None:
+                proc.kill()
+            # A tool that overflows the line limit may leave a paused stdout pipe.
+            await asyncio.wait_for(proc.communicate(), 2)
+
+
+async def _exchange(skill, arguments, *, confirmed=False):
+    """None is installation-time discovery only, never a tool invocation."""
+    spec = skill.manifest
+    tool = spec.tool
+    if arguments is not None and tool == "managed_dispatch":
+        expected = managed_tools(skill)
+        try:
+            request = json.loads(arguments["request"])
+            tool = request["name"]
+            arguments = request["arguments"]
+            validate_arguments(expected[tool], arguments)
+        except (TypeError, KeyError, ValueError):
+            raise SkillError("MCP 参数无效，请用标准或深度模式描述具体需求。")
+    scope = _managed.get()
+    async with AsyncExitStack() as stack:
+        if (scope and scope[0] is asyncio.current_task() and confirmed and arguments is not None
+                and spec.id == "managed-mcp" and spec.tool == "managed_dispatch" and not spec.screen):
+            # Only reuse the transport. call_tool has just verified consent and
+            # the full package digest; recheck the live schema on every request.
+            _, owner, clients = scope
+            key = (skill.key, skill.digest)
+            if key not in clients:
+                await owner.aclose()
+                clients.clear()
+                clients[key] = await owner.enter_async_context(_stdio(skill, confirmed))
+            proc, ids = clients[key]
+        else:
+            proc, ids = await stack.enter_async_context(_stdio(skill, confirmed))
         params = {}
         discovered = []
-        for page in range(8):
-            listing = await _rpc(proc, 2 + page, "tools/list", params)
+        for _ in range(8):
+            listing = await _rpc(proc, next(ids), "tools/list", params)
             if arguments is None or spec.tool == "managed_dispatch":
                 discovered.extend(listing["tools"])
                 if not listing.get("nextCursor"):
@@ -456,25 +524,21 @@ async def _exchange(skill, arguments, *, confirmed=False):
             params = {"cursor": listing["nextCursor"]}
         else:
             raise SkillError("工具列表过长。")
-        result = await _rpc(proc, 10, "tools/call", {"name": tool, "arguments": arguments})
+        if spec.tool == "managed_dispatch" and approvals().get(skill.key) != skill.digest:
+            raise SkillError("技能已停用，请在设置中重新确认。")
+        try:
+            result = await _rpc(proc, next(ids), "tools/call", {"name": tool, "arguments": arguments})
+        except (asyncio.CancelledError, TimeoutError):
+            # A per-call timeout may be caught inside the longer-lived session.
+            # Never give a pending managed action the normal EOF grace period.
+            if spec.tool == "managed_dispatch" and proc.returncode is None:
+                proc.kill()
+            raise
         if result.get("isError"):
             if skill.folder.parent == bundled() and result.get("content"):
                 raise SkillError(str(result["content"][0].get("text", "技能执行失败。"))[:160])
             raise SkillError("技能执行失败，请检查依赖和输入内容。")
         return result
-    except asyncio.CancelledError:
-        if isinstance(confirmed, ControlApproval) and proc.returncode is None:
-            proc.kill()  # An interrupted scan must not later issue the pending action.
-        raise
-    finally:
-        proc.stdin.close()
-        try:
-            await asyncio.wait_for(proc.wait(), .5)
-        except TimeoutError:
-            if proc.returncode is None:
-                proc.kill()
-            # A tool that overflows the line limit may leave a paused stdout pipe.
-            await asyncio.wait_for(proc.communicate(), 2)
 
 
 def _checked_box(box):

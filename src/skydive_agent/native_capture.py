@@ -5,7 +5,7 @@ import asyncio
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import io
 from pathlib import Path
@@ -167,8 +167,17 @@ def deliver(image, clipboard=False):
     if clipboard:
         copy_image(image)
         return f'截图已复制到剪贴板（{size}）。'
-    path = desktop() / f'Windive_{datetime.now():%Y%m%d_%H%M%S_%f}.png'
-    save_png(image, path)
+    folder, stamp = desktop(), datetime.now()
+    # Coarse Windows clocks can return identical timestamps for consecutive
+    # frames. Keep the receipt format and exclusive creation on every attempt.
+    for offset in range(32):
+        path = folder / f'Windive_{stamp + timedelta(microseconds=offset):%Y%m%d_%H%M%S_%f}.png'
+        try:
+            save_png(image, path)
+            break
+        except FileExistsError:
+            if offset == 31:
+                raise
     return f'截图已保存到桌面：{path.name}（{size}）。'
 
 

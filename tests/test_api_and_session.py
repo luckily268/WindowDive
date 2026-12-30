@@ -1070,6 +1070,58 @@ def test_resilient_pen_and_overlay_syntax_variants():
         assert cmd.verb == verb and cmd.args["color"] == color and cmd.args["points"] == pts
 
 
+@pytest.mark.parametrize("line", [
+    "click 350 5 68", "click 350 5 click 350 568", "click 350 5\n68", "click 350 5 fake",
+    "double_click 350 5 right", "right_click 350", "drag 1 2 3 720", "move -0.1 20",
+    "mouse_down 0 nan", "mouse_up 1280 0", "scroll 500 700 0", "scroll 100 20 0 -inf",
+    '{"verb":"click","x":1,"y":5,"button":"extra"}', '{"verb":"click","x":2,"y":[15]}',
+    '{"verb":"move","x":1,"x":2,"y":4}', '{"verb":"right_click","x":1,"y":5,"z":3}',
+    '{"verb":"click","x":1,"y":720}', '{"verb":"mouse_down","x":4}',
+    '{"verb":"click","x":1,"y":', '<|DSML| invoke name="click"></|DSML| calls>',
+])
+def test_invalid_pointer_stops_the_rest_of_the_response(line):
+    from skydive_agent.actions.parser import LineActionParser
+
+    p = LineActionParser(pointer_bounds=(1279, 719))
+    assert not p.feed(line + '\ntype "unexpected"\ndone "ok"\n')
+    assert p.invalid_pointer
+    assert not p.feed("press enter\n") and not p.flush()
+
+
+def test_pointer_bounds_follow_model_frame_and_leave_drawing_alone():
+    from skydive_agent.actions.parser import LineActionParser
+
+    p = LineActionParser(pointer_bounds=(1279, 719))
+    assert not p.feed("click 350 5")
+    assert p.feed("68 edit\n")[0].args == {"x": 350, "y": 568, "button": "edit"}
+    assert p.feed("click 0.5 0.5\n")[0].args == {"x": 640, "y": 360}
+    assert p.feed("drag (0, 0) (1279, 719)\n")[0].args == {"x1": 0, "y1": 0, "x2": 1279, "y2": 719}
+    assert p.feed('{"verb":"scroll","y":719,"x":1279,"dx":0,"dy":-120}\n')[0].args["dy"] == -120
+    assert p.feed("pen 0 0 1500 900\n")[0].args["points"] == [[0, 0], [1500, 900]]
+    assert not p.invalid_pointer
+    assert p.feed("click 350 5\n68")[0].args == {"x": 350, "y": 5}
+    assert not p.flush() and p.invalid_pointer
+    assert LineActionParser().feed("click 0.5 0.5\n")[0].args == {"x": 500, "y": 500}
+
+
+@pytest.mark.parametrize("pairs,valid", [
+    ([("y", "0.5"), ("x", "0.5"), ("button", "right")], True),
+    ([("x", "1"), ("y", "720")], False),
+    ([("x", "1"), ("y", "5"), ("button", "test")], False),
+    ([("x", "1"), ("y", "5"), ("z", "2")], False),
+    ([("x", "1"), ("y", "5"), ("x", "2")], False),
+    ([("x", "1")], False),
+])
+def test_pointer_bounds_validate_dsml_before_conversion(pairs, valid):
+    from skydive_agent.actions.parser import LineActionParser
+
+    body = "".join(f'<|DSML| parameter name="{k}">{v}</|DSML| parameter>' for k, v in pairs)
+    p = LineActionParser(pointer_bounds=(1279, 719))
+    cmds = p.feed(f'<|DSML| invoke name="click">\n{body}\n</|DSML| invoke>\n') + p.flush()
+    assert p.invalid_pointer is not valid
+    assert [cmd.args for cmd in cmds] == ([{"x": 640, "y": 360, "button": "right"}] if valid else [])
+
+
 def test_multiline_dsml_and_flower_instant_clear():
     from skydive_agent.actions.parser import LineActionParser, match_instant_clear
 

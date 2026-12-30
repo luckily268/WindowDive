@@ -44,6 +44,14 @@ class _PromptCapturingLLM:
         return None
 
 
+def test_prompt_respects_configured_coordinate_space():
+    pixels = build_system_prompt("windows")
+    normalized = build_system_prompt("windows", coord_space="normalized")
+    assert "0..W-1" in pixels and "0..H-1" in pixels
+    assert "normalized to 0..1000" in normalized and "0..W-1" not in normalized
+    assert "__COORDINATES__" not in pixels + normalized
+
+
 def test_build_system_prompt_platform_profiles_and_no_macos_leaks() -> None:
     mac_prompt = build_system_prompt("macos")
     assert mac_prompt == SHARED_SYSTEM_PROMPT

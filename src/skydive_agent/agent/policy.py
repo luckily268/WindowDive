@@ -83,6 +83,7 @@ class TaskPolicy:
         self.level = "L0" if local else route.level
         self.force_plan = bool(self.automatic and not local and complex_task and route.force_plan)
         self.forbid_submit, self.sensitive = restrictions(goal)
+        self.requires_submit_check = False
         self.composed = False
         self.text_only = route.text_only and not (local or complex_task or self.sensitive)
         if self.automatic:
@@ -104,6 +105,13 @@ class TaskPolicy:
         if self.automatic:
             self.recall = not local and route.recall
             self.archive = not local and route.archive
+
+    def constrain_submission(self, intent):
+        """An interpretation may only tighten user constraints, never grant consent."""
+        if intent in ("draft", "submit"):
+            self.sensitive = True
+            self.forbid_submit |= intent == "draft"
+            self.requires_submit_check |= intent == "submit"
 
     def revise(self, update):
         """Tighten restrictions without resetting progress or granting permission."""

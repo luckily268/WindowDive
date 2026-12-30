@@ -19,14 +19,18 @@ _HISTORY = re.compile(
     r"我的(?:资料|信息|名字|喜好|设置|习惯)|\b(?:usual|previous|continue|last time|my preferences)\b", re.I)
 _ARCHIVE = re.compile(r"历史记录|回放|之前的截图|查看历史|recall history", re.I)
 _DRAFT = re.compile(
+    r"(?:我(?:自己|亲自|来)|由我(?:来)?)(?:再|来|手动)?(?:发|提交|发布|按回车)|"
     r"(?:不(?:要|用|能|许|得|准|必)?|别|禁止|勿|无需|暂缓|避免).{0,12}?(?:发(?:送|出|给|表)?|提交|回车|发布|确认下单)|"
     r"(?:只|仅).{0,6}(?:草稿|输入|填写|打字|起草)|留在(?:输入框|草稿)|"
     r"\b(?:do not|don't|never|without|no)\s+(?:send|submit|post|publish|press(?:ing)? enter)|\bdraft only\b", re.I)
+_SUBMIT = re.compile(
+    r"发送|发给|发消息|发出|转发|回复|发邮件|发微信|发到|发条|发个|给.{1,15}?发|提交|分享|发布|上传|"
+    r"\b(?:send|reply|submit|share|post|publish|upload)\b", re.I)
+_FINANCIAL = re.compile(r"转账|付款|支付|下单|购买|\b(?:pay|purchase|transfer)\b", re.I)
+_DESTRUCTIVE = re.compile(r"永久删除|删除文件|卸载|覆盖|清空|\b(?:overwrite|delete|uninstall)\b", re.I)
 _SENSITIVE = re.compile(
-    r"发送|发给|发消息|发出|转发|回复|发邮件|发微信|发到|发条|发个|给.{1,15}?发|提交|分享|发布|"
-    r"保存|另存|存到|导出|写入|覆盖|删除|清空|移除|卸载|安装|上传|支付|付款|转账|购买|下单|授权|摄像头|"
-    r"\b(?:send|reply|submit|share|post|publish|save|export|overwrite|delete|remove|install|"
-    r"uninstall|upload|pay|purchase|camera|webcam)\b", re.I)
+    "|".join((_SUBMIT.pattern, _FINANCIAL.pattern, _DESTRUCTIVE.pattern,
+              r"保存|另存|存到|导出|写入|删除|移除|安装|授权|摄像头|\b(?:save|export|remove|install|camera|webcam)\b")), re.I)
 _EXPLANATION = re.compile(
     r"^(?:请问|请|帮我)?(?:什么是|解释一下|介绍一下|为什么|如何理解|what is\b|explain\b)", re.I)
 _SCREEN = re.compile(r"屏幕|当前|窗口|这个|这里|页面|截图|剪贴板|选中|所示|图[上中]|附件|"
@@ -68,11 +72,20 @@ class Route:
         return self.force_plan or self.preflight
 
 
-def restrictions(goal):
+def effect_request(goal):
+    """Ignore quoted payloads for data entry. Quoted button labels remain actionable."""
     text = unicodedata.normalize("NFKC", goal)
-    # A button label such as "Delete" is still sensitive even in quotes.
-    draft = bool(_DRAFT.search(_LITERAL.sub(r"\g<verb> … ", text)))
-    return draft, draft or bool(_SENSITIVE.search(text))
+    def payload(match):
+        prefix = text[max(0, match.start()-32):match.start()].rstrip(" :")
+        if re.search(r"(?:搜索|查找|查询|输入|填写|键入|发送|回复|\b(?:search|type|fill|reply|send))$", prefix, re.I):
+            return (match.group("verb") or "") + " … "
+        return match.group()
+    return _LITERAL.sub(payload, text)
+
+
+def restrictions(goal):
+    draft = bool(_DRAFT.search(_LITERAL.sub(r"\g<verb> … ", unicodedata.normalize("NFKC", goal))))
+    return draft, draft or bool(_SENSITIVE.search(effect_request(goal)))
 
 
 def classify(goal):

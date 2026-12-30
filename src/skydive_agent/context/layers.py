@@ -84,7 +84,7 @@ def _selection_matches(node, focus, value, *, append):
     return bool(ok and result.value == ((end << 16) | (end if append else 0)))
 
 
-def inspect_edit(command, frame, coord_space, *, after):
+def inspect_edit(command, frame, coord_space, *, after, selection=None):
     """Read one prospective edit. No tree scan, control text or automation objects leave this worker."""
     import hashlib
     from ..actions.windows_executor import get_windows_primary_bounds, map_windows_coords
@@ -103,8 +103,19 @@ def inspect_edit(command, frame, coord_space, *, after):
             node = auto.ControlFromPoint(*point)
         else:
             node = auto.GetFocusedControl()
-        if (not node or node.ControlTypeName != "EditControl" or node.IsPassword or not node.IsEnabled
+        if (not node or node.IsPassword or not node.IsEnabled
                 or node.IsOffscreen or node.GetTopLevelControl().NativeWindowHandle != focus[0]):
+            return None
+        # A single selection of the exact user-supplied lookup is navigation.
+        # Never infer this from a model label, screen motion or nearby text.
+        if (selection and not after and command.verb == "click"
+                and node.ControlTypeName in ("ListItemControl", "TreeItemControl")
+                and node.Name.strip() == selection and node.GetSelectionItemPattern()):
+            box = node.BoundingRectangle
+            if (box.left <= point[0] < box.right and box.top <= point[1] < box.bottom
+                    and edit_focus() == focus):
+                return focus, None
+        if node.ControlTypeName != "EditControl":
             return None
         if after and (not node.HasKeyboardFocus or not auto.ControlsAreSame(node, auto.GetFocusedControl())):
             return None

@@ -61,6 +61,35 @@ def test_thinking_setting_controls_both_stages(mode, fast, reflect):
     asyncio.run(llm.aclose())
 
 
+@pytest.mark.parametrize("host,proxy", [("api.openai.com", False), ("api.deepseek.com", False),
+                                        ("api.openai.com.example.org", True), ("localhost", True)])
+def test_only_custom_endpoints_probe_for_image_dedup_on_first_image(host, proxy):
+    paths = []
+    bodies = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "example", "max_model_len": 8192}], "image_dedup": True})
+        bodies.append(json.loads(request.content)["messages"][0]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            cfg = LLMConfig(base_url=f"https://{host}/v1", model="example")
+            client = UnifiedDualModeLLM(cfg, http_client=http)
+            assert await client.detect_max_model_len() == (8192 if proxy else None)
+            await client.reflect_low_thinking([{"role": "user", "content": "text"}])
+            assert "/_dedup_health" not in paths
+            image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,ZmFrZQ=="}}
+            for _ in range(2):
+                await client.reflect_low_thinking([{"role": "user", "content": [image]}])
+            assert paths.count("/v1/models") == paths.count("/_dedup_health") == int(proxy)
+            assert bodies[-1][0]["image_url"]["url"].startswith("cache://") == proxy
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("suffix", ["", "/v1/"])
 def test_deepseek_cloud_fast_path_and_reflection(suffix):
     requests = []
@@ -206,6 +235,50 @@ def test_fast_stream_raises_on_error_after_partial_action():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("ending", "complete"), [
+    ("", False),  # HTTP EOF with no terminal event
+    ('data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', False),
+    ('data: {"choices":[{"finish_reason":"content_filter"}]}\n\n', False),
+    ('data: {"choices":\n\ndata: [DONE]\n\n', False),
+    ('data: {"choices":[{"finish_reason":"stop"}]}\n\n', True),
+    ("data: [DONE]\n\n", True),
+])
+def test_only_completed_action_stream_flushes_last_coordinate(ending, complete):
+    from skydive_agent.actions.parser import LineActionParser
+
+    commands = []
+    calls = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"click 1 2\\nclick 350 5"}}]}\n\n'
+            assert commands == ["click 1 2"]  # Dispatch complete lines without waiting.
+            if complete:
+                yield b'data: {"choices":[{"delta":{"content":"68"}}]}\n\n'
+            yield ending.encode()
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, stream=Stream())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com"), http_client=http)
+            parser = LineActionParser()
+            async for chunk in llm.stream_fast_action([]):
+                commands.extend(cmd.raw for cmd in parser.feed(chunk))
+            commands.extend(cmd.raw for cmd in parser.flush())
+
+    if complete:
+        asyncio.run(run())
+        assert commands == ["click 1 2", "click 350 568"]
+    else:
+        with pytest.raises(RuntimeError):
+            asyncio.run(run())
+        assert commands == ["click 1 2"]
+    assert len(calls) == 1
+
+
 # === test_llm_fallback.py ===
 """Tests for automatic LLM failover when the primary endpoint becomes unreachable."""
 import asyncio
@@ -242,6 +315,42 @@ def test_load_config_reads_sibling_env_local_fallback(tmp_path, monkeypatch):
     assert cfg.llm.fallback_base_url == "https://api.example.com/v1"
     assert cfg.llm.fallback_model == "fallback-flash"
     assert cfg.llm.fallback_api_key_value == "dummy-token-123"
+
+
+@pytest.mark.parametrize("ending", ["stop", "length", "content_filter", "401"])
+def test_structured_output_limit_keeps_original_schema_and_retry_bound(ending):
+    from skydive_agent.llm.client import FastActionHTTPError, FastActionTruncatedError
+    bodies = []
+    messages = [{"role": "system", "content": "Return JSON with steps and completed."},
+                {"role": "user", "content": "Compare the two offers"}]
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if ending == "401" and len(bodies) == 2:
+            return httpx.Response(401, text="private response body")
+        reason = ending if len(bodies) == 2 or ending == "content_filter" else "length"
+        # Well-formed JSON is not trustworthy when the provider signals a cutoff.
+        value = dict(steps=["compare" if reason == "stop" else "partial"], completed=0)
+        message = dict(content=json.dumps(value), reasoning_content="untrusted prior content")
+        return httpx.Response(200, json=dict(choices=[dict(message=message, finish_reason=reason)]))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com"), http_client=client)
+            return await model.reflect_low_thinking(messages)
+
+    if ending == "stop":
+        assert json.loads(asyncio.run(run()).content)["steps"] == ["compare"]
+    else:
+        with pytest.raises({"401": FastActionHTTPError, "length": FastActionTruncatedError,
+                            "content_filter": RuntimeError}[ending]):
+            asyncio.run(run())
+    assert len(bodies) == (1 if ending == "content_filter" else 2)
+    if len(bodies) == 2:
+        assert bodies[1]["messages"] == messages
+        assert bodies[1]["thinking"]["type"] == "disabled"
+        assert bodies[1]["stream"] is False and bodies[1]["response_format"]["type"] == "json_object"
 
 
 def test_stream_fast_action_and_reflect_auto_failover_when_primary_offline():

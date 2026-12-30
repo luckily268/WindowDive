@@ -341,7 +341,7 @@ class _SkydiveWireExecutor:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
         if edit_guard is not None:
-            if verb != "type" or not self.can_short_edit():
+            if verb not in ("type", "click") or not self.can_short_edit():
                 return ActionResult(command=cmd, ok=False, error="edit_target_changed")
             return await self._local_executor().execute(cmd, frame, edit_guard=edit_guard)
 
@@ -1507,7 +1507,7 @@ class SkydiveAppSession(TaskControl):
                 await self.emit("live.transcript", role="user", text=partial, final=False)
                 if (self._windows_duplex() and self.runtime.is_idle and self._skills_allowed()
                         and self.runtime.cfg.agent.early_action_on_partial):
-                    self.runtime.warm_voice_model()
+                    self.runtime.warm_model()
                 # Only final ASR binds the utterance's pointer to a fresh frame.
                 if self._point_sampled or pointing:
                     return

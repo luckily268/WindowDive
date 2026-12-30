@@ -143,6 +143,19 @@ def test_frame_quality_preserves_native_pixels(edge, quality, expected, sampling
     assert image.size == (1280, 720)
 
 
+def test_identical_capture_timestamps_keep_both_images(monkeypatch, tmp_path):
+    stamp = cap.datetime(2026, 12, 30, 9, 0, 0, 999999)
+    monkeypatch.setattr(cap, "datetime", SimpleNamespace(now=lambda: stamp))
+    monkeypatch.setattr(cap, "desktop", lambda: tmp_path)
+    first = cap.deliver(Image.new("RGB", (20, 10), "red"))
+    second = cap.deliver(Image.new("RGB", (20, 10), "blue"))
+    paths = sorted(tmp_path.glob("*.png"))
+    assert len(paths) == 2 and paths[0].name in first and paths[1].name in second
+    for path, color in zip(paths, [(255, 0, 0), (0, 0, 255)]):
+        with Image.open(path) as image:
+            assert image.getpixel((0, 0)) == color
+
+
 def test_local_session_needs_no_model_and_restricts_remote(monkeypatch, tmp_path):
     from skydive_agent.actions.executor import DryRunExecutor
     from skydive_agent.agent.runtime import SkyDiveRuntime
@@ -236,6 +249,14 @@ def test_text_only_translation(monkeypatch, tmp_path):
     assert isinstance(skills.match_screen_task('截图翻译第二段'), str)
     reader = next(s for s in skills.discover()[0] if s.folder.name == 'reader')
     skills.toggle(reader)
+    unrelated = next(s for s in skills.discover()[0] if s.folder.name == 'word-count')
+    skills.toggle(unrelated)
+    checked = []
+    digest = skills._digest
+    def measure(folder):
+        checked.append(folder)
+        return digest(folder)
+    monkeypatch.setattr(skills, '_digest', measure)
     monkeypatch.setattr(cap.win, 'capture_windows_image', lambda: Image.new('RGB', (20, 10)))
     note = {'box': [0, 0, .7, .8], 'text': 'hello'}
     monkeypatch.setattr(skills, 'call_tool', AsyncMock(return_value={'structuredContent': {'regions': [note]}}))
@@ -245,6 +266,7 @@ def test_text_only_translation(monkeypatch, tmp_path):
         assert json.loads(messages[-1]['content']) == {'request': '第二段', 'paragraphs': [[0, 'hello']]}
         yield '{"index":0,"translation":"你好"}'
     request = skills.match_screen_task('截图翻译第二段')
+    assert checked == [reader.folder]
     text, notes = asyncio.run(skills.run_skill(request, SimpleNamespace(stream_fast_action=stream)))
     assert text == '你好' and notes[0]['box'] == note['box']
 

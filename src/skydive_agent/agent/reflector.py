@@ -38,7 +38,10 @@ def parse_reflection_json(raw: str) -> ReflectionDecision:
         obj["should_continue"] = obj.pop("need_continue")
     if "next_step" in obj and "next_action_plan" not in obj:
         obj["next_action_plan"] = obj.pop("next_step")
-    return ReflectionDecision.model_validate(obj)
+    decision = ReflectionDecision.model_validate(obj, strict=True)
+    if decision.should_continue and (decision.task_completed or not decision.next_action_plan.strip()):
+        raise ValueError("Conflicting or missing continuation instructions")
+    return decision
 
 
 @dataclass
@@ -117,8 +120,7 @@ class PostActionReflector:
         ) or "- (no commands executed)"
 
         frame_note = (
-            f"Post-action screenshot seq={post_action_frame.seq} ({post_action_frame.width}x{post_action_frame.height} px; "
-            f"use pixel coordinates X in 0..{post_action_frame.width}, Y in 0..{post_action_frame.height}) "
+            f"Post-action screenshot seq={post_action_frame.seq} ({post_action_frame.width}x{post_action_frame.height} px) "
             f"captured at {post_action_frame.ts_str} (saved in {history_path})."
             if post_action_frame is not None
             else f"No new screenshot attached (full history archived in {history_path})."
@@ -150,7 +152,7 @@ class PostActionReflector:
             f"{loop_block}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
-            "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
+            "Otherwise write a clear ordered milestone plan in next_action_plan (identify the next visible target for the executor to locate). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
         )
         return await self._run_reflect_turn(

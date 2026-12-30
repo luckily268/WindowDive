@@ -19,7 +19,7 @@ def edit_shortcut(command, goal):
     return keys == ["ctrl", "end"] and bool(re.search(r"追加|末尾|文末|\bappend\b", goal, re.I))
 
 
-def target_changed(before, after, command, space, *, simulated=False):
+def target_changed(before, after, command, space, *, on_decode_error=False):
     if not before or not after or after.ts <= before.ts or before.jpeg_bytes == after.jpeg_bytes:
         return False
     if (before.width, before.height) != (after.width, after.height):
@@ -34,10 +34,11 @@ def target_changed(before, after, command, space, *, simulated=False):
         diff = ImageChops.difference(thumbnail(before), thumbnail(after))
     except (ValueError, OSError, Image.DecompressionBombError):
         # Synthetic executors can supply opaque frame IDs instead of encoded pixels.
-        return simulated
+        return on_decode_error
     args = command.args
-    x, y = args.get("x", args.get("x2")), args.get("y", args.get("y2"))
-    if x is not None and y is not None:
+    points = [(args[k], args[v]) for k, v in (("x", "y"), ("x1", "y1"), ("x2", "y2"))
+              if k in args and v in args]
+    for x, y in points:
         w, h = (1000, 1000) if space == "normalized" else (after.width, after.height)
         cx, cy = round(x * 192 / max(1, w)), round(y * 108 / max(1, h))
         if not 0 <= cx <= 192 or not 0 <= cy <= 108:
@@ -48,11 +49,15 @@ def target_changed(before, after, command, space, *, simulated=False):
         if sum(region.histogram()[18:]) >= 10:
             return True
     central = diff.crop((10, 6, 182, 98))
-    return sum(central.histogram()[18:]) >= (1000 if x is not None else 12)
+    return sum(central.histogram()[18:]) >= (1000 if points else 12)
 
 
-def commit_risk(command, request, composed):
+SUBMISSION = "可能发送消息或提交内容"
+
+
+def commit_risk(command, request, composed, *, submit=False):
     """Identify common irreversible dispatches without asking on ordinary navigation."""
+    from .routing import _DESTRUCTIVE, _FINANCIAL, _SUBMIT, effect_request
     keys = {str(k).lower() for k in command.args.get("keys", [])}
     if keys & {"delete", "del"} and not composed:
         return "删除选中项目"
@@ -66,14 +71,14 @@ def commit_risk(command, request, composed):
     multiline = command.verb == "type" and any(c in command.args["text"] for c in "\r\n")
     if not (enter or click or multiline):
         return ""
-    financial = re.search(r"转账|付款|支付|下单|购买|\b(?:pay|purchase|transfer)\b", request, re.I)
-    destructive = re.search(r"永久删除|删除文件|卸载|覆盖|清空|\b(?:overwrite|delete|uninstall)\b", request, re.I)
-    sending = re.search(r"发送|发给|发条|发个|发消息|发邮件|发微信|给.{1,15}发|回复|提交|发布|上传|"
-                        r"\b(?:send|reply|submit|publish|upload)\b", request, re.I)
-    if financial or destructive:
-        return "可能产生交易" if financial else "可能删除或覆盖内容"
-    if sending and (enter or multiline or composed or re.search(r"点击|按钮|确认发送|直接发送|\bclick\b", request, re.I)):
-        return "可能发送消息或提交内容"
+    intent = "\n".join(effect_request(line) for line in request.splitlines())
+    if _FINANCIAL.search(intent):
+        return "可能产生交易"
+    if _DESTRUCTIVE.search(intent):
+        return "可能删除或覆盖内容"
+    if (submit or _SUBMIT.search(intent)) and (
+            enter or multiline or composed or re.search(r"点击|按钮|确认发送|直接发送|发出|发到|\bclick\b", intent, re.I)):
+        return SUBMISSION
     return ""
 
 

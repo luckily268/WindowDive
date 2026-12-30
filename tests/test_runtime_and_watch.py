@@ -789,6 +789,63 @@ class _ToggleLLM:
         return None
 
 
+def test_model_window_probe_overlaps_capture_and_survives_interruption(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    import httpx
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.policy import TaskPolicy
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.agent.device_target = "windows"
+        cfg.agent.dry_run = cfg.agent.auto_capture_screen = False
+        pending, captured, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def probe():
+            pending.set()
+            await release.wait()
+            return 32768
+
+        async def capture(seq):
+            await pending.wait()
+            captured.set()
+            return ScreenFrame(b"synthetic", 320, 180, seq)
+
+        async def respond(messages):
+            yield 'say "ok"\ndone "ok"\n'
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(503))) as http:
+            model = UnifiedDualModeLLM(cfg.llm, http_client=http)
+            model.detect_max_model_len = AsyncMock(side_effect=probe)
+            model.stream_fast_action = respond
+            rt = SkyDiveRuntime(cfg, llm=model, asr=MockASR(), executor=DryRunExecutor(),
+                                history=HistoryStore(tmp_path, session_id="overlap"), fresh_frame_provider=capture)
+            try:
+                question = "什么是 Excel"
+                await rt.begin_policy(TaskPolicy("auto", question, False), question)
+                assert (await rt.submit_text(question, wait=True))["status"] == "completed"
+                model.detect_max_model_len.assert_not_called()
+                assert not captured.is_set()
+                goal = "查看屏幕上的标题"
+                await rt.begin_policy(TaskPolicy("auto", goal, False), goal)
+                await rt.submit_text(goal, wait=False)
+                await asyncio.wait_for(captured.wait(), 2)
+                await rt.stop_current(reason="superseded_by_new_input")
+                assert not rt._server_probe.cancelled()
+                release.set()
+                await rt.begin_policy(TaskPolicy("auto", goal, False), goal)
+                await asyncio.wait_for(rt.submit_text(goal, wait=True), 3)
+                model.detect_max_model_len.assert_awaited_once()
+                assert rt._server_cap == 32768 and rt._server_probe is None
+            finally:
+                await rt.aclose()
+
+    asyncio.run(run())
+
+
 def test_windows_first_step_requests_new_frame_even_with_idle_desktop_cache(tmp_path):
     old = _fresh_jpeg((20, 30, 40))
     page = _fresh_jpeg((230, 180, 40))
