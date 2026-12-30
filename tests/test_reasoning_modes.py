@@ -50,6 +50,42 @@ def test_modes():
     assert TaskPolicy("standard", "继续", False).recall
     assert TaskPolicy("standard", "多步", True).plan
     assert not TaskPolicy("speed", "查看历史记录", True).archive
+    assert TaskPolicy("auto", "继续上次的操作", False).recall
+    assert TaskPolicy("auto", "回放历史记录", True).archive
+
+
+@pytest.mark.parametrize("goal,expected,preflight", [
+    ("比价", "deep", True),
+    ("在输入框里填写原文「导出数据然后逐个发送给对比清单中的每个人」，只填写草稿", "standard", False),
+])
+def test_auto_route_preserves_dependencies_and_quoted_payload(tmp_path, goal, expected, preflight):
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.device_target = "windows"
+        model = NS(initial_task=AsyncMock())
+        base = SkyDiveRuntime(cfg, llm=model, asr=MockASR(), executor=DryRunExecutor())
+        ws = AsyncMock()
+        ws.client, ws.headers = NS(host="127.0.0.1"), {}
+        session = SkydiveAppSession(ws, base)
+        rt = session.runtime
+        rt.submit_text = AsyncMock()
+        try:
+            await session.handle_json(json.dumps({"type":"session.create", "data":{
+                "mode":"drive", "reasoning_mode":"auto", "capabilities":["windows_skills_v1","task_plan_v1"]}}))
+            for supported in (True, False):
+                rt.llm.supports_action_routing = supported
+                await session._start_task(goal, source="text")
+                assert rt.policy.automatic and rt.policy.key == expected
+                assert (rt.plan is not None) == preflight
+                if supported:
+                    assert not rt.policy.recall
+            rt.llm.initial_task.assert_not_awaited()
+        finally:
+            await rt.aclose()
+            await base.aclose()
+    asyncio.run(run())
 
 
 def test_layers(tmp_path):
@@ -119,7 +155,7 @@ def test_runtime_limit_and_switch(tmp_path):
         rt = session.runtime
         rt.executor = DryRunExecutor()
         rt._frame_provider = None
-        rt._fresh_frame_provider = lambda seq: ScreenFrame(b"fake", 2, 2, seq)
+        rt._fresh_frame_provider = lambda seq: ScreenFrame(b"fake", 1280, 720, seq)
         try:
             await session.handle_json(json.dumps({"type":"session.create", "data":{
                 "mode":"drive", "reasoning_mode":"speed", "capabilities":["windows_skills_v1","task_plan_v1"]}}))
@@ -244,7 +280,13 @@ def test_completed_plan_learns_locally(tmp_path, persistent, dry, expected):
     asyncio.run(run())
 
 
-def test_invalid_reflection_rechecks_without_replaying(tmp_path):
+@pytest.mark.parametrize("invalid", [
+    "broken",
+    '{"task_completed":true,"should_continue":true,"next_action_plan":"click 1 2"}',
+    '{"task_completed":false,"should_continue":true,"next_action_plan":" "}',
+    '{"task_completed":"true","should_continue":false,"next_action_plan":""}',
+])
+def test_invalid_reflection_rechecks_without_replaying(tmp_path, invalid):
     class Broken:
         last_usage = {}
         last_ttft_ms = 0
@@ -258,7 +300,7 @@ def test_invalid_reflection_rechecks_without_replaying(tmp_path):
         async def reflect_low_thinking(self, messages):
             self.checks += 1
             if self.checks == 1:
-                return LLMCallResult("broken")
+                return LLMCallResult(invalid)
             return LLMCallResult('{"task_completed":false,"should_continue":false,"next_action_plan":"请指定文件"}')
 
     async def run():

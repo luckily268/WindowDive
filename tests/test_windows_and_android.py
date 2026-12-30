@@ -552,6 +552,13 @@ class _FakeWin32Env:
         env = self
 
         class User32:
+            def GetCursorPos(self, ptr):
+                move = next(item for item in reversed(env.sent_inputs)
+                            if item["type"] == "mouse" and item["flags"] & win_mod.MOUSEEVENTF_MOVE)
+                ptr._obj.x = round(move["dx"] * (env.width - 1) / 65535)
+                ptr._obj.y = round(move["dy"] * (env.height - 1) / 65535)
+                return 1
+
             def SetProcessDpiAwarenessContext(self, _ctx: Any) -> int:
                 env.dpi_aware = True
                 return 1
@@ -642,6 +649,68 @@ class _FakeWin32Env:
         self.windll = SimpleNamespace(user32=User32(), gdi32=Gdi32(), shcore=Shcore())
 
 
+@pytest.mark.parametrize("failure,expected", [
+    ("unreadable", []), ("moved", []), ("second", ["down", "up"]), ("partial", ["down", "up"]),
+    ("blocked_second", ["down", "up"]), ("drag", []), ("drag_interrupted", ["down", "up"]),
+    ("mouse_down", []), ("scroll", []),
+])
+def test_click_checks_physical_landing_before_button_down(monkeypatch, failure, expected):
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    monkeypatch.setattr(win_mod, "check_windows_uipi_target", lambda *a: (True, ""))
+    user = fake.windll.user32
+    original = user.GetCursorPos
+    buttons = []
+
+    def cursor(ptr):
+        if failure == "unreadable":
+            return 0
+        original(ptr)
+        if failure in ("moved", "drag", "mouse_down", "scroll") or (failure in ("second", "drag_interrupted") and buttons):
+            ptr._obj.x += 12
+        return 1
+
+    send = user.SendInput
+
+    def send_some(count, arr, size):
+        if failure == "blocked_second" and buttons:
+            return 0
+        sent = 1 if failure == "partial" else count
+        arr = ctypes.cast(arr, ctypes.POINTER(_INPUT))
+        for i in range(sent):
+            flags = arr[i].u.mi.dwFlags
+            if flags in (win_mod.MOUSEEVENTF_LEFTDOWN, win_mod.MOUSEEVENTF_LEFTUP):
+                buttons.append("down" if flags == win_mod.MOUSEEVENTF_LEFTDOWN else "up")
+        return send(sent, arr, size)
+
+    monkeypatch.setattr(user, "GetCursorPos", cursor)
+    monkeypatch.setattr(user, "SendInput", send_some)
+    cmd = parse_action_line({"drag": "drag 80 60 220 75", "drag_interrupted": "drag 80 60 220 75",
+                             "mouse_down": "mouse_down 80 60", "scroll": "scroll 80 60 0 100"}.get(
+                                failure, "double_click 80 60"))
+    res = asyncio.run(WindowsExecutor().execute(cmd, ScreenFrame(b"fake", 320, 180)))
+    assert not res.ok and res.error == ("partial_input" if expected else "pointer_moved")
+    assert buttons == expected
+
+
+def test_failure_after_first_unicode_chunk_is_partial_input(monkeypatch):
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    monkeypatch.setattr(win_mod, "check_windows_uipi_target", lambda *a: (True, ""))
+    sizes = []
+
+    def send_some(count, arr, size):
+        sizes.append(count)
+        return count if len(sizes) == 1 else 0
+
+    monkeypatch.setattr(fake.windll.user32, "SendInput", send_some)
+    cmd = parse_action_line('type "' + "测" * 40 + '"')
+    res = asyncio.run(WindowsExecutor().execute(cmd, ScreenFrame(b"fake", 320, 180)))
+    assert sizes == [64, 16] and not res.ok and res.error == "partial_input"
+
+
 def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
     from unittest.mock import AsyncMock
     monkeypatch.setattr(win_mod.app_windows, "reuse", AsyncMock(return_value=False))
@@ -674,6 +743,11 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
             result = await ex.execute(parse_action_line(raw), ref_frame, edit_guard=lambda: allowed)
             assert not result.ok and result.error == "edit_target_changed"
         assert not fake.sent_inputs
+        result = await ex.execute(parse_action_line("click 10 20"), ref_frame, edit_guard=lambda: False)
+        assert not result.ok and result.error == "edit_target_changed"
+        assert not any(event["flags"] & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP)
+                       for event in fake.sent_inputs if event["type"] == "mouse")
+        fake.sent_inputs.clear()
         for raw in (
             "click 160 90",
             "right_click 80 45",

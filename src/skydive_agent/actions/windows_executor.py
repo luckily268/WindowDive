@@ -1015,6 +1015,16 @@ class WindowsExecutor:
         sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))  # type: ignore[attr-defined]
         if sent == 0:
             raise RuntimeError("Win32 SendInput returned 0 (target window may be running elevated as Administrator)")
+        if sent != len(items):
+            # A partially delivered pair can leave a button or Unicode key held.
+            # Release only the outstanding up event. Never resend the down event.
+            if 0 < sent < len(items):
+                next_event = items[sent]
+                if ((next_event.type == INPUT_MOUSE and next_event.u.mi.dwFlags in
+                     (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP))
+                        or (next_event.type == INPUT_KEYBOARD and next_event.u.ki.dwFlags & KEYEVENTF_KEYUP)):
+                    ctypes.windll.user32.SendInput(1, ctypes.byref(next_event), ctypes.sizeof(_INPUT))
+            raise RuntimeError("partial_input")
 
     def _mouse_input(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
         inp = _INPUT()
@@ -1083,6 +1093,14 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
+    @staticmethod
+    def _check_landing(px, py):
+        # User takeover and cursor confinement can redirect an absolute move.
+        point = _POINT()
+        if (not ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+                or max(abs(point.x - px), abs(point.y - py)) > 1):
+            raise RuntimeError("pointer_moved")
+
     def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> None:
         check_dispatch()
         enable_windows_dpi_awareness()
@@ -1108,6 +1126,8 @@ class WindowsExecutor:
             _guard_uipi(px, py)
             self._move_abs(px, py)
             time.sleep(0.01)
+            if edit_guard is not None and not edit_guard():
+                raise RuntimeError("edit_target_changed")
             btn = "right" if verb == "right_click" else str(cmd.args.get("button", "left")).lower()
             if btn == "right":
                 down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
@@ -1115,18 +1135,24 @@ class WindowsExecutor:
                 down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
             else:
                 down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
-            check_dispatch()
-            self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
-            if verb == "double_click":
-                time.sleep(0.035)
-                check_dispatch()
-                self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+            for index in range(2 if verb == "double_click" else 1):
+                if index:
+                    time.sleep(0.035)
+                try:
+                    self._check_landing(px, py)
+                    check_dispatch()
+                    self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+                except RuntimeError as exc:
+                    if index:
+                        raise RuntimeError("partial_input") from exc
+                    raise
             return
 
         if verb == "mouse_down":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
             self._move_abs(px, py)
+            self._check_landing(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
@@ -1143,6 +1169,7 @@ class WindowsExecutor:
             _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
             time.sleep(0.015)
+            self._check_landing(x1, y1)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             try:
                 steps = 14
@@ -1153,6 +1180,9 @@ class WindowsExecutor:
                     ax, ay = normalize_to_win32_absolute(ix, iy, vbounds)
                     self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                     time.sleep(0.01)
+                    self._check_landing(ix, iy)
+            except RuntimeError as exc:
+                raise RuntimeError("partial_input") from exc
             finally:
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
@@ -1213,6 +1243,7 @@ class WindowsExecutor:
                 ticks = scroll_pixels_to_ticks(dx)
                 events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
+                self._check_landing(px, py)
                 self._send_inputs(events)
             return
 
@@ -1225,8 +1256,13 @@ class WindowsExecutor:
                 raise RuntimeError("edit_target_changed")
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
-                check_dispatch()
-                self._send_inputs(events[idx : idx + 64])
+                try:
+                    check_dispatch()
+                    self._send_inputs(events[idx : idx + 64])
+                except RuntimeError as exc:
+                    if idx:
+                        raise RuntimeError("partial_input") from exc
+                    raise
                 if idx + 64 < len(events):
                     time.sleep(0.008)
             return

@@ -9,8 +9,9 @@ from .. import windows_skills as skills
 from ..timing import route, timed
 
 _END = r"(?![a-z0-9_-]|\.[a-z0-9])"
-_START = (r"(?:^|[\s、，,；;“「\"'（(]|(?<=\.xlsx)(?:和|与|以及)|"
-          r"^(?:调用技能\s*)?(?:请帮我|帮我|请)?(?:对比|核对|比较|比对|检查|核验|查看|读取|打开)(?:工作簿)?)")
+_CHECK = re.compile(r"^(?:调用技能\s*)?(?:请帮我|帮我|请)?(?:对比|核对|比较|比对|检查|核验|查看|读取|打开|"
+                    r"compare\b|check\b|verify\b|/checkxlsx\b)(?:工作簿)?\s*", re.I)
+_SEPARATOR = re.compile(r"(?:(?<=\.xlsx)|(?<=\.xlsx[”」\"']))\s*(?:、|和|与|以及|\band\b|\s+)\s*", re.I)
 
 
 def multiple_workbooks(text):
@@ -94,12 +95,29 @@ def _name(query):
 
 
 def requested_workbook(request, query):
+    """Only a direct file list is eligible for implicit scope, never a mention in prose."""
     name = query.partition("|")[0].strip()
     path = PureWindowsPath(name)
+    match = _CHECK.match(request.strip())
+    if not match:
+        return False
+    # A new clause can describe exclusions. It cannot extend the implicit grant,
+    # even when it contains another list of filenames.
+    direct = re.split(r"[,，;；。！？!?\r\n]", request.strip()[match.end():], maxsplit=1)[0].rstrip(".")
+    names = []
+    for token in _SEPARATOR.split(direct):
+        candidate = token.strip()
+        if candidate[:1] + candidate[-1:] in ("“”", "「」", '""', "''"):
+            candidate = candidate[1:-1]
+        elif any(c.isspace() for c in candidate):
+            break
+        if not candidate.casefold().endswith(".xlsx"):
+            break
+        names.append(candidate.casefold())
     return (query.isprintable() and len(query) <= 200 and path.name == name
             and path.suffix.lower() == ".xlsx" and not path.is_reserved()
             and not any(c in name for c in ':*?"<>')
-            and bool(re.search(_START + re.escape(name) + _END, request, re.I)))
+            and name.casefold() in names)
 
 
 def _validate(plan, item, queries):
@@ -125,8 +143,8 @@ def _validate(plan, item, queries):
 async def run_checks(plan, runtime, item, queries):
     """Collect separate grants, then run at most two isolated MCPs at a time.
 
-    Do not publish partial results from a cancelled or superseded request.
-    Calls count against the budget as they are actually dispatched.
+    Return valid reports in request order, including negative findings. Missing
+    reports must block completion. Cancellation or a changed grant drops all.
     """
     _validate(plan, item, queries)
     revision = tuple(plan.updates)
@@ -135,10 +153,6 @@ async def run_checks(plan, runtime, item, queries):
     # Word counts are deterministic. Never cache file, browser or screen observations here.
     cached = {q: plan.text_counts[item.digest, q] for q in queries
               if counting and (item.digest, q) in plan.text_counts}
-    pending = [q for q in queries if q not in cached]
-    if not all(policy.allow_tool(i) if policy else i < 12
-               for i in range(plan.calls, plan.calls + len(pending))):
-        raise skills.SkillError("剩余技能调用额度不足，未执行并行核验。")
 
     async def ready():
         await runtime._resume_event.wait()
@@ -146,17 +160,35 @@ async def run_checks(plan, runtime, item, queries):
         if plan.denied or revision != tuple(plan.updates) or (cancel and cancel.is_set()):
             raise asyncio.CancelledError
 
-    for query in queries:
+    reused = []
+    if plan.pending_batch and not counting:
+        await ready()
+        await skills._check_approval(item)
+        for query in queries:
+            await ready()
+            report = plan.checks.get(query)
+            if (report and report.get("文件摘要") and plan.automatic_read(runtime, item, query)
+                    and await asyncio.to_thread(plan.verifier.unchanged, query, report)):
+                reused.append(query)
+        route("resume_checks")
+
+    pending = [q for q in queries if q not in cached and q not in reused]
+    if not all(policy.allow_tool(i) if policy else i < 12
+               for i in range(plan.calls, plan.calls + len(pending))):
+        raise skills.SkillError("剩余技能调用额度不足，未执行并行核验。")
+
+    for query in pending:
         await ready()
         await skills._check_approval(item)
         if not await plan.authorize(runtime, item, query):
             raise skills.SkillError("未取得全部核验授权，本组工作簿均未读取。")
 
     label = "统计文本" if counting else "核验工作簿"
-    done = len(cached)
+    done = len(cached) + len(reused)
     await plan.show(runtime, f"并行{label} · {done}/{len(queries)}" + (f" · 复用 {done} 项" if done else ""))
     route("parallel_checks")
     slots = asyncio.Semaphore(2)
+    timed_out = set()
 
     async def read(query):
         nonlocal done
@@ -164,11 +196,21 @@ async def run_checks(plan, runtime, item, queries):
             await ready()
             plan.calls += 1
             # run_skill validates the live grant and tool digest again.
-            text, _ = await skills.run_skill((item, query), runtime.llm, confirmed=True)
-            if not counting:
-                report = json.loads(text)
-                if not isinstance(report, dict) or type(report.get("通过")) is not bool:
-                    raise skills.SkillError("核验结果格式错误，请检查工作簿。")
+            try:
+                text, _ = await skills.run_skill((item, query), runtime.llm, confirmed=True)
+                if not counting:
+                    report = json.loads(text)
+                    if not isinstance(report, dict) or type(report.get("通过")) is not bool:
+                        return None
+            except TimeoutError:
+                timed_out.add(query)
+                return None
+            except skills.SkillError:
+                # A per-file failure is recoverable; revocation is not.
+                await skills._check_approval(item)
+                return None
+            except (OSError, ValueError, TypeError):
+                return None
             await ready()
             done += 1
             await plan.show(runtime, f"并行{label} · {done}/{len(queries)}")
@@ -177,16 +219,33 @@ async def run_checks(plan, runtime, item, queries):
     jobs = [asyncio.create_task(read(query)) for query in pending]
     try:
         results = await asyncio.gather(*jobs)
-        await ready()
-        cached.update(zip(pending, results))
-        if counting:
-            for query in pending:
-                plan.text_counts[item.digest, query] = cached[query]
-            while len(plan.text_counts) > 16:
-                plan.text_counts.pop(next(iter(plan.text_counts)))
-        return [cached[q] for q in queries]
     finally:
         for job in jobs:
             if not job.done():
                 job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+
+    # First attempts have priority. Never reuse a single-operation grant.
+    for i, query in enumerate(pending):
+        if query not in timed_out or not policy or not plan.automatic_read(runtime, item, query):
+            continue
+        await ready()
+        if not policy.allow_tool(plan.calls):
+            break
+        await skills._check_approval(item)
+        route("parallel_retry")
+        results[i] = await read(query)
+    await skills._check_approval(item)
+    await ready()
+    for query in reused:
+        plan.checks[query].pop("stale", None)
+    completed = {q: text for q, text in zip(pending, results) if text is not None}
+    if not counting:
+        return completed
+    if len(completed) != len(pending):
+        raise skills.SkillError("部分文本统计未取得结果，已暂停。")
+    for query, text in completed.items():
+        plan.text_counts[item.digest, query] = text
+    while len(plan.text_counts) > 16:
+        plan.text_counts.pop(next(iter(plan.text_counts)))
+    return {q: cached[q] if q in cached else completed[q] for q in queries}

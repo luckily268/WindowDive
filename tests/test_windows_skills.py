@@ -34,6 +34,159 @@ def test_published_manifest_contract():
     assert json.loads((skills.bundled() / "skill.schema.json").read_text("utf-8")) == skills.Manifest.model_json_schema()
 
 
+def test_digest_preserves_existing_approvals_and_still_reads_every_file(tmp_path):
+    import hashlib
+    import os
+
+    root = tmp_path / "managed"
+    for name in ("server.py", "tools.json", "packages/deep/code.py", "packages/__pycache__/code.pyc", "a.txt"):
+        file = root / name
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_bytes(b"old")
+    legacy = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            legacy.update(path.relative_to(root).as_posix().encode() + b"\0")
+            legacy.update(hashlib.sha256(path.read_bytes()).digest())
+    assert skills._digest(root) == legacy.hexdigest()
+    nested = root / "packages/deep/code.py"
+    before = nested.stat()
+    nested.write_bytes(b"new")
+    os.utime(nested, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert skills._digest(root) != legacy.hexdigest()
+
+
+@pytest.fixture
+def managed_counter():
+    folder = skills.home() / "skills/managed-counter"
+    shutil.copytree(skills.bundled() / "word-count", folder)
+    spec = skills.Manifest(version=1, id="managed-mcp", name="counter", prefixes=["计数测试"],
+                           command="server.py", tool="managed_dispatch", arguments={"request": "$input"})
+    (folder / "skill.json").write_text(spec.model_dump_json(), "utf-8")
+    schema = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+    (folder / "tools.json").write_text(json.dumps({"count": schema}), "utf-8")
+    enable("managed-mcp")
+    item = next(s for s in skills.discover()[0] if s.folder == folder)
+    return item, json.dumps({"name": "count", "arguments": {"text": "test"}})
+
+
+@pytest.mark.parametrize("change", ["catalog", "revoked", "changed", "during_list", "timeout"])
+def test_managed_session_rechecks_grants_and_never_replays(managed_counter, monkeypatch, change):
+    item, _ = managed_counter
+    events = []
+    rpc = skills._rpc
+
+    async def observe(proc, number, method, params):
+        events.append((proc, number, method))
+        if change == "timeout" and number == 5:
+            async with asyncio.timeout(.01):
+                await asyncio.Event().wait()
+        reply = await rpc(proc, number, method, params)
+        if number == 4:
+            if change == "catalog":
+                reply["tools"][0]["name"] = "other"
+            if change == "during_list":
+                skills.toggle(item)
+        return reply
+    monkeypatch.setattr(skills, "_rpc", observe)
+
+    async def run():
+        async with skills.managed_session():
+            assert "英文 1 词" in (await skills.run_skill(managed_counter, None, confirmed=True))[0]
+            proc = events[0][0]
+            assert proc.returncode is None
+            if change == "revoked":
+                skills.toggle(item)
+            if change == "changed":
+                (item.folder / "server.py").write_bytes(b"raise AssertionError")
+            with pytest.raises(TimeoutError if change == "timeout" else skills.SkillError):
+                await skills.run_skill(managed_counter, None, confirmed=True)
+            if change == "timeout":
+                assert await asyncio.wait_for(proc.wait(), 2) != 0
+        assert proc.returncode is not None
+        assert {p for p, _, _ in events} == {proc}
+        assert [n for _, n, m in events if m == "tools/call"] == ([3, 5] if change == "timeout" else [3])
+    asyncio.run(run())
+
+
+def test_managed_session_is_local_to_planning_task(managed_counter, monkeypatch):
+    calls = []
+    rpc = skills._rpc
+
+    async def observe(proc, number, method, params):
+        if method == "tools/call":
+            calls.append((proc, number))
+        return await rpc(proc, number, method, params)
+    monkeypatch.setattr(skills, "_rpc", observe)
+
+    async def run():
+        async with skills.managed_session():
+            await skills.run_skill(managed_counter, None, confirmed=True)
+            await asyncio.create_task(skills.run_skill(managed_counter, None, confirmed=True))
+            await skills.run_skill(managed_counter, None, confirmed=True)
+            assert calls[1][0].returncode is not None
+        async with skills.managed_session():
+            await skills.run_skill(managed_counter, None, confirmed=True)
+        assert calls[2] == (calls[0][0], 5)
+        assert len({p for p, _ in calls}) == 3 and all(p.returncode == 0 for p, _ in calls)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["separate", "inline", "repair", "duplicate", "denied", "revised"])
+def test_managed_planning_round(managed_counter, monkeypatch, mode):
+    from skydive_agent.agent.planner import Plan
+    from skydive_agent.timing import TaskTiming
+
+    calls = []
+    rpc = skills._rpc
+
+    async def observe(proc, number, method, params):
+        if method == "tools/call":
+            calls.append((proc, params["arguments"]["text"]))
+        return await rpc(proc, number, method, params)
+    monkeypatch.setattr(skills, "_rpc", observe)
+    plan = Plan("统计两段文字")
+    plan.confirm = AsyncMock(side_effect=[True, mode != "denied"])
+    step = dict(steps=["第一段", "第二段", "报告"], completed=0, tool=1, query="count")
+    first, second = {"text": "one"}, {"text": "two words"}
+    replies = [dict(step, arguments=first), dict(step, completed=1, arguments=second)]
+    if mode == "separate":
+        replies = [step, first, dict(step, completed=1), second]
+    elif mode in ("repair", "revised"):
+        replies[1]["arguments"] = {"text": 3}
+        replies.append(second)
+    elif mode == "duplicate":
+        replies[1]["arguments"] = first
+    replies.append(dict(steps=step["steps"], completed=2))
+
+    async def model(messages):
+        if mode == "revised" and len(replies) == 2:
+            plan.supplement("只统计第一段")
+        return SimpleNamespace(content=json.dumps(replies.pop(0)))
+
+    async def run():
+        rt = SimpleNamespace(llm=SimpleNamespace(reflect_low_thinking=AsyncMock(side_effect=model)),
+                             _resume_event=asyncio.Event(), _emit=AsyncMock())
+        rt._resume_event.set()
+        timing = TaskTiming("planner")
+        with timing.bind():
+            if mode == "revised":
+                with pytest.raises(asyncio.CancelledError):
+                    await plan.advance(rt)
+            else:
+                await plan.advance(rt)
+        assert len({p for p, _ in calls}) == 1 and calls[0][0].returncode is not None
+        assert (calls[0][0].returncode != 0) == (mode == "revised")
+        if mode in ("duplicate", "denied", "revised"):
+            assert len(calls) == 1 and (plan.denied or mode == "revised")
+            return
+        assert [text for _, text in calls] == ["one", "two words"]
+        assert plan.confirm.await_count == 2 and plan.completed == 2
+        assert "two words" in plan.confirm.await_args.args[1]
+        assert timing.phases["planner_model"][0] == {"inline": 3, "repair": 4, "separate": 5}[mode]
+    asyncio.run(run())
+
+
 def test_external_annotation_tool_without_screen(monkeypatch):
     path = skills.home() / "skills/example"
     shutil.copytree(skills.bundled() / "word-count", path)

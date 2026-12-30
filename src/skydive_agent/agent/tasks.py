@@ -64,6 +64,12 @@ class TaskShelf:
                        for k, v in job.items() if k != "evidence"}
             if "evidence" in job:
                 payload["evidence"] = clean_captures(job["evidence"])
+            # A verifier fingerprint can contain a run of eight digits. Keep
+            # this typed field only, never exempt user text from redaction.
+            for query, report in job.get("checks", {}).items():
+                digest = report.get("文件摘要")
+                if isinstance(digest, str) and re.fullmatch("[0-9a-f]{16}", digest):
+                    payload["checks"][query]["文件摘要"] = digest
             receipt = job.get("desktop_receipt")
             if isinstance(receipt, dict):
                 from ..native_capture import CAPTURE_FILE
@@ -120,7 +126,7 @@ class TaskShelf:
                        review_required=plan.review_required, evidence_page=plan.evidence_page,
                        review_feedback=plan.review_feedback, review_progress=plan.review_progress,
                        review_retries=plan.review_retries, repairs=plan.repairs, repair_gaps=plan.repair_gaps,
-                       pending_recheck=plan.pending_recheck, prior_facts=plan.prior_facts,
+                       pending_recheck=plan.pending_recheck, pending_batch=plan.pending_batch, prior_facts=plan.prior_facts,
                        control_scan_done=plan.control_scan_done, controls_unavailable=plan.controls_unavailable,
                        verification_issue=plan.failed_check(), results=plan.results[-6:], checks=plan.checks, evidence=plan.evidence,
                        updates=plan.updates, calls=plan.calls,

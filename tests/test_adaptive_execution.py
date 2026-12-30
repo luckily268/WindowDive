@@ -32,6 +32,9 @@ def test_observation_ignores_unrelated_animation_and_old_frames():
     assert not target_changed(frame(1), frame(2, (301, 5, 358, 40)), cmd, "pixel")
     assert not target_changed(frame(2), frame(1, (80, 70, 120, 103)), cmd, "pixel")
     assert target_changed(frame(1), frame(2, (80, 70, 120, 103)), cmd, "pixel")
+    drag = parse_action_line("drag 100 90 300 160")
+    assert target_changed(frame(1), frame(2, (80, 70, 120, 103)), drag, "pixel")
+    assert target_changed(frame(1), frame(2, (285, 145, 315, 175)), drag, "pixel")
 
 
 def test_shipped_template_and_strict_override(tmp_path):
@@ -86,6 +89,36 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
 
+@pytest.mark.parametrize("failure", ["pointer_moved", "partial_input"])
+def test_user_takeover_or_partial_input_pauses_without_replay(tmp_path, monkeypatch, failure):
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.types import ActionResult
+
+    async def interrupted(self, cmd, frame):
+        self.executed.append(cmd)
+        return ActionResult(cmd, ok=False, error=failure)
+
+    monkeypatch.setattr(DryRunExecutor, "execute", interrupted)
+    model = Replay(['click 4 7\ntype "draft"\npress enter'])
+    rt, result = asyncio.run(replay(tmp_path, "点击输入框", model))
+    assert result["status"] == "paused"
+    assert failure in result["timing"]["routes"]
+    assert [c.raw for c in rt.executor.executed] == ["click 4 7"]
+    assert len(model.prompts) == 1
+
+    async def restart():
+        app = await session(tmp_path, Replay([]))
+        try:
+            saved, = app.runtime.shelf.available()
+            assert bool(saved["inflight"]) == (failure == "partial_input")
+            if failure == "partial_input":
+                await app._route_final_voice("恢复任务一")
+                assert app.runtime.is_idle and not app.runtime.executor.executed
+        finally:
+            await app.runtime.aclose()
+    asyncio.run(restart())
+
+
 @pytest.mark.parametrize("review,count,status", [
     ("default", 1, "executed"), ("always", 2, "completed"), ("smart", 1, "executed")
 ])
@@ -105,6 +138,8 @@ def test_question_does_not_capture_or_act(tmp_path):
     rt._fresh_frame_provider.assert_not_called()
     assert result["status"] == "completed"
     assert "reflection" not in result["timing"]["phases"]
+    assert result["timing"]["first_action_ms"] is None
+    assert 0 <= result["timing"]["first_response_ms"] <= result["timing"]["elapsed_ms"]
 
 
 @pytest.mark.parametrize("action", ["press enter", "hotkey ctrl+enter", "click 3 5"])
@@ -127,6 +162,63 @@ def test_sensitive_action_requires_foreground_evidence(tmp_path, actions):
     rt, result = asyncio.run(replay(tmp_path, "给微信小陈回复下午见", Replay(actions)))
     assert result["timing"]["phases"]["reflection"]["count"] == 1
     rt.defer_review.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["send", "deny", "draft", "personal", "semantic", "unknown", "focus"])
+def test_navigation_and_submission_boundaries(tmp_path, monkeypatch, case):
+    import test_adaptive_execution as replay_module
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent import runtime
+
+    original_session = session
+    execute = DryRunExecutor.execute
+    confirm = AsyncMock(return_value=case == "send")
+    focus = (10, 20)
+
+    async def with_client(*args, **kwargs):
+        s = await original_session(*args, **kwargs)
+        s.client_capabilities = set(s.client_capabilities) | {"desktop_consent_v1"}
+        s.runtime._confirm_dispatch = confirm
+        return s
+
+    async def guarded(self, cmd, frame, *, edit_guard=None):
+        if cmd.raw in ("click 3 5", "click 6 8"):
+            assert edit_guard and edit_guard()
+        return await execute(self, cmd, frame)
+
+    def inspect(cmd, frame, space, *, after, selection):
+        if case == "unknown":
+            return None
+        if cmd.raw == "click 3 5" and selection == "小陈":
+            return focus, None
+        if cmd.raw == "click 6 8":
+            return focus, ("empty",)
+
+    monkeypatch.setattr(replay_module, "session", with_client)
+    monkeypatch.setattr(DryRunExecutor, "can_short_edit", lambda self: True, raising=False)
+    monkeypatch.setattr(DryRunExecutor, "execute", guarded)
+    monkeypatch.setattr(runtime, "inspect_edit", inspect)
+    monkeypatch.setattr(runtime, "edit_focus", lambda: (10, 21) if case == "focus" else focus)
+    goal = {"draft": "打开微信，查找小陈的聊天框，输入“我到了”，不要发送",
+            "personal": "打开微信，找到小陈，在输入框写好“我到了”，我自己发。",
+            "semantic": "找小陈，写好“我到了”，剩下的交给我"}.get(case, "给小陈发送“我到了”")
+    actions = ['click 1 1', '# state: progress 搜索框获焦\ntype "小陈"',
+               '# state: progress 列表显示小陈\nclick 3 5',
+               '# state: progress 小陈聊天窗口\nclick 6 8',
+               '# state: progress 聊天输入框获焦\ntype "我到了"',
+               '# state: progress 草稿已填写\npress enter', 'done "ok"']
+    if case == "semantic":
+        actions[0] = "# intent: draft\n" + actions[0]
+    rt, result = asyncio.run(replay(tmp_path, goal, Replay(actions)))
+    dispatched = [c.raw for c in rt.executor.executed]
+    prompts = [c.args[0].raw for c in confirm.await_args_list]
+    if case in ("unknown", "focus"):
+        assert prompts == ["click 3 5"] and dispatched == ["click 1 1", 'type "小陈"']
+    else:
+        assert dispatched[:5] == ["click 1 1", 'type "小陈"', "click 3 5", "click 6 8", 'type "我到了"']
+        assert prompts == (["press enter"] if case in ("send", "deny") else [])
+    assert ("press enter" in dispatched) == (case == "send")
+    assert result["status"] == ("completed" if case == "send" else "paused")
 
 
 def test_append_is_focus_bound_and_cannot_submit(tmp_path, monkeypatch):
@@ -160,6 +252,7 @@ def test_known_dependencies_go_direct_to_plan_then_one_audit(tmp_path):
     assert result["status"] == "completed"
     assert "reflection" not in t["phases"]
     assert t["phases"]["delivery_review"]["count"] == 1
+    assert t["delivery"] == {"attempts": 1, "passed": True, "receipt": False}
     assert t["efforts"]["high"] and t["efforts"]["low"]
 
 

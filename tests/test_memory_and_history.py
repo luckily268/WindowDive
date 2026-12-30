@@ -120,6 +120,46 @@ def test_short_window_10_screenshots_zero_eviction_100_percent_prefix_hit():
     assert stats["initial_frame_pinned"] is True
 
 
+def test_task_snapshot_reuse_keeps_actions_new_evidence_and_cached_prefix():
+    mem = SharedKVCacheMemory32K("system")
+    plan = '\nTask data: {"requirement":"draft only","source":"first","error":"read failed"}'
+    previous = mem.messages()
+    for i in range(10):
+        mem.append_user(f"[step {i}] latest screen {i}", task_context=plan)
+        current = mem.messages()
+        assert current[:len(previous)] == previous
+        assert sum(plan in m["content"] for m in current) == 1
+        mem.append_assistant(f"action {i}")
+        previous = mem.messages()
+    updated = plan.replace("first", "corrected")
+    mem.append_user("[step 10] last click failed", task_context=updated)
+    assert updated in mem.messages()[-1]["content"]
+    assert mem.prefix_epoch == 0
+    mem.append_assistant("escalate")
+    # Free text that looks like plan data cannot keep the chain alive.
+    mem.append_user("[review]" + updated)
+    mem.append_assistant("resume")
+    mem.append_user("[step 11] new evidence", task_context=updated)
+    assert updated in mem.messages()[-1]["content"]
+
+
+def test_reused_task_snapshot_survives_eviction_with_and_without_pinning():
+    plan = "\nTask data: " + "requirement " * 90 + "last failure"
+    for pinned in (True, False):
+        cfg = ContextConfig(max_tokens=4096, reserve_output_tokens=512, keep_initial_frame=pinned,
+                            compact_evicted_summary=False)
+        mem = SharedKVCacheMemory32K("system", cfg)
+        for i in range(30):
+            mem.append_user(f"[step {i}] " + "current evidence " * 45, task_context=plan, pinned=i == 0)
+            mem.append_assistant(f"action {i}")
+            mem.rollover_for_prefill()
+            messages = mem.messages()
+            assert sum(m["content"].count(plan) for m in messages) == 1
+            assert f"[step {i}]" in messages[-2]["content"]
+            assert messages[-1]["content"] == f"action {i}"
+        assert mem.stats()["eviction_events"] > 1
+
+
 def test_hysteresis_block_rollover_with_compaction_summary_and_background_prefill(tmp_path):
     # 1. Default window is 128K, auto-clamped cleanly if server advertises 32K
     mem_128k = SharedKVCacheMemory32K("Immutable system prompt", ContextConfig())

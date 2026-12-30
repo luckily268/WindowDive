@@ -37,6 +37,8 @@ def test_expiry_and_privacy(tmp_path):
     job = s.make("测试", "deep")
     p = Plan("测试")
     p.facts = ["结果A", "密码 123456"]
+    p.checks = {"A.xlsx": {"文件摘要": "abcdef98765432ab", "问题": ["98765432"]},
+                "B.xlsx": {"文件摘要": "密码 98765432"}}
     p.pending = ("777", object())
     s.snapshot(p, None)
     s.before("保存文件")
@@ -44,6 +46,8 @@ def test_expiry_and_privacy(tmp_path):
     s = TaskShelf(path)
     row, = s.available()
     assert row["id"] == job["id"] and row["inflight"] == "保存文件"
+    assert row["checks"]["A.xlsx"] == {"文件摘要": "abcdef98765432ab", "问题": ["[敏感内容已省略]"]}
+    assert row["checks"]["B.xlsx"]["文件摘要"] == "[敏感内容已省略]"
     assert "123456" not in str(row) and "pending" not in row and "结果A" in str(row)
     s.db.execute("UPDATE jobs SET stamp=?", (time.time()-WEEK-1,))
     assert not s.available()
@@ -116,7 +120,7 @@ async def session(tmp_path, model, *, idle_review=False):
     s = SkydiveAppSession(ws, base)
     s.runtime.executor = DryRunExecutor()
     s.runtime._frame_provider = None
-    s.runtime._fresh_frame_provider = lambda seq: ScreenFrame(b"synthetic", 2, 2, seq)
+    s.runtime._fresh_frame_provider = lambda seq: ScreenFrame(b"synthetic", 1280, 720, seq)
     capabilities = ["windows_skills_v1", "task_plan_v1", "task_shelf_v1"]
     if idle_review:
         capabilities.append("idle_review_v1")
@@ -456,14 +460,21 @@ def test_speech_pauses_last_done_without_merging_next_request(tmp_path, monkeypa
         s = await session(tmp_path, model, idle_review=True)
         rt = s.runtime
         replies = iter(['drag 5 6 8 9\n', 'done "待核实"\n', 'say "回答"\ndone "结束"\n'])
+        # Inject speech at the actual boundary between dispatch and done.
+        # The model must finish its stream before a pointer command can land.
+        execute = rt.executor.execute
+        async def pause_after_drag(cmd, frame):
+            result = await execute(cmd, frame)
+            if same_turn and cmd.verb == "drag":
+                rt.set_soft_pause(True)
+            return result
+        rt.executor.execute = pause_after_drag
         async def action(messages):
             reply = next(replies)
             if same_turn and reply.startswith("drag"):
                 yield reply
-                while not rt.executor.executed:
-                    await asyncio.sleep(.001)
                 reply = next(replies)
-            if reply.startswith("done"):
+            elif reply.startswith("done"):
                 rt.set_soft_pause(True)
             yield reply
         async def capture(seq):
@@ -869,6 +880,7 @@ def test_fused_decisions(tmp_path, monkeypatch, decision):
                 s.emit.assert_any_await("say", text="请指定目标")
             elif decision == "plan":
                 assert trace["routes"][-3:] == ["escalate", "interpret", "milestones"]
+                assert rt.policy.key == "deep" and rt.policy.steps == 2
             else:
                 assert result["status"] == "executed" and trace["phases"]["action_model"]["count"] == 1
                 assert "interpret" not in trace["phases"]
@@ -1051,7 +1063,9 @@ def test_moving_desktop_requires_new_progress(tmp_path, monkeypatch, states, exp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("scenario", ["back", "escape", "esc_noop", "same_target", "wrong_page", "submit", "stuck"])
+@pytest.mark.parametrize("scenario", ["back", "escape", "esc_noop", "loading", "before_back", "stale",
+                                      "same_target", "wrong_page", "submit", "stuck", "no_effect",
+                                      "returned_list", "third_page", "changed_size"])
 def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
@@ -1062,6 +1076,11 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
         async def stream_fast_action(self, messages):
             turn = len(self.prompts)
             self.prompts.append(str(messages[-1]))
+            if scenario == "before_back" and turn >= 2:
+                if turn == 2:
+                    yield "wait 50\n"
+                    return
+                turn -= 1
             if turn == 0:
                 yield 'click 2 3\n'
             elif turn == 1:
@@ -1069,15 +1088,19 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
             elif turn == 2:
                 action = {"escape": "press esc", "esc_noop": "press esc", "submit": "press enter"}.get(scenario, "click 1 1")
                 yield '# state: detour unexpected external page\n' + action + '\ndone "ok"\n'
+            elif turn == 3 and scenario in ("loading", "stale"):
+                yield "wait 50\n"
             elif turn == 3 and scenario == "esc_noop":
                 yield '# state: detour same page with back button\nclick 1 1\n'
-            elif turn == 3 or (turn == 4 and scenario == "esc_noop"):
+            elif turn == 3 or (turn == 4 and scenario in ("esc_noop", "loading", "stale")):
                 assert "results list visible" in self.prompts[-1] and "click 5 6" in self.prompts[-1]
                 if scenario == "wrong_page":
                     yield '# state: progress page changed\ntype "private"\n'
                 else:
                     yield '# state: restored results list and requested item visible\n'
                     yield "click 5 6\n" if scenario == "same_target" else "click 5 9\n"
+            elif scenario == "no_effect":
+                yield '# state: progress editor visible\ntype "private"\n'
             else:
                 yield 'done "ok"\n'
 
@@ -1087,7 +1110,22 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
         rt.defer_review = lambda *args: True
         async def capture(seq):
             await asyncio.sleep(.01)
-            image = 3 if scenario in ("stuck", "esc_noop") and seq == 4 else seq
+            if scenario == "stale" and seq == 5:
+                return None
+            if scenario in ("third_page", "returned_list", "changed_size"):
+                import io
+                from PIL import Image, ImageDraw
+                size = (512, 288) if scenario == "changed_size" and seq >= 4 else (384, 216)
+                shade = {1: 240, 2: 180, 3: 45, 4: 100 if scenario == "third_page" else 180}.get(seq, 10)
+                im = Image.new("L", size, shade)
+                if seq == 4:  # A small unrelated unread counter is allowed.
+                    ImageDraw.Draw(im).rectangle((344, 8, 370, 20), fill=0)
+                buf = io.BytesIO()
+                im.save(buf, "PNG")
+                return ScreenFrame(buf.getvalue(), *size, seq)
+            image = 3 if scenario in ("stuck", "esc_noop", "loading", "stale") and seq == 4 else seq
+            if scenario == "no_effect" and seq == 5:
+                image = 4
             return ScreenFrame(str(image).encode(), 20, 20, seq)
         rt._fresh_frame_provider = capture
         try:
@@ -1097,13 +1135,26 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
             actions = [c.raw for c in rt.executor.executed]
             assert actions[:2] == ["click 2 3", "click 5 6"]
             assert actions.count("click 5 6") == 1
-            if scenario in ("back", "escape", "esc_noop"):
+            assert trace["recovery_attempts"] == 1
+            if not trace["recovery_ms"]:
+                assert result["status"] == "paused", (actions, result)
+            if scenario in ("back", "escape", "esc_noop", "loading", "before_back", "returned_list"):
+                assert len(trace["recovery_ms"]) == 1 and 0 < trace["recovery_ms"][0] <= trace["elapsed_ms"]
                 back = {"escape": ["press esc"], "esc_noop": ["press esc", "click 1 1"]}.get(scenario, ["click 1 1"])
                 assert actions[2:] == [*back, "click 5 9", 'done "ok"']
                 assert "backtrack" in trace["routes"] and "restored" in trace["routes"]
                 assert trace["phases"]["reflection"]["count"] == 1 and "planner_model" not in trace["phases"]
+            elif scenario == "no_effect":
+                assert actions[2:4] == ["click 1 1", "click 5 9"]
+                assert not any(a.startswith("type ") for a in actions)
+                assert not trace["recovery_ms"] and "restored" not in trace["routes"]
+            elif scenario == "stale":
+                assert not trace["recovery_ms"]
+                assert actions[2:] == ["click 1 1"]
+                assert "restored" not in trace["routes"] and "reflection" in trace["phases"]
             else:
                 assert actions[-1].startswith("escalate") and "reflection" in trace["phases"]
+                assert not trace["recovery_ms"]
                 assert actions[2:-1] == ([] if scenario == "submit" else ["click 1 1"])
         finally:
             await rt.aclose()
@@ -1188,6 +1239,121 @@ def test_explicit_tool_precedes_fast_action(tmp_path, monkeypatch):
             assert "planner_model" in result["timing"]["phases"]
         finally:
             await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case,steps", [
+    ("progress", 15), ("always", 12), ("missing", 12), ("limit", 12), ("cycle", 4), ("bounded", 24),
+])
+def test_burst_extension_requires_distinct_progress(tmp_path, monkeypatch, case, steps):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Traverse(Fake):
+        supports_action_routing = True
+        initial_task = AsyncMock(side_effect=AssertionError("unexpected planning"))
+
+        async def stream_fast_action(self, messages):
+            n = len(self.prompts) + 1
+            self.prompts.append(n)
+            if n == 15 and case != "bounded":
+                yield 'done "ok"\n'
+                return
+            if n > 1 and not (case == "missing" and n == 3):
+                page = n - 2 if case == "cycle" and n == 4 else n
+                yield f"# state: progress page {page} visible\n"
+            yield f"click {n} 5\n"
+
+    async def run():
+        model = Traverse()
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.cfg.agent.post_action_settle_ms = 0
+        rt.cfg.agent.reflect_mode = "always" if case == "always" else "smart"
+        if case == "limit":
+            from dataclasses import replace
+            from skydive_agent.agent.policy import MODES
+            monkeypatch.setitem(MODES, "standard", replace(MODES["standard"], limit=12))
+
+        async def capture(seq):
+            await asyncio.sleep(.004)
+            return ScreenFrame(str(seq).encode(), 40, 30, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("找到指定的目录", source="text")
+            result = await asyncio.wait_for(rt._active_task, 8)
+            trace = result["timing"]
+            assert len(model.prompts) == steps and trace["phases"]["reflection"]["count"] == 1
+            assert ("progress_extension" in trace["routes"]) == (case in ("progress", "bounded"))
+            if case == "cycle":
+                assert "progress_guard" in trace["routes"] and rt.executor.executed[-1].verb == "escalate"
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["open", "unchanged", "always", "recover", "repeat", "unsafe", "lost", "invalid", "submit"])
+def test_first_navigation_uses_foreground_evidence(tmp_path, monkeypatch, case):
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    class Navigate(UnifiedDualModeLLM):
+        turns = 0
+
+        def for_session(self, session_id):
+            return self
+
+        async def stream_fast_action(self, messages):
+            self.turns += 1
+            if self.turns == 1:
+                yield ('press enter' if case == 'submit' else 'click 1 2') + '\n'
+            elif case in ("recover", "repeat", "unsafe"):
+                assert "correct destination" in str(messages[-1])
+                yield {"repeat": "click 1 2\n", "unsafe": "press enter\n"}.get(case, "click 3 4\n")
+            yield 'done "待核实"\n'
+
+        async def reflect_low_thinking(self, messages, **kwargs):
+            efforts.append(self.task_effort)
+            if len(efforts) == 1:
+                if case in ("recover", "repeat", "unsafe", "lost"):
+                    return LLMCallResult('{"task_completed":false,"should_continue":true,"next_action_plan":"select correct destination"}')
+                if case == "invalid":
+                    return LLMCallResult('not json')
+            return LLMCallResult('{"task_completed":true,"should_continue":false,"next_action_plan":""}')
+
+    efforts = []
+    async def run():
+        model = Navigate(AppConfig().llm)
+        s = await session(tmp_path, model, idle_review=True)
+        rt = s.runtime
+        rt.cfg.agent.reflect_mode = "always" if case == "always" else "smart"
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            if case == "lost" and seq > 2:
+                return None
+            return ScreenFrame(b"same" if case == "unchanged" else str(seq).encode(), 30, 30, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await s._start_task("打开列表然后进入目标页", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            trace = result["timing"]
+            quick = case not in ("always", "unchanged", "submit")
+            assert ("quick_check" in trace["routes"]) == quick
+            assert ("local_correction" in trace["routes"]) == (case in ("recover", "repeat", "unsafe"))
+            assert efforts[0] == ("off" if quick else "low")
+            if case == "always":
+                assert model.turns == 2 and "repeat_guard" not in trace["routes"]
+            assert len(efforts) == (2 if case in ("recover", "repeat", "invalid", "unsafe") else 1)
+            if case in ("invalid", "repeat", "unsafe"):
+                assert efforts[-1] == "high"
+            if case == "recover":
+                assert efforts[-1] == "low"
+            assert result["status"] == ("paused" if case in ("lost", "repeat", "unsafe") else "completed")
+            assert "planner_model" not in trace["phases"] and not s._reviews
+            assert [c.raw for c in rt.executor.executed if c.verb in ("click", "press")] == (
+                ["click 1 2", "click 3 4"] if case == "recover" else ["press enter" if case == "submit" else "click 1 2"])
+        finally:
+            await rt.aclose()
+            await model.aclose()
     asyncio.run(run())
 
 

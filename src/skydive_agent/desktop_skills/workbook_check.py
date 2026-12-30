@@ -212,6 +212,30 @@ def _picture_request(text):
     return required
 
 
+_COUNT = re.compile(r"(?<![一二三四五六七八九十两\d])([一二三四五六七八九十两]|[0-9]{1,4})\s*(?:款|行数据|条记录|个产品|种商品)")
+_AMOUNT = r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+_PRICE = re.compile(
+    rf"(?:预算(?:改为|为)?|不超过|最高(?:单价)?|上限为?)\s*[:：]?\s*[￥¥]?\s*{_AMOUNT}(?!\d|[,.]\d)"
+    rf"|(?<![\d,.]){_AMOUNT}\s*元以内")
+
+
+def explicit_output(criteria, goal, query):
+    """Only an exact output declaration with optional numeric constraints grants a read."""
+    if not criteria or not criteria.get("filename") or query != pending_query(criteria, {}, goal, ()):
+        return False
+    name = re.escape(criteria["filename"])
+    declaration = re.match(
+        rf'^(?:请帮我|帮我|请)?(?:生成|创建|制作|导出)(?:工作簿|Excel(?:文件|表格)?)\s*'
+        rf'(?:“{name}”|「{name}」|"{name}")', goal.strip(), re.I)
+    if not declaration:
+        return False
+    # Any prose, including an exclusion, requires a separate confirmation.
+    tail = goal.strip()[declaration.end():]
+    tail = _COUNT.sub("", tail)
+    tail = _PRICE.sub("", tail)
+    return not re.sub(r"(?:单价|元|[，,、。！!\s])", "", tail)
+
+
 def requirements(goal, updates=()):
     text = "\n".join([goal, *updates])
     if re.match(r"^(请问|如何|怎么|教我|解释)", goal):
@@ -220,11 +244,8 @@ def requirements(goal, updates=()):
         return {}
     if not re.search(r"excel|xlsx|工作簿", text, re.I):
         return {}
-    count = re.findall(r"(?<![一二三四五六七八九十两\d])([一二三四五六七八九十两]|[0-9]{1,4})\s*(?:款|行数据|条记录|个产品|种商品)", text)
-    amount = r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
-    prices = re.findall(
-        rf"(?:预算(?:改为|为)?|不超过|最高(?:单价)?|上限为?)\s*[:：]?\s*[￥¥]?\s*{amount}(?!\d|[,.]\d)"
-        rf"|(?<![\d,.]){amount}\s*元以内", text)
+    count = _COUNT.findall(text)
+    prices = _PRICE.findall(text)
     number = count[-1] if count else ""
     if number and not number.isdecimal():
         number = 2 if number == "两" else "一二三四五六七八九十".index(number) + 1
@@ -313,59 +334,69 @@ def describe(criteria):
 def verify(criteria, checks, evidence):
     if not criteria:
         return ""
-    for query, report in reversed(list(checks.items())):
-        if not matches(criteria, query):
-            continue
-        if report.get("stale") or report.get("通过") is not True:
-            return "请按当前要求重新核验工作簿"
-        if criteria["desktop"] and report.get("位置") != "桌面":
-            return "尚未核实文件保存在桌面"
-        if criteria["rows"] and criteria["rows"] != report.get("数据行"):
-            return "数据行数未核实"
-        if criteria.get("distinct"):
-            if report.get("标识缺失行") != []:
-                return "首列标识缺失或未核验，请填写名称或型号"
-            if report.get("重复标识行") != []:
-                return "首列标识重复或未核验，请检查行号：" + str(report.get("重复标识行"))
-        if criteria.get("sources"):
-            if report.get("有效来源行") != report.get("数据行"):
-                return "网页来源缺失或无效，请检查来源列：" + str(report.get("来源异常行", []))
-            if criteria["pictures"] and not evidence:
-                return "缺少可与来源逐行比对的网页截图采集记录"
-        if criteria["pictures"] and (not report.get("配图行") or report["配图行"] != report.get("数据行")):
-            return "逐行配图未核实"
-        if criteria["reason"] and not report.get("理由完整"):
-            return "未核实每行推荐理由"
-        if (criteria.get("distinct") and criteria["reason"] and report["数据行"] > 1
-                and report.get("不同理由数", 0) < 2):
-            return "各行理由完全相同，未核实每项的具体理由"
-        if criteria["pictures"] and evidence:
-            by_hash, variants = {}, {}
-            for item in evidence:
-                by_hash.setdefault(item["sha256"], []).append(item)
-                variants.setdefault(item.get("source"), set()).add(item["url_digest"])
-            rows = report.get("逐行证据", [])
-            if not rows or len(rows) != report.get("数据行") or len({r["行"] for r in rows}) != len(rows):
-                return "逐行图片证据不完整"
-            for row in rows:
-                candidates = []
-                for item in by_hash.get(row["sha256"], []):
-                    public = item.get("source", "")
-                    if not row["来源"]:
-                        continue
-                    if row.get("采集摘要") and row["采集摘要"] != sha256(item["file"].encode()).hexdigest():
-                        continue
-                    if row["来源"] == item["url_digest"]:
+    targets = sorted((q for q in checks if matches(criteria, q)), key=str.casefold)
+    if not targets:
+        return "缺少匹配的工作簿核验结果：" + describe(criteria) + "。请启用 Excel 交付核验并按原要求检查。"
+    for query in targets:
+        issue = _verify_report(criteria, checks[query], evidence)
+        if issue:
+            return query.partition("|")[0].strip() + "：" + issue if len(targets) > 1 else issue
+    return ""
+
+
+def _verify_report(criteria, report, evidence):
+    if report.get("stale") or report.get("通过") is not True:
+        return "请按当前要求重新核验工作簿"
+    if criteria["desktop"] and report.get("位置") != "桌面":
+        return "尚未核实文件保存在桌面"
+    count = report.get("数据行")
+    per_row = any(criteria.get(k) for k in ("rows", "budget", "reason", "distinct", "sources", "pictures"))
+    if (per_row or count is not None) and (type(count) is not int or count < 1
+                                          or (criteria["rows"] and criteria["rows"] != count)):
+        return "数据行数未核实"
+    if criteria.get("distinct"):
+        if report.get("标识缺失行") != []:
+            return "首列标识缺失或未核验，请填写名称或型号"
+        if report.get("重复标识行") != []:
+            return "首列标识重复或未核验，请检查行号：" + str(report.get("重复标识行"))
+    if criteria.get("sources"):
+        if type(report.get("有效来源行")) is not int or report["有效来源行"] != count:
+            return "网页来源缺失或无效，请检查来源列：" + str(report.get("来源异常行", []))
+        if criteria["pictures"] and not evidence:
+            return "缺少可与来源逐行比对的网页截图采集记录"
+    if criteria["pictures"] and (type(report.get("配图行")) is not int or report["配图行"] != count):
+        return "逐行配图未核实"
+    if criteria["reason"] and report.get("理由完整") is not True:
+        return "未核实每行推荐理由"
+    if (criteria.get("distinct") and criteria["reason"] and count > 1
+            and (type(report.get("不同理由数")) is not int or report["不同理由数"] < 2)):
+        return "各行理由完全相同，未核实每项的具体理由"
+    if criteria["pictures"] and evidence:
+        by_hash, variants = {}, {}
+        for item in evidence:
+            by_hash.setdefault(item["sha256"], []).append(item)
+            variants.setdefault(item.get("source"), set()).add(item["url_digest"])
+        rows = report.get("逐行证据", [])
+        if not rows or len(rows) != report.get("数据行") or len({r["行"] for r in rows}) != len(rows):
+            return "逐行图片证据不完整"
+        for row in rows:
+            candidates = []
+            for item in by_hash.get(row["sha256"], []):
+                public = item.get("source", "")
+                if not row["来源"]:
+                    continue
+                if row.get("采集摘要") and row["采集摘要"] != sha256(item["file"].encode()).hexdigest():
+                    continue
+                if row["来源"] == item["url_digest"]:
+                    candidates.append(item)
+                elif public and row["来源"] == sha256(public.encode()).hexdigest():
+                    if len(variants[public]) == 1 or row.get("采集摘要"):
                         candidates.append(item)
-                    elif public and row["来源"] == sha256(public.encode()).hexdigest():
-                        if len(variants[public]) == 1 or row.get("采集摘要"):
-                            candidates.append(item)
-                if not candidates:
-                    return f"第{row['行']}行图片与采集记录不匹配"
-                if criteria["budget"] and not any(row.get("价格") in s.get("prices", []) for s in candidates):
-                    return f"第{row['行']}行报价无法在采集的页面中核实"
-        return ""
-    return "缺少匹配的工作簿核验结果：" + describe(criteria) + "。请启用 Excel 交付核验并按原要求检查。"
+            if not candidates:
+                return f"第{row['行']}行图片与采集记录不匹配"
+            if criteria["budget"] and not any(row.get("价格") in s.get("prices", []) for s in candidates):
+                return f"第{row['行']}行报价无法在采集的页面中核实"
+    return ""
 
 
 guidance = ("按用户指定的字段制作工作簿，保存后用 workbook_check 核验。"

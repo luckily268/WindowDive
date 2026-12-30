@@ -42,15 +42,60 @@ def _clamp(raw: str) -> int:
     return max(0, min(10_000, int(round(float(cleaned)))))
 
 
-def _parse_xy(raw_x: str, raw_y: str) -> tuple[int, int]:
+def _parse_xy(raw_x: str, raw_y: str, bounds: tuple[int, int] | None = None) -> tuple[int, int]:
     sx = raw_x.strip().strip("(),[]")
     sy = raw_y.strip().strip("(),[]")
     fx, fy = float(sx), float(sy)
     # Handle 0..1 fractional coordinates if a model emits decimals like `0.52 0.38`
     if "." in sx and "." in sy and 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0:
-        fx *= 1000.0
-        fy *= 1000.0
+        mx, my = bounds or (1000, 1000)
+        fx *= mx
+        fy *= my
+    if bounds is not None:
+        if not (0 <= fx <= bounds[0] and 0 <= fy <= bounds[1]):
+            raise ValueError("Pointer outside frame")
+        return round(fx), round(fy)
     return max(0, min(10_000, int(round(fx)))), max(0, min(10_000, int(round(fy))))
+
+
+POINTER_FIELDS = {
+    **dict.fromkeys(("click", "double_click", "right_click", "move", "mouse_down", "mouse_up"), ("x", "y")),
+    "drag": ("x1", "y1", "x2", "y2"),
+    "scroll": ("x", "y", "dx", "dy"),
+}
+
+
+def _pointer_tokens(verb: str, pairs: list[tuple[str, object]]) -> list[str]:
+    """Keep named JSON and DSML arguments intact until duplicates and extras are checked."""
+    values = dict(pairs)
+    names = POINTER_FIELDS[verb]
+    if verb == "click" and "button" in values:
+        names += ("button",)
+    if (len(pairs) != len(values) or values.keys() != set(names)
+            or any(type(v) not in (str, int, float) for v in values.values())):
+        raise ValueError("Invalid pointer fields")
+    return [str(values[k]).strip() for k in names]
+
+
+def _pointer_command(verb: str, rest: list[str], line: str, bounds: tuple[int, int] | None) -> ActionCommand | None:
+    if bounds is not None:
+        if verb == "click" and len(rest) == 3:
+            if rest[2].lower() not in ("left", "right", "middle", "edit"):
+                raise ValueError("Invalid pointer button")
+        elif len(rest) != len(POINTER_FIELDS[verb]):
+            raise ValueError("Invalid pointer arguments")
+    elif len(rest) < len(POINTER_FIELDS[verb]):
+        return None
+    x, y = _parse_xy(rest[0], rest[1], bounds)
+    args = {"x": x, "y": y}
+    if verb == "click" and len(rest) >= 3:
+        args["button"] = rest[2].lower()
+    elif verb == "drag":
+        x2, y2 = _parse_xy(rest[2], rest[3], bounds)
+        args = {"x1": x, "y1": y, "x2": x2, "y2": y2}
+    elif verb == "scroll":
+        args["dx"], args["dy"] = (round(float(v.strip("(),[]"))) for v in rest[2:4])
+    return ActionCommand(verb=verb, args=args, raw=line)
 
 
 def _clean_line(raw: str) -> str:
@@ -220,18 +265,26 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
     return ActionCommand(verb=verb, args=args, raw=line)
 
 
-def parse_action_line(raw_line: str) -> ActionCommand | None:
+def parse_action_line(raw_line: str, *, pointer_bounds: tuple[int, int] | None = None) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
         return None
-    if line.startswith("{") and line.endswith("}"):
+    if line.startswith("{") and (line.endswith("}") or pointer_bounds is not None):
         try:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
+                if pointer_bounds is not None and verb in POINTER_FIELDS:
+                    pairs = json.loads(line, object_pairs_hook=list)
+                    if len(pairs) != len(obj):
+                        raise ValueError("Duplicate pointer field")
+                    rest = _pointer_tokens(verb, [(k, v) for k, v in pairs if k != "verb"])
+                    return _pointer_command(verb, rest, line, pointer_bounds)
                 return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
         except json.JSONDecodeError:
-            pass
+            if (pointer_bounds is not None and (field := re.search(r'"verb"\s*:\s*"(\w+)"', line))
+                    and field[1].lower() in POINTER_FIELDS):
+                raise
 
     # Handle string-argument verbs BEFORE shlex.split so contractions (It's) or unclosed quotes never drop replies!
     parts = line.split(None, 1)
@@ -277,25 +330,15 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     try:
         tokens = shlex.split(line)
     except ValueError:
+        if pointer_bounds is not None and first_verb in POINTER_FIELDS:
+            raise
         return None
     if not tokens:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
-        if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            args = {"x": x, "y": y}
-            if verb == "click" and len(rest) >= 3:
-                args["button"] = rest[2].lower()
-            return ActionCommand(verb=verb, args=args, raw=line)
-        if verb == "drag" and len(rest) >= 4:
-            x1, y1 = _parse_xy(rest[0], rest[1])
-            x2, y2 = _parse_xy(rest[2], rest[3])
-            return ActionCommand(
-                verb="drag",
-                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                raw=line,
-            )
+        if verb in POINTER_FIELDS:
+            return _pointer_command(verb, rest, line, pointer_bounds)
         if verb in ("stroke", "polyline", "path", "draw_path") and len(rest) >= 2:
             # Support `stroke x1 y1 x2 y2 ...` AND `stroke (x1,y1) (x2,y2) ...`
             nums: list[str] = []
@@ -331,21 +374,6 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                     args={"cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle": angle, "segments": segs},
                     raw=line,
                 )
-        if verb in ("mouse_down", "mouse_up") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
-        if verb == "scroll" and len(rest) >= 4:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(
-                verb="scroll",
-                args={
-                    "x": x,
-                    "y": y,
-                    "dx": int(round(float(rest[2].strip("(),[]")))),
-                    "dy": int(round(float(rest[3].strip("(),[]")))),
-                },
-                raw=line,
-            )
         if verb in ("press", "hotkey") and len(rest) >= 1:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
@@ -356,12 +384,14 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if verb in ("escalate", "plan"):
             return ActionCommand(verb="escalate", args={"text": " ".join(rest).strip() or "hand off to slow planner"}, raw=line)
     except (ValueError, TypeError):
+        if pointer_bounds is not None and verb in POINTER_FIELDS:
+            raise
         return None
     return None
 
 
 _DSML_MARKER = r"(?:｜DSML｜|｜｜DSML｜｜|\|DSML\||\|\|DSML\|\|)"
-_DSML_BLOCK_START = re.compile(rf'<{_DSML_MARKER}\s*invoke\s+name=["\'][A-Za-z_]+["\']\s*>')
+_DSML_BLOCK_START = re.compile(rf'<{_DSML_MARKER}\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>')
 _DSML_BLOCK_INVOKE_RE = re.compile(
     rf'<{_DSML_MARKER}\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</{_DSML_MARKER}\s*invoke\s*>',
     re.DOTALL,
@@ -408,40 +438,73 @@ def preview_speech(line: str) -> str:
 class LineActionParser:
     @property
     def speech_preview(self):
-        return "" if self._dsml_buf else preview_speech(self._buf)
+        return "" if self._dsml_buf or self.invalid_pointer else preview_speech(self._buf)
 
-    def __init__(self) -> None:
+    def __init__(self, *, pointer_bounds: tuple[int, int] | None = None) -> None:
         self._buf = ""
         self._dsml_buf = ""
+        self._pointer_bounds = pointer_bounds
+        self._last_pointer = False
+        self.invalid_pointer = False
 
     def _consume_line(self, line: str) -> list[ActionCommand]:
         s = line.strip()
-        if not s:
+        if not s or self.invalid_pointer:
             return []
-        if self._dsml_buf or _DSML_BLOCK_START.match(s):
+        try:
+            if self._last_pointer and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
+                # e.g. "click 350 5\n68" is ambiguous even though (350, 5) is in bounds.
+                raise ValueError("Split coordinate")
+            commands = self._parse_line(line)
+            if commands and self._pointer_bounds is not None:
+                self._last_pointer = commands[-1].verb in POINTER_FIELDS
+            return commands
+        except (ValueError, OverflowError):
+            if self._pointer_bounds is None:
+                raise
+            # A later type/submit or done must never outlive its failed target.
+            self.invalid_pointer = True
+            return []
+
+    def _parse_line(self, line: str) -> list[ActionCommand]:
+        s = line.strip()
+        if (self._dsml_buf or _DSML_BLOCK_START.match(s)
+                or (self._pointer_bounds is not None and s.startswith("<") and _DSML_BLOCK_START.search(s))):
             self._dsml_buf += line + "\n"
             out: list[ActionCommand] = []
             while True:
                 m = _DSML_BLOCK_INVOKE_RE.search(self._dsml_buf)
                 if not m:
                     break
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
+                verb, inner = m.group(1).lower(), m.group(2)
+                if self._pointer_bounds is not None and verb in POINTER_FIELDS:
+                    if _DSML_PARAM_RE.sub("", inner).strip():
+                        raise ValueError("Unparsed pointer arguments")
+                    rest = _pointer_tokens(verb, [(k.lower(), v) for k, v in _DSML_PARAM_RE.findall(inner)])
+                    cmd = _pointer_command(verb, rest, " ".join([verb, *rest]), self._pointer_bounds)
+                else:
+                    synthesized = _dsml_block_to_line(verb, inner)
+                    cmd = parse_action_line(synthesized) if synthesized else None
+                if cmd is not None:
                     out.append(cmd)
                 self._dsml_buf = self._dsml_buf[m.end() :].lstrip()
             if "calls>" in s and "</" in s:
+                if self._pointer_bounds is not None and _DSML_BLOCK_START.search(self._dsml_buf):
+                    raise ValueError("Incomplete invocation")
                 self._dsml_buf = ""
             return out
-        cmd = parse_action_line(line)
+        cmd = parse_action_line(s, pointer_bounds=self._pointer_bounds)
         return [cmd] if cmd is not None else []
 
     def feed(self, chunk: str) -> list[ActionCommand]:
+        if self.invalid_pointer:
+            return []
         self._buf += chunk
         out: list[ActionCommand] = []
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             out.extend(self._consume_line(line))
-        return out
+        return [] if self.invalid_pointer else out
 
     def flush(self) -> list[ActionCommand]:
         out: list[ActionCommand] = []
@@ -449,12 +512,12 @@ class LineActionParser:
             out.extend(self._consume_line(self._buf))
             self._buf = ""
         if self._dsml_buf.strip():
-            for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
-                    out.append(cmd)
+            # Complete invokes were consumed above. A truncated pointer cannot count as a reply.
+            if self._pointer_bounds is not None and any(
+                    m.group(1).lower() in POINTER_FIELDS for m in _DSML_BLOCK_START.finditer(self._dsml_buf)):
+                self.invalid_pointer = True
             self._dsml_buf = ""
-        return out
+        return [] if self.invalid_pointer else out
 
 
 _INSTANT_CLEAR_RE = re.compile(

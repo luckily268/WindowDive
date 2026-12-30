@@ -599,8 +599,12 @@ async def check_browser_to_excel(tmp_path, excel, checker):
     plan.confirm = AsyncMock(return_value=True)
     replies = []
     for row, item in enumerate(items, 2):
-        replies.extend([dict(steps=["插图", "核验"], completed=0, tool=2, query="insert_image"),
-                        dict(path=str(path), sheet="Report", at=f"E{row}", image_path=item["file"])])
+        op = dict(steps=["插图", "核验"], completed=0, tool=2, query="insert_image")
+        args = dict(path=str(path), sheet="Report", at=f"E{row}", image_path=item["file"])
+        if row == 2:
+            replies.extend([op, args])
+        else:
+            replies.append(dict(op, arguments=args))
     replies.append(dict(steps=["插图", "核验"], completed=1))
     rt = SimpleNamespace(history=SimpleNamespace(session_dir=tmp_path / "desktop"), _emit=AsyncMock(),
                          _resume_event=asyncio.Event(), llm=SimpleNamespace(reflect_low_thinking=AsyncMock(
@@ -608,6 +612,7 @@ async def check_browser_to_excel(tmp_path, excel, checker):
     rt._resume_event.set()
     await plan.advance(rt)
     assert not plan.denied and plan.calls == plan.confirm.await_count == 5, plan.status
+    assert rt.llm.reflect_low_thinking.await_count == 7
     assert not list(folder.glob("capture-*"))
     query = path.name + "|5|5000|配图"
     report, _ = await skills.run_skill((checker, query), None, confirmed=True)

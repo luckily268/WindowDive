@@ -30,6 +30,8 @@ def _events(path):
 def summarize(root):
     """Join deferred verdicts within one writer only. Each foreground submission counts once."""
     files = [root] if root.is_file() else root.rglob("events.jsonl")
+    durations = ("first_action_ms", "first_response_ms", "planning_model_ms", "permission_ms",
+                 "foreground_ms", "completion_ms", "idle_ms", "recovery_ms")
     groups = {}
     for path in files:
         pending = {}
@@ -40,11 +42,14 @@ def summarize(root):
             if source == "idle_review":
                 if not all(isinstance(k, str) and k for k in key) or key not in pending:
                     continue
-                group, foreground, end = pending[key]
+                group, foreground, end, resumed = pending[key]
                 group["counts"]["idle_review"] += 1
                 group["idle_ms"].append(elapsed)
                 if status != "interrupted":
                     del pending[key]
+                    group["quality"]["idle_confirmed" if status == "confirmed" else "idle_unverified"] += 1
+                    if resumed and status == "confirmed":
+                        group["recovery"]["tasks_completed_after_resume"] += 1
                     group["outcomes"]["executed"] -= 1
                     group["outcomes"]["completed" if status == "confirmed" else "unverified"] += 1
                     if status == "confirmed" and _valid(end) and _valid(event.get("ts")) and event["ts"] >= end:
@@ -54,28 +59,65 @@ def summarize(root):
             name = "/".join([source if source in ("text", "voice", "voice_revision") else "other",
                              level if level in ("L0", "L1", "L2", "L3") else "unknown",
                              review if review in ("smart", "always") else "unknown"])
-            group = groups.setdefault(name, dict(outcomes=Counter(), counts=Counter(), first_action_ms=[],
-                                                foreground_ms=[], completion_ms=[], idle_ms=[]))
+            if name not in groups:
+                groups[name] = dict(outcomes=Counter(), counts=Counter(), quality=Counter(),
+                                    recovery=Counter(), **{k: [] for k in durations})
+            group = groups[name]
             group["foreground_ms"].append(elapsed)
             group["first_action_ms"].append(event.get("first_action_ms"))
+            group["first_response_ms"].append(event.get("first_response_ms"))
             if status not in ("executed", "completed", "paused", "error", "stopped", "interrupted", "max_steps"):
                 status = "other"
             group["outcomes"][status] += 1
+            # A completion flag alone gives no evidence of answer correctness.
+            check = event.get("delivery")
+            if (isinstance(check, dict) and type(check.get("attempts")) is int
+                    and check["attempts"] > 0 and type(check.get("passed")) is bool):
+                quality = group["quality"]
+                quality["delivery_evaluated"] += 1
+                if check["passed"] and status == "completed":
+                    quality["delivery_passed"] += 1
+                    if check["attempts"] == 1:
+                        quality["delivery_first_pass"] += 1
+                    if check.get("receipt") is True:
+                        quality["passed_with_receipt"] += 1
+            attempts, recoveries = event.get("recovery_attempts"), event.get("recovery_ms")
+            resumed = False
+            if type(attempts) is int and attempts > 0 and isinstance(recoveries, list):
+                times = [ms for ms in recoveries if _valid(ms) and ms <= elapsed][:attempts]
+                group["recovery_ms"].extend(times)
+                group["recovery"]["attempts"] += attempts
+                group["recovery"]["resumed"] += len(times)
+                resumed = bool(times)
+                if resumed:
+                    group["recovery"]["tasks_resumed"] += 1
+                    if status == "completed":
+                        group["recovery"]["tasks_completed_after_resume"] += 1
             if status == "completed":
                 group["completion_ms"].append(elapsed)
             elif status == "executed" and all(isinstance(k, str) and k for k in key):
-                pending[key] = group, elapsed, event.get("ts")
+                pending[key] = group, elapsed, event.get("ts"), resumed
             phases = event.get("phases")
+            costs = {}
             for phase in ("interpret", "planner_model", "action_model", "reflection", "delivery_review"):
                 span = phases.get(phase) if isinstance(phases, dict) else None
                 if isinstance(span, dict) and _valid(span.get("count")):
                     group["counts"][phase] += span["count"]
+                    if phase in ("interpret", "planner_model") and _valid(span.get("ms")):
+                        costs[phase] = span["ms"]
+            # The outer planning span also covers tools and user approval.
+            if costs:
+                group["planning_model_ms"].append(sum(costs.values()))
+            permission = phases.get("permission") if isinstance(phases, dict) else None
+            if isinstance(permission, dict):
+                group["permission_ms"].append(permission.get("ms"))
             if _valid(event.get("replans")):
                 group["counts"]["replans"] += event["replans"]
     for group in groups.values():
         group["samples"] = len(group["foreground_ms"])
         group["outcomes"] = +group["outcomes"]  # Drop pending counts resolved by an idle verdict.
-        for key in ("first_action_ms", "foreground_ms", "completion_ms", "idle_ms"):
+        group["measured"] = {key: sum(map(_valid, group[key])) for key in durations}
+        for key in durations:
             group[key] = _percentiles(group[key])
     return groups
 

@@ -2,7 +2,7 @@
 import json
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .milestones import LAYOUT_PROMPT
 
 
@@ -17,18 +17,23 @@ class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     visible: bool
     single_gui: bool = False
+    submission: Literal["draft", "submit"] | None = None
     revision: Literal["proceed", "clarify", "cancel"] = "proceed"
     desktop_capture: Literal["primary", "window"] | None = None
     first_page: Literal["open", "viewport", "full"] | None = None
-    acceptance: list[Annotated[str, Field(min_length=1, max_length=240)]] = Field(min_length=1, max_length=16)
+    acceptance: list[Annotated[str, Field(pattern=r"\S", max_length=240)]] = Field(min_length=1, max_length=16)
     artifact: dict | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_cancellation(cls, value):
+        # A cancellation has no remaining deliverables, including on the fused path.
+        if isinstance(value, dict) and value.get("revision") == "cancel" and value.get("acceptance") == []:
+            return {**value, "acceptance": ["已取消"]}
+        return value
 
 
 def validate(value, verifier, utterances):
-    # A withdrawn request has no remaining deliverables. Normalize only this
-    # terminal outcome, keeping nonempty acceptance mandatory for execution.
-    if isinstance(value, dict) and value.get("revision") == "cancel" and value.get("acceptance") == []:
-        value = {**value, "acceptance": ["已取消"]}
     contract = Contract.model_validate(value)
     if contract.artifact is not None:
         if not verifier:
@@ -50,7 +55,9 @@ async def interpret(generate, utterances, verifier, *, plan=False):
         fields = '"first_page":null,'
     prompt = (
         'Interpret the user request only. Return JSON {' + fields + '"visible":false,"acceptance":["..."],'
-        '"single_gui":false,"desktop_capture":null,"artifact":null}. '
+        '"single_gui":false,"submission":null,"desktop_capture":null,"artifact":null}. '
+        'Set submission="draft" if the user wants to review, finish or send personally, '
+        '"submit" if external submission is requested, null otherwise. This never grants permission. '
         'Judge complexity by independent outcomes, dependencies and evidence, never by sentence length, '
         'number of verbs or expected clicks. A short request can require a workflow. '
         'Infer routine prerequisites from the desired end state, without inventing deliverables or permissions. '

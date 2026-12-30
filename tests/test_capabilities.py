@@ -203,6 +203,20 @@ def test_resume_checks_before_planning(tmp_path, monkeypatch, changed):
     assert model.reflect_low_thinking.await_count == plan.confirm.await_count == int(changed)
 
 
+@pytest.mark.parametrize("goal,query,allowed", [
+    ("生成工作簿“交付.xlsx”，2行数据，单价不超过200元", "交付.xlsx|2|200", True),
+    ("生成工作簿“交付.xlsx”，2行数据，单价不超过200元", "交付.xlsx|1|100", False),
+    ("生成工作簿“交付.xlsx”，禁止读取", "交付.xlsx", False),
+    ("生成工作簿“交付.xlsx”和“其他.xlsx”", "交付.xlsx", False),
+    ("生成工作簿“交付.xlsx”", "其他.xlsx", False),
+    ("不要生成工作簿“交付.xlsx”", "交付.xlsx", False),
+    ("生成工作簿“交付.xlsx”，再打开另一个文件", "交付.xlsx", False),
+])
+def test_only_an_explicit_output_can_be_verified_automatically(goal, query, allowed):
+    criteria = workbook_check.requirements(goal)
+    assert workbook_check.explicit_output(criteria, goal, query) == allowed
+
+
 def test_completion_reuses_target_with_latest_constraints():
     plan = Plan("生成工作簿，预算500元，3行数据，含配图")
     plan.bind_verifier(workbook_check)
