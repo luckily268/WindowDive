@@ -496,7 +496,8 @@ class _OneClickLLM:
         self.last_ttft_ms = 8.0
 
     async def stream_fast_action(self, _messages):
-        yield "click 500 500 left\n"
+        # This fixture uses pixel coordinates on an 800 x 500 frame.
+        yield "click 400 250 left\n"
         yield 'done "ok"\n'
 
     async def reflect_low_thinking(self, _messages) -> LLMCallResult:
@@ -540,6 +541,8 @@ def test_virtual_cursor_toggle_and_windows_overlay_cleanup(tmp_path):
                 ev = ws.receive_json()
                 if ev["type"] == "cursor.move":
                     saw_cursor_on = True
+                    assert abs(ev["data"]["nx"] - 0.5) < 0.01
+                    assert abs(ev["data"]["ny"] - 0.5) < 0.01
                 elif ev["type"] == "computer.commands":
                     for c in ev["data"]["cmds"]:
                         ws.send_json({"type": "computer.command.results", "data": {"results": [{"cmd_id": c["cmd_id"], "ok": True}]}})

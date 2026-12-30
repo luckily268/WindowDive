@@ -8,6 +8,11 @@ import subprocess
 import threading
 import time
 
+if __package__:
+    from .pet_bubbles import task_progress
+else:
+    from pet_bubbles import task_progress
+
 HOST = Path(__file__).parent / "liquid" / "out" / "LiquidPanel.exe"
 MODES = ("auto", "speed", "standard", "deep", "autonomous")
 TABS = ("对话", "任务", "设置")
@@ -19,7 +24,7 @@ ENV = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "LOC
 
 
 def transcript(rows, *, timings=False):
-    return [dict(prompt=t.prompt, result=t.result, actions=t.actions[-4:], replies=t.replies,
+    return [dict(task=t.task, prompt=t.prompt, result=t.result, actions=t.actions[-4:], replies=t.replies,
                  **({"timing": t.timing} if timings and t.timing else {}),
                  stamp=t.stamp, detail=t.detail or (t.latest if t.result and not t.replies else ""))
             for t in rows]
@@ -34,15 +39,24 @@ def snapshot(v):
     plan = {k: v.plan[k] for k in ("task_id", "goal", "steps", "updates", "status", "completed",
                                    "permission", "acceptance", "screenshots", "guides", "receipt", "milestones") if k in v.plan}
     code = v.plan.get("code") or ""
-    plan["pending"] = bool(code and v.chat.active)
+    turn = v.chat.active
+    if turn and turn.task:
+        plan.setdefault("task_id", turn.task)
+    plan.update(v.task_controls())
+    plan["progress"] = task_progress(plan)
+    plan["pending"] = bool(code and turn)
+    plan["answering"] = bool(v.pending_permission)
     plan["amendable"] = v.can_amend()
     if v.chat.active and len(code) == 3 and code.isdecimal():
         plan["voice"] = "语音说「授权 " + " ".join(code) + "」或「拒绝」"
     return dict(preview=v.preview, ready=v.ready, busy=bool(v.chat.active),
+                onlineHelp=getattr(v, "online_help", False), candidates=getattr(v, "target_choices", {}),
                 voiceprintBound=v.voice_profile.path.exists() if v.voice_profile and v.mute and not v.preview else None,
                 enrollment=v.voice_setup.panel_state() if v.voice_setup else None,
                 live=v.live, standby=v.standby, hearing=v.hearing, notice=v.chat.notice,
-                turns=transcript(v.visible_turns()[-8:]), phase=v.chat.phase, version=v.version,
+                turns=transcript(v.visible_turns()[-8:]), phase=v.task_phase(), version=v.version,
+                stream=turn.preview if turn else "", elapsed=int(time.monotonic()-turn.started) if turn else 0,
+                sending=bool(v.pending_input), receiptNote=v.receipt_note,
                 queued=v.queued_tasks, saved=v.saved_tasks, confirm=v.confirm_resume, plan=plan,
                 shelf=v.shelf_note, mode=v.reasoning_mode, review=v.review_mode, config={k:v.vars[k].get() for k in FIELDS},
                 tint=v.glass_tint, opacity=v.glass_opacity, sound=v.chat.sound, motion=v.motion, appearance=v.appearance, keyboard=v.keyboard,
@@ -101,7 +115,8 @@ class LiquidPanel:
         self.outbox.put(b"hide\n")
         # Ignore any parse result from a previous opening, even after a rapid reopen.
         self.attachment_epoch += 1
-        self.files = []
+        if not (getattr(self.view, "pending_input", None) or {}).get("files"):
+            self.files = []
         self.reading_files = False
         self.ready = False
         self.last = self.permission = self.route = None
@@ -179,7 +194,8 @@ class LiquidPanel:
                     self.generation += 1
                 data["generation"] = self.generation
                 if self.route or data != self.last:
-                    self.send(state=data, route=self.route, draft=v.web_draft if not self.ready else "")
+                    self.send(state=data, route=self.route, draft=v.web_draft if not self.ready else "",
+                              **({"files": [f["name"] for f in self.files]} if not self.ready else {}))
                     self.last, self.route = deepcopy(data), None
                 self.dirty = False
             self.timer = v.root.after(12 if active else 350, self.tick)
@@ -231,6 +247,9 @@ class LiquidPanel:
     def dispatch(self, event):
         v = self.view
         a, val = event.get("action"), event.get("value")
+        if getattr(v, "pending_input", None) and a in ("attach", "removeFile", "submit", "amend", "reset"):
+            self.send(message="正在等待上次提交的回执")
+            return
         if a == "attach" and not self.reading_files:
             self.select_files()
         elif a == "removeFile" and not self.reading_files and type(val) is int and 0 <= val < len(self.files):
@@ -248,9 +267,12 @@ class LiquidPanel:
                 self.send(submitted=False, message="请等附件读取完成")
                 return
             if self.files:
-                if v.chat.active or not v.ready or not v.task_control or not v.task_control(
-                        "input.attachments", {"text": val, "files": self.files}):
+                result = (not v.chat.active and v.ready and v.task_control and
+                          v.task_control("input.attachments", {"text": val, "files": self.files}))
+                if not result:
                     self.send(submitted=False, message="请在服务已连接且任务空闲时发送附件")
+                    return
+                if v.wait_for_input(result, val, source="message", files=True):
                     return
                 self.files = []
                 v.web_draft = ""
@@ -261,7 +283,9 @@ class LiquidPanel:
                 return
             v.tab = "对话"
             v.entry_text.set(val)
-            v.submit()
+            v.submit(source="message")
+            if v.pending_input:
+                return
             if not v.entry_text.get():
                 v.web_draft = ""
             accepted = not v.entry_text.get()
@@ -278,12 +302,30 @@ class LiquidPanel:
                     v.close_wave()
             else:
                 v.start_voice()
-        elif a == "stop" and v.chat.active:
+        elif a == "stop" and v.chat.active and event.get("task") == v.chat.active.task:
             v.stop()
         elif a == "mode" and val in MODES:
             v.choose_reasoning(val)
         elif a == "review":
             v.choose_review(val)
+        elif a == "onlineHelp" and type(val) is bool:
+            if v.preview or (v.save_menu and v.save_menu({"online_help": val})):
+                v.online_help = val
+                if not v.preview and v.task_control:
+                    v.task_control("task.mode", {"online_help": val})
+            else:
+                self.send(message="保存失败，请检查本地设置目录")
+        elif a == "dictionary" and not v.preview and isinstance(val, dict):
+            if not v.task_control or not v.task_control("target.dictionary", val):
+                self.send(message="请先连接本机服务")
+        elif a == "pickTarget" and not v.preview and not v.chat.active and type(val) is int:
+            choices = getattr(v, "target_choices", {})
+            token = choices.get("token")
+            if (token and event.get("token") == token and 0 <= val <= len(choices["choices"])
+                    and v.task_control and v.task_control("target.pick", {"token": token, "index": val})):
+                v.target_choices = {}
+            else:
+                self.send(message="候选已过期或连接不可用，请重新指定")
         elif a == "usage" and not v.preview:
             v.usage_visible = True
             v.refresh_usage()
@@ -302,18 +344,23 @@ class LiquidPanel:
                 self.send(amended=False, message="任务状态已变化，未提交补充要求")
             elif not isinstance(val, str) or not val.strip() or len(val) > 16000:
                 self.send(amended=False, message="请输入 1 至 16000 字的补充要求")
-            elif v.task_control("task.amend", {"task_id":task, "text":val.strip()}):
-                self.send(amended=True, message="已发送补充要求")
+            elif result := v.task_control("task.amend", {"task_id":task, "text":val.strip()}):
+                source = "extra" if event.get("extra") else "message"
+                if not v.wait_for_input(result, val, "amended", source=source):
+                    self.send(amended=True, message="已发送补充要求")
             else:
                 self.send(amended=False, message="连接不可用，补充要求已保留")
-        elif a in ("pause", "permission") and v.chat.active and v.task_control:
+        elif a in ("pause", "takeover") and v.chat.active and v.task_control:
+            if not v.control_task(a, event.get("task"), val):
+                self.send(message="任务状态已变化或连接不可用，请检查任务进度")
+        elif a in ("checkpoint", "permission") and v.chat.active and v.task_control:
             task = v.plan.get("task_id")
             if not task or task != event.get("task"):
                 return
             if a == "permission" and type(val) is bool and self.generation == event.get("generation"):
                 if self.permission == (task, v.plan.get("code")):
                     v.reply_permission(val)
-            elif a == "pause" and v.can_amend() and v.plan.get("steps"):
+            elif a == "checkpoint" and v.can_amend() and v.plan.get("steps"):
                 if not v.task_control("task.checkpoint", {"task_id":task}):
                     self.send(message="暂存请求发送失败，请检查连接")
         elif a == "save" and isinstance(val, dict) and not v.saving:

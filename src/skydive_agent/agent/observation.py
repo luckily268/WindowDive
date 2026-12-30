@@ -52,6 +52,47 @@ def target_changed(before, after, command, space, *, on_decode_error=False):
     return sum(central.histogram()[18:]) >= (1000 if points else 12)
 
 
+def same_approval_frame(before, after):
+    """Approval requires stability, not just absence of a large progress signal.
+
+    A changed amount, recipient or message can disappear entirely in the
+    downsampled progress heuristic. Compare the original frame and fail closed
+    on undecodable changes. Tolerate a single blinking insertion caret.
+    """
+    if (not before or not after or after.ts <= before.ts
+            or (before.width, before.height) != (after.width, after.height)):
+        return False
+    if before.jpeg_bytes == after.jpeg_bytes:
+        return bool(before.jpeg_bytes)
+    try:
+        with Image.open(io.BytesIO(before.jpeg_bytes)) as a, Image.open(io.BytesIO(after.jpeg_bytes)) as b:
+            if a.size != b.size:
+                return False
+            diff = ImageChops.difference(a.convert("RGB"), b.convert("RGB"))
+            bounds = diff.point(lambda x: 255 if x >= 32 else 0).getbbox()
+            return bounds is None or (bounds[2] - bounds[0] <= 2 and 6 <= bounds[3] - bounds[1] <= 36)
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return False
+
+
+def _lookup_only(request):
+    """Match a whole search request, never a guessed stage of a mixed task."""
+    match = re.fullmatch(
+        r"(?:请|请帮我|帮我|麻烦你)?(?:在|用|使用)?(?:当前)?(?:网页|浏览器|百度|谷歌|搜索框)?(?:中|里|上)?"
+        r"(?:搜(?:索|一下)|查(?:询|看|找)|了解|检索|\bsearch(?: for)?\s+)(?:一下)?\s*"
+        r"(?P<topic>[^,，;；。\n]{1,80})[。!?？！]*", request.strip(), re.I)
+    if not match:
+        return False
+    topic = match.group("topic").strip("“”「」『』\"' ")
+    if re.search(r"然后|并|接着|再|之后|最后|确认|点击|直接|帮我|给.{1,15}发|\b(?:and|then|click)\b", topic, re.I):
+        return False
+    return bool(re.fullmatch(
+        r"[\w ]*(?:支付|付款|购买|下单|转账|卸载|删除|覆盖|清空|发送|发布|上传|提交)"
+        r"(?:方式|方法|教程|指南|流程|政策|规则|记录|历史|说明|帮助|设置|问题|限制|失败|手续费|功能|选项|信息)?"
+        r"|(?:payment|purchase|transfer|delete|upload|uninstall)(?: methods?| options?| history| guide)?",
+        topic, re.I))
+
+
 SUBMISSION = "可能发送消息或提交内容"
 
 
@@ -59,22 +100,24 @@ def commit_risk(command, request, composed, *, submit=False):
     """Identify common irreversible dispatches without asking on ordinary navigation."""
     from .routing import _DESTRUCTIVE, _FINANCIAL, _SUBMIT, effect_request
     keys = {str(k).lower() for k in command.args.get("keys", [])}
-    if keys & {"delete", "del"} and not composed:
+    if keys & {"delete", "del"} and (not composed or "shift" in keys):
         return "删除选中项目"
-    if keys & {"ctrl", "control"}:
+    if keys & {"ctrl", "control", "cmd", "command"}:
         if "s" in keys:
             return "写入或覆盖文件"
         if "enter" in keys:
             return "快捷键可能直接发送或提交"
     enter = bool(keys & {"enter", "return", "numpadenter", "send"})
-    click = command.verb in ("click", "double_click")
+    click = command.verb in ("click", "double_click", "mouse_down", "mouse_up")
     multiline = command.verb == "type" and any(c in command.args["text"] for c in "\r\n")
     if not (enter or click or multiline):
+        return ""
+    if not submit and not multiline and _lookup_only(request):
         return ""
     intent = "\n".join(effect_request(line) for line in request.splitlines())
     if _FINANCIAL.search(intent):
         return "可能产生交易"
-    if _DESTRUCTIVE.search(intent):
+    if _DESTRUCTIVE.search(intent) or "删除" in intent:
         return "可能删除或覆盖内容"
     if (submit or _SUBMIT.search(intent)) and (
             enter or multiline or composed or re.search(r"点击|按钮|确认发送|直接发送|发出|发到|\bclick\b", intent, re.I)):
@@ -91,5 +134,5 @@ def draft_blocked(command, composed):
     if command.verb == "type" and any(c in command.args["text"] for c in "\r\n\t"):
         return True
     return bool(composed and command.verb in
-                ("click", "double_click", "right_click", "drag", "press", "hotkey")
+                ("click", "double_click", "right_click", "mouse_down", "mouse_up", "drag", "press", "hotkey")
                 and command.args.get("keys") != ["ctrl", "a"])

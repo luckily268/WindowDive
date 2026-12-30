@@ -33,6 +33,19 @@ _SENSITIVE = re.compile(
               r"保存|另存|存到|导出|写入|删除|移除|安装|授权|摄像头|\b(?:save|export|remove|install|camera|webcam)\b")), re.I)
 _EXPLANATION = re.compile(
     r"^(?:请问|请|帮我)?(?:什么是|解释一下|介绍一下|为什么|如何理解|what is\b|explain\b)", re.I)
+_GREETING = re.compile(
+    r"(?:你好呀?|您好|嗨|哈[喽啰]|早安|早上好|上午好|中午好|下午好|晚上好|晚安|谢谢你?|"
+    r"你是谁|你叫什么(?:名字)?|你能做什么|你会做什么|你在吗|"
+    r"hello|hi|good (?:morning|afternoon|evening)|thanks|who are you)[\s!。.,~?]*", re.I)
+_ARITHMETIC = re.compile(
+    r"(?:(?:请|帮我)?(?:计算|算一下|算算)[: ]*)?(?=[\d(). ]*[\d])[\d ()+*/×÷.%-]*[+*/×÷-]"
+    r"[\d ()+*/×÷.%-]+(?:\s*(?:=|等于|是)?\s*(?:几|多少)?)?[?。!]*")
+_TEXT_TRANSFORM = re.compile(
+    r"(?:翻译|译成|译为|翻成|翻为|润色|改写|概括|总结|校对|纠错|转成英文|转成中文|"
+    r"\b(?:translate|summarize|rewrite|proofread)\b)", re.I)
+_EXTERNAL = re.compile(
+    r"网页|浏览器|文档|文件|文章|这段|上面|下面|刚才|网址|图片|菜单|鼠标|桌面|复制|粘贴|发[到给]|"
+    r"保存|另存|导出|写入|查找|搜索|下载|上传|使用技能|调用|MCP|\b(?:file|browser|document|website)\b", re.I)
 _SCREEN = re.compile(r"屏幕|当前|窗口|这个|这里|页面|截图|剪贴板|选中|所示|图[上中]|附件|"
                      r"\b(?:screen|selected|this|window|page|attachment)\b", re.I)
 _SEQUENCE = re.compile(r"然后|之后|再把|并且|并[将把在保翻整发]|先.{1,60}再|接着|再(?:打开|搜索|点击|输入|复制|创建|导出|发)|\band then\b", re.I)
@@ -48,6 +61,13 @@ _OUTPUT = re.compile(
     r"整理|制作|生成|做成|导出|写入|交付|保存到|另存|(?:做|创建|输出|新建).{0,6}(?:表格|Excel|报告|报表|工作簿)|"
     r"\b(?:generate|export|save as|create a workbook)\b", re.I)
 _ACQUIRE = re.compile(r"搜索|查(?:找|询)?|收集|读取|下载|提取|识别|翻译|\b(?:search|collect|extract|translate)\b", re.I)
+# Finding the right source and processing it are distinct outcomes even when
+# spoken without “先…再…”. Exclude quoted material and simple search-box edits.
+_FIND = re.compile(r"找(?:到|出|一下)?|搜(?:索|一下)?|查(?:找|询)?|收集|挑选|帮我选|\b(?:find|look up|locate|pick)\b", re.I)
+_PROCESS = re.compile(r"翻译|译成|译为|翻成|整理|概括|提炼|摘录|提取|做成|生成|总结|汇总|比较|分析|"
+                      r"\b(?:translate|summari[sz]e|extract|compare)\b", re.I)
+_SOURCE = re.compile(r"文章|报道|视频|教程|论文|文献|资料|攻略|新闻|帖子|链接|(?:篇|个|份).{0,16}的"
+                     r"|(?:article|paper|video|tutorial|report)s?\b", re.I)
 _GUI = re.compile(
     r"打开|关闭|切换|移动|滚动|点击|按下|输入|选中|最小化|最大化|拖动|向[上下](?!滚动)|"
     r"\b(?:open|close|click|type|scroll|switch|drag)\b", re.I)
@@ -88,13 +108,36 @@ def restrictions(goal):
     return draft, draft or bool(_SENSITIVE.search(effect_request(goal)))
 
 
+def _self_contained(goal, text):
+    """Only explicit self-contained prompts can opt out of desktop access."""
+    if _SCREEN.search(text) or _GUI.search(text) or _EXTERNAL.search(text):
+        return False
+    if _GREETING.fullmatch(text) or _ARITHMETIC.fullmatch(text):
+        return True
+    if _EXPLANATION.search(text):
+        return not re.search(r"[,，;；。\n]|并(?:发|提|删|清)|\band\b", text, re.I)
+    if not _TEXT_TRANSFORM.search(text) or _SENSITIVE.search(text) or _OUTPUT.search(text):
+        return False
+    # Quoted text may itself contain instructions. Files and URLs also turn
+    # into ellipses during classification, but require a distinct data source.
+    if re.search(r'https?://|[\w-]+\.(?:xlsx?|docx?|pptx?|csv|pdf|txt|md|png|jpe?g)\b', goal, re.I):
+        return False
+    return bool(re.search(r'“[^”]+”|「[^」]+」|『[^』]+』|‘[^’]+’|"[^"]+"|\'[^\']+\'', goal)
+                or re.search(r"(?:翻译|译为|润色|改写|总结|概括)(?:一下)?"
+                             r"(?:(?:成|为)(?:中文|英文|英语|汉语|日语|法语|德语))?\s*:\s*\S", text)
+                or re.fullmatch(r"(?:请|帮我)?(?:把|将)?\s*[A-Za-z][A-Za-z ',.!?]*"
+                                r"\s*(?:翻译成|翻成|译成|翻译为|译为)中文[。! ]*", text))
+
+
 def classify(goal):
     text = _LITERAL.sub(r"\g<verb> … ", unicodedata.normalize("NFKC", goal)).strip()
     archive = bool(_ARCHIVE.search(text))
     memory = dict(archive=archive, recall=archive or bool(_HISTORY.search(text)))
     sequence = bool(_SEQUENCE.search(text))
+    if not sequence and not memory["recall"] and _self_contained(goal, text):
+        return Route("L1", text_only=True, **memory)
     if _EXPLANATION.search(text) and not sequence and not _GUI.search(text):
-        return Route("L1", text_only=not (_SCREEN.search(text) or memory["recall"]), **memory)
+        return Route("L1", **memory)
 
     # Let the user-only contract bind the URL and decide whether navigation
     # is requested. A literal URL by itself never enables a browser tool.
@@ -106,6 +149,15 @@ def classify(goal):
     derived = bool(_DERIVE.search(text))
     output = bool(_OUTPUT.search(text))
     acquire = bool(_ACQUIRE.search(text))
+    find = _FIND.search(text)
+    if find and not re.search(r"^(?:请|帮我)?(?:输入|键入|打字|填写|粘贴)", text):
+        source = _SOURCE.search(text)
+        if ((source or re.search(r"网站|网上|网页|浏览器|文件|价格|表格|报价", text))
+                and _PROCESS.search(text)):
+            return Route("L3", force_plan=True, **memory)
+        if source:
+            # Selecting a result requires opening and checking it, even for one item.
+            return Route("L2", preflight=True, **memory)
     commit = bool(_SENSITIVE.search(text))
     capture = bool(re.search(r"截图|截屏|screenshot", text, re.I))
     if (_BATCH.search(text) or _MULTIPLE_EFFECTS.search(text)
@@ -125,4 +177,4 @@ def classify(goal):
     if (commit or acquire or memory["recall"] or re.search(r"找到|聊天框|复制|粘贴|填写|回复", text)
             or len(_GUI.findall(text)) > 1):
         return Route("L2", **memory)
-    return Route("L1", text_only=bool(re.fullmatch(r"你好[!。]?|hello[!.]?", text, re.I)), **memory)
+    return Route("L1", **memory)

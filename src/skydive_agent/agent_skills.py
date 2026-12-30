@@ -132,6 +132,16 @@ _INTENT = re.compile(
     r"\b(?:excel|pdf|word|search|compare|summarize|export|verify|create|report|translate)\b", re.I)
 
 
+_RECOVERY_NOTES = {
+    "dismiss": "曾遇到遮挡。只处理清楚可辨且无副作用的广告或引导，核对原目标后继续。",
+    "alternate": "原入口不易找到时，检查其他菜单、标签或快捷入口。",
+    "back": "核对窗口后从误入页面返回，重新定位原目标。",
+    "help": "操作方法不明时查阅已启用的帮助，在当前版本中核实入口。",
+    "wait": "等待加载完成，检查状态变化，不要重复提交。",
+    "other_step": "先完成其他不依赖受阻步骤的事项，再回到缺口。",
+}
+
+
 def learn(plan, status, actions=()):
     """Create a disabled, deduplicated local guide from a completed workflow."""
     from .context.layers import private_request
@@ -146,11 +156,13 @@ def learn(plan, status, actions=()):
     # GUI actions are auxiliary hints. Never persist click positions or keystrokes.
     ui = list(dict.fromkeys(a for a in actions if a in {
         "open_app", "click", "scroll", "drag", "type", "press", "hotkey", "screenshot"}))
-    if not intents or not (len(operations) >= 2 or (operations and plan.checks)
+    methods = [key for key in _RECOVERY_NOTES if key in plan.recovery_methods]
+    if not intents or not (methods or len(operations) >= 2 or (operations and plan.checks)
                            or (len(ui) >= 2 and len(plan.steps) >= 2 and len(intents) >= 2)):
         return
     purpose = "、".join(intents)
     lines = ["按当前请求重新确认输入、限制和目标位置。"]
+    lines.extend(_RECOVERY_NOTES[key] for key in methods)
     stages = []
     for step in plan.steps:
         tags = list(dict.fromkeys(m.group().lower() for m in _INTENT.finditer(step)))[:3]
@@ -169,10 +181,13 @@ def learn(plan, status, actions=()):
         lines.append("重新查看目标状态，逐项核对用户要求，不能仅凭工具调用成功判断完成。")
     lines.append("不得复用历史授权或重复提交已完成的操作。")
     body = "\n\n".join(lines)
-    digest = sha256((purpose + body).encode()).hexdigest()[:16]
+    from .agent.research import product
+    app = product(request) if methods else ""
+    metadata = f'metadata:\n  windows-apps: "{app}"\n' if app else ""
+    digest = sha256((purpose + body + metadata).encode()).hexdigest()[:16]
     name = "learned-" + digest
     description = "本地学习 · " + purpose + "。仅在目标和操作方式相符时参考。"
-    raw = f"---\nname: {name}\ndescription: {description}\n---\n\n{body}\n".encode()
+    raw = f"---\nname: {name}\ndescription: {description}\n{metadata}---\n\n{body}\n".encode()
     root = tools.home() / "skills"
     folder = root / name
     try:

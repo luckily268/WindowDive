@@ -712,6 +712,8 @@ def test_failure_after_first_unicode_chunk_is_partial_input(monkeypatch):
 
 
 def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(win_mod.app_windows, "reuse", AsyncMock(return_value=False))
     fake = _FakeWin32Env(640, 360)
     monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(esc_mod, "sys", SimpleNamespace(platform="win32"))

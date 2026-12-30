@@ -1,0 +1,148 @@
+"""Synthetic HWNDs only. No test should switch the real desktop or press Win+Tab."""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from skydive_agent.actions import app_windows as apps, windows_executor as win
+from skydive_agent.actions.local_windows import bind_dispatch, match_windows_command
+from skydive_agent.actions.parser import parse_action_line
+
+
+@pytest.fixture
+def desktop(monkeypatch):
+    api = apps._Desktop.__new__(apps._Desktop)
+    api.user = u = Mock()
+    u.GetForegroundWindow.return_value = 100
+    u.GetAsyncKeyState.return_value = 0
+    u.IsWindowEnabled.return_value = True
+    u.IsIconic.return_value = False
+    u.SetForegroundWindow.side_effect = lambda h: setattr(u.GetForegroundWindow, "return_value", h)
+    api.class_name = Mock(return_value="App")
+    api.enumerator = lambda f: f
+    api.windows = {}
+    u.EnumWindows.side_effect = lambda cb, _: [cb(h, 0) for h in api.windows]
+    api.identify = Mock(side_effect=lambda h, cache=None: api.windows.get(h))
+    monkeypatch.setattr(apps, "_Desktop", lambda: api)
+    monkeypatch.setattr(apps, "os", SimpleNamespace(name="nt", getpid=os.getpid))
+    monkeypatch.setattr(win, "sys", SimpleNamespace(platform="win32"))
+    api.launch = Mock()
+    monkeypatch.setattr(win.os, "startfile", api.launch, raising=False)
+    monkeypatch.setattr(win.shutil, "which", lambda name: name)
+    api.executor = win.WindowsExecutor(app_open_wait_ms=0)
+    api.keys = Mock()
+    monkeypatch.setattr(api.executor, "_exec_win32_sync", api.keys)
+    return api
+
+
+def run(desktop, text="打开微信", *, model=False):
+    cmd = parse_action_line(text) if model else match_windows_command(text)
+    return asyncio.run(desktop.executor.execute(cmd, None))
+
+
+def test_already_active_wins_even_when_z_order_differs(desktop):
+    for hwnd in (44, 100):
+        desktop.windows[hwnd] = apps.Window(hwnd, 1, 1, "weixin", False)
+    assert run(desktop).ok
+    desktop.user.SetForegroundWindow.assert_not_called()
+    desktop.launch.assert_not_called()
+    desktop.keys.assert_not_called()
+
+
+def test_restore_latest_local_window_without_new_process(desktop):
+    for hwnd, hidden in [(3, True), (4, False), (5, False)]:
+        desktop.windows[hwnd] = apps.Window(hwnd, 1, 1, "wechat", hidden)
+    desktop.user.IsIconic.side_effect = [True, False]
+    assert run(desktop, 'open_app "微信"', model=True).ok
+    desktop.user.ShowWindowAsync.assert_called_once_with(4, 9)
+    desktop.user.SetForegroundWindow.assert_called_once_with(4)
+    desktop.launch.assert_not_called()
+    desktop.keys.assert_not_called()
+
+
+def test_no_partial_process_match(desktop):
+    desktop.windows[3] = apps.Window(3, 5, 5, "wechatupdate", False)
+    assert run(desktop).ok
+    desktop.user.SetForegroundWindow.assert_not_called()
+    desktop.launch.assert_called_once_with("WeChat.exe")
+    desktop.keys.assert_not_called()
+
+
+@pytest.mark.parametrize("cloaked", [False, True])
+def test_task_view_fallback_pauses_and_does_not_toggle_twice(desktop, cloaked):
+    desktop.windows[5] = apps.Window(5, 6, 6, "weixin", cloaked)
+    desktop.user.SetForegroundWindow.side_effect = None  # Windows refused the switch
+    result = run(desktop)
+    assert not result.ok and result.error == "task_view_required"
+    if cloaked:
+        desktop.user.SetForegroundWindow.assert_not_called()
+    assert run(desktop).error == "window_activation_required"
+    desktop.keys.assert_called_once()
+    assert desktop.keys.call_args.args[0].args == {"keys": ["win", "tab"]}
+    desktop.launch.assert_not_called()
+
+
+def test_no_automatic_task_view_during_partial_voice_or_modifier(desktop):
+    desktop.windows[5] = apps.Window(5, 6, 6, "weixin", True)
+    with apps.suppress_task_view():
+        assert run(desktop).error == "window_activation_required"
+    desktop.user.GetAsyncKeyState.side_effect = lambda vk: -32768 if vk == 17 else 0
+    assert run(desktop).error == "window_activation_required"
+    desktop.keys.assert_not_called()
+    desktop.launch.assert_not_called()
+
+
+def test_failed_task_view_shortcut_does_not_report_success(desktop):
+    desktop.windows[5] = apps.Window(5, 6, 6, "weixin", True)
+    desktop.keys.side_effect = RuntimeError("unavailable")
+    assert run(desktop).error == "window_activation_required"
+    desktop.launch.assert_not_called()
+
+
+def test_reused_handle_or_focus_change_stops_activation(desktop):
+    desktop.identify.side_effect = [apps.Window(5, 6, 6, "weixin", False),
+                                    apps.Window(5, 7, 7, "other", False)]
+    desktop.windows[5] = None
+    assert run(desktop).error == "window_activation_required"
+    desktop.identify.side_effect = None
+    desktop.identify.return_value = apps.Window(5, 6, 6, "weixin", False)
+    desktop.user.GetForegroundWindow.side_effect = [100, 101, 101]
+    assert run(desktop).error == "window_activation_required"
+    desktop.user.SetForegroundWindow.assert_not_called()
+    desktop.keys.assert_not_called()
+    desktop.launch.assert_not_called()
+
+
+def test_revoked_dispatch_after_search(desktop):
+    with bind_dispatch(lambda: False):
+        assert run(desktop).error == "dispatch_target_changed"
+    desktop.user.SetForegroundWindow.assert_not_called()
+    desktop.launch.assert_not_called()
+    desktop.keys.assert_not_called()
+
+
+def test_identity_skips_desktop_and_tool_windows_and_resolves_uwp(monkeypatch):
+    api = apps._Desktop.__new__(apps._Desktop)
+    api.user = u = Mock()
+    api.dwm = Mock()
+    u.IsWindowVisible.return_value = True
+    u.GetWindow.return_value = 0
+    u.GetWindowLongW.return_value = 0
+    api.pid = lambda h: 12345678 if h == 5 else 87654321
+    api.class_name = Mock(return_value="Progman")
+    paths = {12345678: r"C:\Windows\explorer.exe", 87654321: r"C:\WindowsApps\CalculatorApp.exe"}
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        Process=lambda pid: SimpleNamespace(exe=lambda: paths[pid])))
+    assert api.identify(5) is None
+    api.class_name.return_value = "CabinetWClass"
+    assert api.identify(5).image == "explorer"
+    u.GetWindowLongW.return_value = 0x80
+    assert api.identify(5) is None
+    u.GetWindowLongW.return_value = 0
+    api.class_name.return_value = "ApplicationFrameWindow"
+    u.FindWindowExW.return_value = 6
+    assert api.identify(5) == apps.Window(5, 12345678, 87654321, "calculatorapp", False)
+    u.GetWindowTextW.assert_not_called()

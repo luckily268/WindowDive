@@ -27,6 +27,7 @@ dependencies = [
     "pydantic>=2.6",
     "python-multipart>=0.0.9",
     "sherpa-onnx>=1.10",
+    "pypinyin>=0.53,<1",
     "sounddevice>=0.4.7",
     "starlette>=0.37",
     "uvicorn>=0.29",

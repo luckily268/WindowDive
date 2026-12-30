@@ -35,6 +35,8 @@ class Milestones:
         self.serial = 0
         self.version = 0
         self.mapped = False
+        self.retained = set()
+        self.recheck = set()
 
     def replace(self, steps, requirements, dependencies=None, inputs=None, completed=0):
         """Older models can supply just steps. A cycle or forward edge falls back to serial."""
@@ -69,11 +71,14 @@ class Milestones:
             node.done = i < completed or bool(node.observation)
             nodes.append(node)
         self.nodes, self.mapped = nodes, mapped
+        self.retained.intersection_update(reusable)
+        self.recheck.intersection_update(n.id for n in nodes)
 
     def revise(self, previous, current):
         """Keep only unaffected ancestors. Changed inputs invalidate all downstream results."""
         self.version += 1
         valid = set()
+        completed = {node.id for node in self.nodes if node.done}
         requirements = (current or {}).get("acceptance", [])
         # An unchanged interpretation cannot explain a correction. Fall back to rechecking.
         localized = (self.mapped and previous and current
@@ -87,6 +92,8 @@ class Milestones:
                 valid.add(node.id)
             else:
                 node.done, node.observation = False, ""
+        self.retained = valid
+        self.recheck = completed - valid
 
     @property
     def prefix(self):
@@ -122,6 +129,8 @@ class Milestones:
         data = dict(revision=self.version, ids=[n.id for n in self.nodes],
                     parents=[n.parents for n in self.nodes], done=sorted(done),
                     ready=[n.id for n in self.nodes if not n.done and done.issuperset(n.parents)])
+        if self.retained or self.recheck:
+            data.update(retained=sorted(self.retained & done), recheck=sorted(self.recheck - done))
         if not public:
             data["reviewed"] = [dict(id=n.id, evidence=n.observation) for n in self.nodes if n.observation]
         return data

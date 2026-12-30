@@ -199,11 +199,35 @@ class TaskControl:
         await self.emit("task.shelf", saved=[item(j) for j in self.saved_tasks],
                         queue=[item(j) for j in shelf.queue], note=note)
 
+    async def takeover(self, task_id):
+        shelf = self.runtime.shelf
+        active = self._tasks.get(task_id) if isinstance(task_id, str) else None
+        if (not shelf or not shelf.current or task_id != self._active_task_id
+                or not active or not active.get("can_takeover") or not self._skills_allowed()):
+            return False
+        # The voice task invoking takeover must not cancel itself.
+        self._discard_pending_speech(keep=asyncio.current_task())
+        self._watch_paused_by_escape = True
+        shelf.snapshot(self.runtime.plan, self.runtime.policy)
+        await self.runtime.stop_current(reason="takeover")
+        return True
+
     async def task_command(self, text):
         shelf = self.runtime.shelf
         if not shelf or not self._skills_allowed():
             return False
         command = text.strip(" 。！")
+        if command in ("我来操作", "我来接管", "交给我操作", "我要接管"):
+            if not await self.takeover(self._active_task_id):
+                await self.publish_tasks("当前没有可接管的桌面任务")
+            return True
+        if command.lower() in ("交还ai", "交还 ai", "交还给你", "你接着操作"):
+            jobs = [job for job in self.saved_tasks if job["reason"] == "已交给你操作"]
+            if len(jobs) == 1:
+                await self.resume_job(jobs[0]["id"])
+            else:
+                await self.publish_tasks("请在任务面板选择要交还的任务")
+            return True
         if command in ("暂停并保存", "保存进度", "保存并暂停") and shelf.current:
             await self.runtime.stop_current(reason="checkpoint")
             return True
@@ -240,6 +264,7 @@ class TaskControl:
             shelf.queue.rotate(1)
             job["priority"] = True
         await self.publish_tasks("已加入队列 · " + goal[:30])
+        return True
 
     async def resume_job(self, ident, checked=False):
         shelf = self.runtime.shelf

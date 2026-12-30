@@ -13,6 +13,27 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 
 
+def task_progress(plan):
+    """Project the task graph once for all desktop views, including legacy linear plans."""
+    steps = plan.get("steps") or []
+    total = len(steps)
+    graph = plan.get("milestones") or {}
+    ids = graph.get("ids") or []
+    if total and len(ids) == total:
+        done = [i for i, key in enumerate(ids) if key in graph.get("done", [])]
+        ready = [ids.index(key) for key in graph.get("ready", []) if key in ids and ids.index(key) not in done]
+    else:
+        count = min(total, max(0, plan.get("completed") or 0))
+        done = list(range(count))
+        ready = [count] if count < total else []
+    return dict(total=total, done=done, ready=ready, step=steps[ready[0]] if ready else "")
+
+
+def elapsed_label(seconds):
+    elapsed = max(0, int(seconds))
+    return f"{elapsed//60:02d}:{elapsed%60:02d}"
+
+
 @dataclass
 class Reply:
     key: str
@@ -62,7 +83,7 @@ class Stack:
                 reason = {"paused": "等待补充信息或授权", "max_steps": "已达到步数上限",
                           "cancelled": "用户取消", "superseded": "新任务已接替本次任务",
                           "error": "执行失败"}.get(outcome, "")
-                if outcome in ("paused", "max_steps") and data.get("reason") not in (None, outcome):
+                if outcome in ("paused", "max_steps", "error") and data.get("reason") not in (None, outcome, ""):
                     reason = data["reason"]
             if reason:
                 self.update("task.plan", {"status": "已停止 · " + reason, "steps": []}, now)
@@ -70,24 +91,18 @@ class Stack:
                 self.update("task.plan", {"status": "已执行 · 待核实"}, now)
             elif self.items and self.items[-1].key == self.current:
                 item = self.items[-1]
-                item.progress = "" if item.text else "已完成"
+                item.progress = "" if self.parts else "已完成"
             self.finish(now)
             return
         if kind == "task.plan":
             if not self.current or str(data.get("task_id", self.current)) != self.current:
                 return
-            steps = data.get("steps", [])
-            n = max(0, data.get("completed", 0))
             progress = data.get("status") or "正在规划"
-            graph = data.get("milestones") or {}
-            ids = graph.get("ids", [])
-            ready = graph.get("ready", [])
-            if steps and len(ids) == len(steps):
-                progress += f" · 已完成 {len(graph.get('done', []))}/{len(steps)}"
-                if ready and ready[0] in ids:
-                    progress += f"  {steps[ids.index(ready[0])]}"
-            elif n < len(steps):
-                progress += f" · {n+1}/{len(steps)}  {steps[n]}"
+            graph = task_progress(data)
+            if graph["total"]:
+                progress += f" · 已完成 {len(graph['done'])}/{graph['total']}"
+                if graph["step"]:
+                    progress += "  " + graph["step"]
         elif kind in ("say", "say.preview"):
             if not data.strip() or data.startswith("Opening "):
                 return
@@ -114,8 +129,8 @@ class Stack:
         if self.items and self.items[-1].finished is None:
             item = self.items[-1]
             item.finished = now
-            if self.parts:
-                item.text = "\n".join(self.parts)
+            # A preview can end halfway through a sentence on cancellation or stream error.
+            item.text = "\n".join(self.parts)
         self.parts = []
         self.current = ""
 
@@ -244,8 +259,7 @@ class Bubbles(Stack):
         for i, item in enumerate(reversed(self.items)):
             heading = item.progress
             if heading and item.finished is None:
-                elapsed = max(0, int(now - item.born))
-                heading = f"{elapsed//60:02d}:{elapsed%60:02d}  {heading}"
+                heading = f"{elapsed_label(now - item.born)}  {heading}"
             content = "\n".join(filter(None, (heading, item.text)))
             visible.append(content)
             reserve = (len(self.items)-i-1)*(size*3 + gap)

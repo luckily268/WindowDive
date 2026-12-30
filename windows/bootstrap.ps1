@@ -13,6 +13,6 @@ if (!(Test-Path -LiteralPath $Python)) {
 }
 & $Uv pip install --python $Python -e $Root mss "onnxruntime==1.32.0" "sherpa-onnx==2.0.4"
 if ($LASTEXITCODE -ne 0) { throw "Could not install Windows dependencies." }
-& $Python -c "import uiautomation, tkinter, skydive_agent, uvicorn, starlette, httpx, PIL, sounddevice, onnxruntime, sherpa_onnx, mss, windows.companion, windows.miniskydive_win"
+& $Python -c "import uiautomation, tkinter, skydive_agent, uvicorn, starlette, httpx, PIL, sounddevice, onnxruntime, sherpa_onnx, mss, psutil, pypinyin, windows.companion, windows.miniskydive_win"
 if ($LASTEXITCODE -ne 0) { throw "Windows runtime verification failed." }
 Set-Content -LiteralPath $Stamp -Value (Get-Date -Format o)

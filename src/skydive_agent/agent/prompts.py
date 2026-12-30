@@ -17,6 +17,28 @@ _WINDOWS_RUN_BASH_HINT = (
     "instead of POSIX tools (`ls`, `cat`), and do not wrap the command in `cmd /c`."
 )
 
+RECOVERY_ACTION = (
+    "\nKeep working toward the entire request. Infer routine navigation and prerequisites. "
+    "Do not wait for the user to specify clicks or how an app feature works. Escalate an unknown "
+    "procedure for help. Ask only about missing user choices or restricted actions. "
+    "If a blocking ad, promo, tour or tip has an explicit safe close control, emit a first line "
+    "'# state: dismiss ad|关闭广告' (replace ad with ad/promo/tour/tip and use the exact visible label), "
+    "then only one left click. This replaces the progress tag. Leave unrelated notices alone. "
+    "Only defer an optional update reminder via 'update|稍后提醒' or 'update|remind me later'. "
+    "Never dismiss a login, consent, security, mandatory update, payment, permission or unsaved-work dialog."
+)
+
+RECOVERY_REFLECTION = (
+    " Evaluate the original goal, current milestone and remaining work. Do not pause merely because "
+    "the user did not describe the next click. For a recoverable navigation block, set "
+    "task_completed=false, should_continue=false and start next_action_plan with one tag followed by "
+    "a short Chinese observation: [recover:wait] still loading, [recover:dismiss] harmless ad or tip, "
+    "[recover:back] wrong page, [recover:alternate] missing menu, [recover:other_step] independent "
+    "ready work, [recover:help] ONLY for an unknown software procedure (public app and feature only). "
+    "For missing user choices, sign-in, consent, permissions, irreversible actions or uncertain "
+    "effects, stop with a clear reason and no tag. Never include a URL, command, filename or private data."
+)
+
 _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
     "macos": {
         "device_intro": "You can BOTH operate the user's macOS desktop AND reply to the user with a floating desktop pop-up via `say`.",

@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -28,7 +29,8 @@ from typing import Any
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
-from .local_windows import LocalWindowsCommand
+from . import app_windows
+from .local_windows import LocalWindowsCommand, check_dispatch
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -153,6 +155,13 @@ EXTENDED_VKS = {
 }
 
 WINDOWS_APP_ALIASES: dict[str, str] = {
+    "excel": "Excel",
+    "microsoft excel": "Excel",
+    "word": "WINWORD",
+    "microsoft word": "WINWORD",
+    "ppt": "POWERPNT",
+    "powerpoint": "POWERPNT",
+    "microsoft powerpoint": "POWERPNT",
     "chrome": "chrome",
     "google chrome": "chrome",
     "谷歌浏览器": "chrome",
@@ -197,6 +206,8 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "control panel": "control.exe",
     "控制面板": "control.exe",
     "wechat": "WeChat",
+    "douyin": "Douyin",
+    "抖音": "Douyin",
     "微信": "WeChat",
     "qq": "QQ",
     "feishu": "Feishu",
@@ -946,6 +957,22 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
+def _douyin_installation() -> str | None:
+    """Only use known installation roots. Never guess from PATH, CWD or a fuzzy shortcut."""
+    for variable in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        root = Path(os.environ.get(variable, ""))
+        if not root.is_absolute():
+            continue
+        for folder in ("Douyin", "Programs/Douyin", "ByteDance/Douyin"):
+            candidate = root / folder / "Douyin.exe"
+            try:
+                if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
+                    return str(candidate)
+            except (OSError, RuntimeError):
+                continue
+    return None
+
+
 def _find_windows_shortcut(name: str, *, exact: bool = False, aliases: tuple[str, ...] = ()) -> str | None:
     """Search Windows Start Menu and Desktop shortcuts."""
     target_low = name.strip().lower()
@@ -979,6 +1006,7 @@ class WindowsExecutor:
     def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self._task_view_until = 0.0
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -1074,6 +1102,7 @@ class WindowsExecutor:
             raise RuntimeError("pointer_moved")
 
     def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> None:
+        check_dispatch()
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         pbounds = get_windows_primary_bounds()
@@ -1111,6 +1140,7 @@ class WindowsExecutor:
                     time.sleep(0.035)
                 try:
                     self._check_landing(px, py)
+                    check_dispatch()
                     self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
                 except RuntimeError as exc:
                     if index:
@@ -1227,6 +1257,7 @@ class WindowsExecutor:
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
                 try:
+                    check_dispatch()
                     self._send_inputs(events[idx : idx + 64])
                 except RuntimeError as exc:
                     if idx:
@@ -1248,11 +1279,13 @@ class WindowsExecutor:
                 if vk is not None:
                     vks.append(vk)
             if not vks and len(raw_keys) == 1:
+                check_dispatch()
                 self._send_inputs(self._unicode_inputs(raw_keys[0]))
                 return
             pressed: list[int] = []
             try:
                 for vk in vks:
+                    check_dispatch()
                     self._send_inputs([self._vk_input(vk, up=False)])
                     pressed.append(vk)
                     time.sleep(0.006)
@@ -1261,11 +1294,42 @@ class WindowsExecutor:
                     self._send_inputs([self._vk_input(vk, up=True)])
             return
 
+    async def _show_task_view(self, still_current) -> None:
+        # Win+Tab toggles the view. Do not immediately toggle it back on retry.
+        if time.monotonic() < self._task_view_until:
+            raise RuntimeError("window_activation_required")
+        self._task_view_until = time.monotonic() + 3.0
+        command = ActionCommand(verb="hotkey", args={"keys": ["win", "tab"]}, raw="hotkey win+tab")
+        cancelled = threading.Event()
+
+        def dispatch():
+            if not still_current() or cancelled.is_set():
+                raise RuntimeError("window_activation_required")
+            self._exec_win32_sync(command, None)
+
+        try:
+            await asyncio.to_thread(dispatch)
+        except Exception as exc:
+            check_dispatch()
+            raise RuntimeError("window_activation_required") from exc
+        finally:
+            cancelled.set()
+
     async def _open_app(self, raw_name: str, *, local: bool = False) -> None:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
         mapped = WINDOWS_APP_ALIASES.get(cleaned.lower(), WINDOWS_APP_ALIASES.get(cleaned, cleaned))
+        if await app_windows.reuse(mapped, self._show_task_view):
+            return
+        check_dispatch()
+        if mapped == "Douyin":
+            target = await asyncio.to_thread(_douyin_installation)
+            if not target:
+                raise FileNotFoundError("douyin_not_found")
+            check_dispatch()
+            os.startfile(target)  # type: ignore[attr-defined]
+            return
         # Direct URI scheme (e.g. `ms-settings:`)
         if mapped.endswith(":") or "://" in mapped:
             os.startfile(mapped)  # type: ignore[attr-defined]
@@ -1278,6 +1342,7 @@ class WindowsExecutor:
             if not target:
                 aliases = tuple(name for name, app in WINDOWS_APP_ALIASES.items() if app == mapped)
                 target = await asyncio.to_thread(_find_windows_shortcut, cleaned, exact=True, aliases=aliases)
+            check_dispatch()
             os.startfile(target or executable)  # type: ignore[attr-defined]
             return
 
@@ -1287,6 +1352,7 @@ class WindowsExecutor:
         if not target:
             target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
 
+        check_dispatch()
         if target:
             os.startfile(target)  # type: ignore[attr-defined]
         else:

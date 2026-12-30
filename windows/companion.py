@@ -18,12 +18,14 @@ if __package__:
     from .account_usage import fetch_usage
     from .native_pet import NativePet, PET_MODELS, KEYBOARDS
     from .pet_motion import PetMotion
+    from .pet_bubbles import task_progress, elapsed_label
     from .voice_wave import VoiceWave
 else:
     from light_art import orb_image, panel_image, liquid_orb
     from account_usage import fetch_usage
     from native_pet import NativePet, PET_MODELS, KEYBOARDS
     from pet_motion import PetMotion
+    from pet_bubbles import task_progress, elapsed_label
     from voice_wave import VoiceWave
 
 BG, CARD, EDGE = "#0D2635", "#193947", "#39606B"
@@ -39,6 +41,7 @@ TASK_ERRORS = {
     "model_balance": "模型账户余额不足（HTTP 402），请检查余额或切换模型。",
     "model_forbidden": "模型服务拒绝访问（HTTP 403），请检查模型权限。",
     "model_config": "模型服务拒绝请求，请检查接口地址、模型 ID 和请求参数。",
+    "model_stream": "模型输出中断，未执行残缺指令，继续前请核对已完成操作。",
     "model_unavailable": "模型服务暂时不可用，请稍后重试或切换模型。",
     "network": "模型连接失败。请在「设置 → 模型」核对接口地址和模型 ID。使用本地模型时，请先启动模型服务。",
     "tab_target": "未能确认目标标签已关闭，已停止。请检查浏览器，确保目标标签处于选中状态。",
@@ -124,9 +127,15 @@ class Turn:
     result: str = ""
     detail: str = ""
     timing: dict = field(default_factory=dict)
+    started: float = field(default_factory=time.monotonic)
+    preview: str = ""
+    can_pause: bool = False
+    can_takeover: bool = False
 
     @property
     def latest(self):
+        if self.preview:
+            return self.preview
         if self.result == "已执行 · 未核实":
             return self.detail or "已执行，结果尚未核实。"
         if self.result == "已停止":
@@ -167,6 +176,9 @@ class Conversation:
         turn = self.active
         if not turn or (task and turn.task and turn.task != task):
             return
+        if turn.preview and outcome in ("error", "paused") and turn.preview not in turn.replies:
+            turn.replies.append("（回复中断）" + turn.preview)
+        turn.preview = ""
         self.active = None
         if outcome in ("cancelled", "superseded", "paused", "stopped"):
             turn.result = "已停止"
@@ -174,17 +186,21 @@ class Conversation:
                 turn.detail = detail
         elif outcome == "completed":
             turn.result = "已完成"
+        elif outcome in ("choose_file", "needs_input"):
+            turn.result = "选择文件" if outcome == "choose_file" else "需要补充"
         elif outcome == "executed":
             turn.result = "已执行 · 未核实"
         else:
             turn.result = "未完成"
             turn.detail = detail or "请重新提交，或检查模型配置与网络连接。"
-        if self.sound and turn.result != "已停止" and outcome != "executed":
+        if self.sound and turn.result != "已停止" and outcome not in ("executed", "choose_file", "needs_input"):
             self.chime()
 
     def receive(self, kind, value):
         if kind == "task.updated" and value.get("state") == "active":
             self.begin(value.get("title") or "屏幕任务", str(value["task_id"]))
+            self.active.can_pause = value.get("can_pause") is True
+            self.active.can_takeover = value.get("can_takeover") is True
         elif kind == "task.review":
             turn = next((t for t in reversed(self.turns) if t.task == str(value["task_id"])), None)
             if turn and turn is not self.active and turn.result == "已执行 · 未核实":
@@ -207,7 +223,16 @@ class Conversation:
             if self.active.actions[-1:] != [label]:
                 self.active.actions.append(label)
             self.phase = label
+        elif kind == "say.preview":
+            if self.active:
+                self.active.preview = value.strip()
+                if self.active.preview:
+                    self.phase = "正在回复"
         elif kind == "say" and value.strip():
+            if self.active:
+                self.active.preview = ""
+                if self.phase == "正在回复":
+                    self.phase = "执行中"
             if self.active and value.startswith("Opening "):
                 self.receive("action", "open_url" if "://" in value else "open_app")
                 return
@@ -295,6 +320,9 @@ class Companion:
         self.glass_tint = (initial or {}).get("glass_tint", 0)
         self.glass_opacity = (initial or {}).get("glass_opacity", 72)
         self.web_draft = ""
+        self.pending_input = None
+        self.pending_permission = None
+        self.receipt_note = ""
         self.panel_photo = None
         self.nav_timer = None
         self.nav_x = None
@@ -325,6 +353,8 @@ class Companion:
         self.save_reasoning = save_reasoning
         self.reasoning_mode = (initial or {}).get("reasoning_mode", "auto")
         self.review_mode = (initial or {}).get("review_mode", "default")
+        self.online_help = (initial or {}).get("online_help", True) is True
+        self.target_choices = {}
         if self.review_mode not in ("smart", "always"):
             self.review_mode = "default"
         self.pet = PetMotion()
@@ -940,16 +970,99 @@ class Companion:
                     and self.task_control and not self.preview and not self.plan.get("code")
                     and self.plan.get("amendable", True))
 
-    def submit(self, _event=None):
+    def task_controls(self):
+        turn = self.chat.active
+        allowed = bool(turn and turn.task and self.task_control and not self.preview and not self.plan.get("code"))
+        return dict(canPause=allowed and turn.can_pause, canTakeover=allowed and turn.can_takeover,
+                    paused=self.task_paused)
+
+    def control_task(self, action, task, paused=None):
+        """Only act on the task which was visible when the user pressed the button."""
+        turn = self.chat.active
+        if not turn or not turn.task or str(task) != turn.task:
+            return False
+        caps = self.task_controls()
+        if action == "pause" and caps["canPause"] and paused is (not self.task_paused):
+            return self.task_control("task.pause", {"task_id": task, "paused": paused})
+        if action == "takeover" and caps["canTakeover"]:
+            return self.task_control("task.takeover", {"task_id": task})
+        return False
+
+    def task_phase(self):
+        if self.chat.active:
+            if self.plan.get("code"):
+                return "等待授权回执" if self.pending_permission else "等待授权"
+            if self.task_paused:
+                return "任务已暂停"
+            return self.chat.phase
+        return self.plan.get("status") or self.chat.phase
+
+    def wait_for_input(self, result, text, kind="submitted", *, source="entry", files=False):
+        # Older servers use bool and have no receipt protocol.
+        if not isinstance(result, str) or not result:
+            return False
+        self.pending_input = dict(request_id=result, text=text, kind=kind, source=source, files=files)
+        self.receipt_note = "等待本机服务确认…"
+        if source == "message":
+            self.web_draft = text
+        self.draw()
+        return True
+
+    def input_receipt(self, value):
+        ident = value.get("request_id")
+        accepted = value.get("status") == "accepted"
+        unknown = value.get("status") == "unknown"
+        note = value.get("message") or ("未确认是否受理，请核对任务后再试。" if unknown else "未受理，请检查连接。")
+        item = self.pending_input
+        if item and item["request_id"] == ident:
+            self.pending_input = None
+            self.receipt_note = "" if accepted else note + " 输入已保留。"
+            if accepted:
+                if item["source"] != "extra" and self.entry.get().strip() == item["text"].strip():
+                    self.entry.delete(0, "end")
+                if item["source"] == "message" and self.web_draft == item["text"]:
+                    self.web_draft = ""
+            # The panel may have been folded while the service was disconnected.
+            panel = self.liquid or self.cached_panel
+            if panel and item["source"] != "entry":
+                payload = {item["kind"]: accepted}
+                if accepted and item["files"]:
+                    panel.files = []
+                    payload["files"] = []
+                if accepted and item["kind"] == "amended":
+                    payload["message"] = "已收到补充要求"
+                panel.send(**payload)
+        elif self.pending_permission and self.pending_permission[0] == ident:
+            _, task, code = self.pending_permission
+            self.pending_permission = None
+            if (task, code) != (self.plan.get("task_id"), self.plan.get("code")):
+                return
+            if accepted:
+                self.plan.pop("code", None)
+                self.plan.pop("permission", None)
+                self._close_permission()
+            else:
+                self.chat.notice = note
+        else:
+            return
+        self.draw()
+
+    def submit(self, _event=None, *, source="entry"):
+        if self.pending_input:
+            return
         text = self.entry.get().strip()
         if self.tab == "任务" and self.chat.active and text:
-            if self.can_amend() and self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]}):
-                self.entry.delete(0, "end")
+            if self.can_amend():
+                result = self.task_control("task.amend", {"text": text, "task_id": self.plan["task_id"]})
+                if result and not self.wait_for_input(result, text, "amended", source=source):
+                    self.entry.delete(0, "end")
             return
         if text and self.chat.active and self.task_control and not self.preview:
             if len(self.queued_tasks) >= 32 and text.strip(" 。！") not in ("暂停并保存", "保存进度", "保存并暂停"):
                 self.chat.notice = "队列已满，请先完成或移除任务。文字已保留。"
-            elif self.task_control("input.text.append", {"text": text}):
+            elif result := self.task_control("input.text.append", {"text": text}):
+                if self.wait_for_input(result, self.entry.get(), source=source):
+                    return
                 self.entry.delete(0, "end")
                 self.chat.notice = ""
             else:
@@ -960,11 +1073,13 @@ class Companion:
             return
         if not self.ready:
             self.chat.notice = "本机服务未连接，请稍后重试。"
-        elif not self.preview and self.send(text) is False:
+        elif not self.preview and (result := self.send(text)) is False:
             # The socket may close between the last UI update and Enter.
             self.ready = False
             self.chat.notice = "连接已断开，文字已保留，请重连后发送。"
         else:
+            if not self.preview and self.wait_for_input(result, self.entry.get(), source=source):
+                return
             if not self.preview and self.task_control and text.startswith(("继续","恢复","已核对","插队","排队","加入队列")):
                 self.entry.delete(0, "end")
                 return
@@ -995,25 +1110,61 @@ class Companion:
         self.confirm_resume = None
 
     def _close_permission(self):
+        self.pending_permission = None
         if getattr(self, "permission_bubble", None):
             self.permission_bubble.close()
             self.permission_bubble = None
 
     def reply_permission(self, allow):
-        if self.task_control and self.plan.get("code"):
+        if self.task_control and self.plan.get("code") and not self.pending_permission:
             answer = "授权" + self.plan["code"] if allow else "拒绝"
-            if self.task_control("task.permission", {"text": answer, "task_id": self.plan["task_id"]}):
+            result = self.task_control("task.permission", {"text": answer, "task_id": self.plan["task_id"]})
+            if isinstance(result, str) and result:
+                self.pending_permission = (result, self.plan["task_id"], self.plan["code"])
+            elif result:
                 self.plan.pop("code", None)
                 self._close_permission()
-                self.draw()
+            else:
+                self.chat.notice = "授权未送达，请检查连接。"
+            self.draw()
+
+    def _sync_subtitle(self):
+        turn = self.chat.active
+        if turn and turn.task and not self.native and not self.preview:
+            self.bubbles.update("task.plan", dict(self.plan, task_id=turn.task, status=self.task_phase()),
+                                time.monotonic())
 
     def receive(self, kind, value):
+        if kind in ("say", "say.preview") and isinstance(value, dict):
+            task = value.get("task_id")
+            if task is not None and (not self.chat.active or self.chat.active.task != str(task)):
+                return
+            value = value.get("text") or ""
+        if kind == "say.preview" and not self.chat.active:
+            return
         if kind == "pet.transcript":
             if self.native and self.live:
                 self.hud.transcript(*value)
             return
         if self.liquid and kind != "level":
             self.liquid.dirty = True
+        if kind == "target.dictionary":
+            if self.liquid:
+                self.liquid.send(dictionary=value)
+            return
+        if kind == "target.choices":
+            self.target_choices = value if value.get("choices") else {}
+            if self.target_choices:
+                def expire():
+                    if self.target_choices is value:
+                        self.receive("target.choices", {})
+                self.root.after(60000, expire)
+            return
+        if (kind == "connected" and not value) or (kind == "status" and value == "Offline"):
+            self.target_choices = {}
+        if kind == "input.receipt":
+            self.input_receipt(value)
+            return
         if kind == "task.shelf":
             previous = self.saved_tasks
             self.saved_tasks, self.queued_tasks = value["saved"], value["queue"]
@@ -1051,16 +1202,26 @@ class Companion:
             self.plan["status"] = ("连接已断开，请重连后检查任务" if kind == "status" else
                                    TASK_ERRORS.get(value, "执行异常，任务已停止"))
         if kind == "say.preview":
+            self.chat.receive(kind, value)
+            self._sync_subtitle()
+            if not self.liquid and self.tab == "对话":
+                self.draw()
             return
         if kind == "task.plan":
+            same_prompt = bool(value.get("code") and value.get("task_id") == self.plan.get("task_id")
+                               and value.get("code") == self.plan.get("code"))
             self.plan = dict(value)
-            self._close_permission()
-            if value.get("code") and self.task_control:
+            if value.get("status"):
+                self.chat.phase = value["status"]
+            if not same_prompt:
+                self._close_permission()
+            if value.get("code") and self.task_control and not same_prompt:
                 if __package__:
                     from .permission_bubble import PermissionBubble
                 else:
                     from permission_bubble import PermissionBubble
                 self.permission_bubble = PermissionBubble(self)
+            self._sync_subtitle()
             self.draw()
             return
         if kind == "task.updated" and value.get("state") == "active" and value.get("task_id") != self.plan.get("task_id"):
@@ -1147,7 +1308,7 @@ class Companion:
             self.set_live(False)
         previous = self.chat.active
         was_busy = bool(previous)
-        if kind == "status" and was_busy and value == "Paused":
+        if kind == "status" and was_busy and value in ("Paused", "Listening", "Idle"):
             return  # Microphone state is independent of a running text task.
         self.chat.receive(kind, value)
         if self.chat.active is not previous:
@@ -1171,6 +1332,8 @@ class Companion:
             self.pet.phase("error")
         if self.task_paused and self.chat.active:
             self.chat.phase = PHASES["task paused"]
+        if kind in ("task.updated", "action", "status", "say"):
+            self._sync_subtitle()
         if self.tab == "设置" and kind not in ("saved", "connected") and was_busy == bool(self.chat.active):
             return
         if not self.tab and (was_busy != bool(self.chat.active) or kind in ("say", "error")):

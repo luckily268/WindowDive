@@ -53,8 +53,17 @@ def build(uv: Path, models: Path, output: Path = ROOT / 'dist' / 'public') -> No
         ).decode().split("\0")
         tracked = sorted(set(tracked) | {
             "src/skydive_agent/actions/voice_interaction.py",
+            "src/skydive_agent/actions/voice_targets.py",
+            "src/skydive_agent/actions/app_windows.py",
+            "src/skydive_agent/api/voice_choices.py",
+            "src/skydive_agent/agent/research.py",
+            "src/skydive_agent/agent/recovery.py",
             "src/skydive_agent/actions/tab_target.py",
             "src/skydive_agent/agent/milestones.py",
+            "src/skydive_agent/agent/mcp_results.py",
+            "src/skydive_agent/agent/context_read.py",
+            "src/skydive_agent/api/receipts.py",
+            "src/skydive_agent/desktop_skills/context_text.py",
             "src/skydive_agent/agent/observation.py",
             "src/skydive_agent/agent/read_batch.py",
             "src/skydive_agent/agent/routing.py",

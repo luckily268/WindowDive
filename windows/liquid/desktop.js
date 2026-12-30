@@ -28,10 +28,12 @@
  }
  const notice = el('button'); notice.id='notice'
  const toolbar=el('div','task-shortcuts')
+ const receiptNote=el('small','receipt-note')
+ receiptNote.setAttribute('role','status')
  const quick=btn('补充当前任务',()=>amend(message,current.plan.task_id),'pill')
  quick.id='amend-current'
  toolbar.append(notice,quick)
- form.before(toolbar)
+ form.before(toolbar,receiptNote)
  const more = btn('',menu,'')
  more.title='历史与账户'; more.append(svg('list')); more.type='button'
  $('#mic').before(more)
@@ -51,14 +53,15 @@
    if(files.length)tray.append(el('small','','发送后交给当前模型分析 · 点击文件移除'))
    files.forEach((name,i)=>{
      const b=btn(name+' ×',()=>post('removeFile',i),'pill')
-     b.type='button';b.disabled=reading;tray.append(b)
+     b.type='button';b.disabled=reading||!!current?.sending;tray.append(b)
    })
  }
  const originalShow=show, originalChoose=choose, originalRefresh=refresh, originalOpen=openPage
  let current, first=true, lastTurn='', pending=null
  function updateButtons(){
    const busy=!!current?.busy
-   const blocked=reading||!!pending
+   const blocked=reading||!!pending||!!current?.sending
+   for(const button of tray.querySelectorAll('button'))button.disabled=blocked
    attach.disabled=blocked
    quick.hidden=!current?.plan.amendable||!!files.length||reading
    quick.disabled=blocked
@@ -69,13 +72,13 @@
    if(busy&&quick.hidden)message.placeholder='输入下一项任务…'
  }
  function amend(field,id){
-   if(pending)return
+   if(pending||current.sending)return
    const value=field.value
    if(!value.trim()){field.focus();return notify('先输入要补充的要求')}
    if(value.length>16000)return notify('请将要求缩短至 16000 字以内')
    pending={kind:'amended',field,value}
    updateButtons()
-   post('amend',value,{task:id})
+   post('amend',value,{task:id,extra:field!==message})
  }
  const activeTab=()=>all('section').findIndex(s=>!s.hidden)
  const setConfig=values=>post('save',values)
@@ -87,24 +90,24 @@
  all('nav button').forEach((b,i)=>b.onclick=()=>nav(i))
  $('#drag').onpointerdown=e=>{if(!e.target.closest('button')&&e.button===0)bridge.postMessage('drag')}
  function foldPanel(){
-   if(pending){pending.fold=true;return}
    post('fold',message.value)
  }
  $('#fold').onclick=foldPanel
  document.onkeydown=e=>{
    if(e.key!=='Escape'||pop.open||e.isComposing)return
-   if(current.busy)post('stop')
+   if(current.busy)stopTask()
    else if(activeTab()===2&&page>=0)rootSettings()
    else foldPanel()
  }
  $('#provider').onclick=()=>{nav(2);openPage(0)}
  $('#voice').onclick=$('#mic').onclick=()=>post('voice')
- $('#reset').onclick=()=>{if(current.busy)post('stop');else if(!pending){message.value='';fitMessage();post('reset')}}
+ function stopTask(){post('stop',null,{task:current.plan.task_id||''})}
+ $('#reset').onclick=()=>{if(current.busy)stopTask();else if(!pending&&!current.sending){message.value='';fitMessage();post('reset')}}
  const prompts=['框选翻译第一段','整理下载文件夹，先列出计划','总结当前网页的主要内容']
  all('#ideas button').forEach((b,i)=>b.onclick=()=>{message.value+=(message.value?' ':'')+prompts[i];fitMessage();message.focus()})
  $('form').onsubmit=e=>{
    e.preventDefault()
-   if(pending||reading||(!message.value.trim()&&!files.length))return
+   if(pending||current.sending||reading||(!message.value.trim()&&!files.length))return
    if(files.length&&current.busy)return notify('请等当前任务完成后再发送附件')
    if(files.length&&!message.value.trim())message.value='请分析附件'
    if(message.value.length>16000)return notify('请将要求缩短至 16000 字以内')
@@ -174,23 +177,95 @@
      b.append(el('span','',t.prompt.slice(0,65)),el('small','',t.stamp));add(b)
    }
  }
+ // Only the small timer node ticks. Plan updates must not reset the composer or its IME state.
+ const activity=el('div','activity'), stream=el('p','stream')
+ activity.id='activity'
+ activity.setAttribute('aria-label','当前任务')
+ log.before(activity)
+ let start=0, activityKey=''
+ function tickClock(){
+   if(!current?.busy||first)return
+   const s=Math.max(0,Math.floor((performance.now()-start)/1000))
+   const clock=[Math.floor(s/60),s%60].map(n=>String(n).padStart(2,'0')).join(':')
+   for(const timer of document.querySelectorAll('.task-clock'))timer.textContent=clock
+ }
+ setInterval(tickClock,1000)
+ function actions(p){
+   const id=p.task_id, line=el('div','task-actions')
+   if(p.canPause)line.append(btn(p.paused?'继续':'暂停',()=>post('pause',!p.paused,{task:id})))
+   if(p.canTakeover)line.append(btn('我来操作',()=>post('takeover',null,{task:id})))
+   line.append(btn('停止',()=>post('stop',null,{task:id||''}),'pill warn'))
+   return line
+ }
+ function restoreButton(job){
+   const label=job.id===current.confirm?'已核对，确认恢复':job.reason==='已交给你操作'?'交还 AI':'继续执行'
+   return btn(label,()=>post('resume',job.id),'pill primary')
+ }
+ function activityCard(v){
+   const p=v.plan, g=p.progress
+   const handoff=!v.busy&&v.saved.find(j=>j.reason==='已交给你操作')
+   const key=JSON.stringify([v.busy,p.task_id,v.phase,g,p.canPause,p.canTakeover,p.paused,p.pending,handoff,v.confirm])
+   if(activityKey===key)return
+   activityKey=key
+   activity.replaceChildren()
+   activity.hidden=!v.busy&&!handoff
+   if(activity.hidden)return
+   activity.classList.toggle('consent',p.pending)
+   const head=btn('',()=>nav(1),'task-head')
+   const phase=el('span','',handoff?'已交给你操作':v.phase||'正在处理…')
+   phase.setAttribute('role','status')
+   head.append(phase,el('small',handoff?'':'task-clock'),svg('right'))
+   activity.append(head)
+   if(handoff){
+     activity.append(el('small','current-step',handoff.goal))
+     activity.append(handoff.inflight?btn('核对上次操作',()=>nav(1)):restoreButton(handoff))
+   }else{
+     if(g.total){
+       if(g.step)activity.append(el('small','current-step',g.step))
+       const bar=el('progress');bar.max=g.total;bar.value=g.done.length
+       bar.setAttribute('aria-label','已完成步骤')
+       activity.append(bar)
+     }
+     activity.append(actions(p))
+   }
+ }
  function conversation(){
    const v=current
-   const key=JSON.stringify([v.turns,v.notice,v.phase])
+   activityCard(v)
+   receiptNote.textContent=v.receiptNote||''
+   const key=JSON.stringify([v.turns,v.notice,v.candidates,v.busy])
+   const stick=log.hidden || log.scrollHeight-log.scrollTop-log.clientHeight < 50
+   const changed=key!==lastTurn||stream.textContent!==v.stream
    if(key!==lastTurn){
      lastTurn=key
-     const stick=log.hidden || log.scrollHeight-log.scrollTop-log.clientHeight < 50
      log.replaceChildren()
      for(const t of v.turns){
        log.append(el('p','me',t.prompt))
        if(t.actions.length)log.append(el('small','',t.actions.join(' → ')))
-       if(!t.result&&!t.replies.length)log.append(el('p','mint',v.phase||'正在处理…'))
-       for(const line of t.replies)log.append(el('p','',line))
-       if(t.detail)log.append(el('p','',t.detail))
+       const picking=t===v.turns.at(-1)&&t.result==='选择文件'&&v.candidates?.choices?.length
+       for(const line of t.replies)log.append(el('p','',picking?line.split('\n')[0]:line))
+       if(t.result&&!picking)log.append(el('small',t.result==='已完成'?'mint':'result',t.result))
+       if(t.detail&&t.detail!==t.replies.at(-1)&&t.detail!=='操作已完成。')log.append(el('p','',t.detail))
      }
      if(v.notice)log.append(el('p','mint',v.notice))
+     if(!v.busy && v.candidates?.choices?.length){
+       const choices=el('div','target-choices')
+       const pick=index=>post('pickTarget',index,{token:v.candidates.token})
+       v.candidates.choices.forEach((label,i)=>{
+         const item=btn('',()=>pick(i+1),'target-choice')
+         item.append(el('b','',String(i+1)),el('span','',label))
+         choices.append(item)
+       })
+       choices.append(btn('取消选择',()=>pick(0),'pill'))
+       log.append(choices)
+     }
      $('#intro').hidden=!!log.childElementCount
      log.hidden=!$('#intro').hidden
+   }
+   if(changed){
+     stream.textContent=v.stream
+     if(v.stream)log.append(stream)
+     else stream.remove()
      if(stick)requestAnimationFrame(()=>log.scrollTop=log.scrollHeight)
    }
    listening=v.hearing
@@ -203,8 +278,8 @@
    $('#reset').classList.toggle('running',v.busy)
    $('#reset').title=v.busy?'停止任务':'清空当前视图，保留历史'
    updateButtons()
-   const total=v.plan.steps?.length||0
-   const progress=total?'进度 '+(v.plan.milestones?.done?.length??v.plan.completed??0)+'/'+total:'查看任务进度'
+   const total=v.plan.progress.total
+   const progress=total?'进度 '+v.plan.progress.done.length+'/'+total:'查看任务进度'
    const queue=v.queued.length?'排队 '+v.queued.length:''
    const badge=v.plan.pending?'任务等待授权':v.busy?[progress,queue].filter(Boolean).join(' · '):
      [queue,v.saved.length?v.saved.length+' 项待恢复':''].filter(Boolean).join(' · ')
@@ -218,7 +293,7 @@
  render=()=>{
    if(!current)return
    const v=current, p=v.plan, id=p.task_id
-   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.confirm,p.status||v.phase,p.goal||v.turns.at(-1)?.prompt])
+   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.confirm,v.phase,v.receiptNote,p.goal||v.turns.at(-1)?.prompt])
    if(taskKey===key)return
    taskKey=key
    const y=task.scrollTop
@@ -229,9 +304,13 @@
    const summary=el('div')
    task.prepend(summary)
    if(v.shelf)summary.append(el('p','mint',v.shelf))
+   if(v.receiptNote)summary.append(el('small','receipt-note',v.receiptNote))
    if(v.busy||p.goal){
-     const list=p.steps||[],graph=p.milestones,done=graph?.done?.length??p.completed??0
-     summary.append(row(p.status||v.phase,el('small','mint',list.length?done+' / '+list.length:'')))
+     const list=p.steps||[],graph=p.progress,done=graph.done.length
+     const header=row(v.phase,el('small','mint',list.length?done+' / '+list.length:''))
+     if(v.busy)header.append(el('small','task-clock'))
+     summary.append(header)
+     if(v.busy)summary.append(actions(p))
      summary.append(el('h2','',p.goal||v.turns.at(-1)?.prompt||'当前任务'))
      if(p.acceptance)summary.append(el('p','mint','验收要求 · '+p.acceptance))
      if(p.receipt)summary.append(el('p','mint','文件核验通过 · '+p.receipt))
@@ -239,14 +318,15 @@
      if(p.screenshots)summary.append(el('small','','已登记网页截图 '+p.screenshots+' 张'))
      if(v.busy&&p.pending){
        const answer=allow=>post('permission',allow,{task:id,generation:v.generation})
-       summary.append(el('p','',p.permission||'操作需要确认'),el('small','mint',p.voice||'请确认本次操作'),row(btn('拒绝',()=>answer(false)),btn('仅允许本次',()=>answer(true),'pill primary')))
+       summary.append(el('p','',p.permission||'操作需要确认'),el('small','mint',p.answering?'正在等待确认…':p.voice||'请确认本次操作'))
+       if(!p.answering)summary.append(row(btn('拒绝',()=>answer(false)),btn('仅允许本次',()=>answer(true),'pill primary')))
      }
      if(list.length){
        const bar=el('progress');bar.max=list.length;bar.value=done
        const ol=el('ol');ol.id='steps'
        list.forEach((s,i)=>{
-         const complete=graph?graph.done.includes(graph.ids[i]):i<done
-         const ready=graph?graph.ready.includes(graph.ids[i]):i===done
+         const complete=graph.done.includes(i)
+         const ready=v.busy&&graph.ready.includes(i)
          const li=el('li',ready?'mint':'')
          li.append(complete?svg('check'):ready?svg('star'):String(i+1),s)
          ol.append(li)
@@ -260,7 +340,7 @@
          extra.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&!e.repeat)amend(extra,id)}
          task.append(row(extra,btn('补充要求',()=>amend(extra,id))))
        }
-       if(list.length)task.append(btn('暂存任务',()=>post('pause',null,{task:id})))
+       if(list.length)task.append(btn('暂存任务',()=>post('checkpoint',null,{task:id})))
      }
    }
    for(const [title,rows] of [['排队中',v.queued],['待恢复',v.saved]]){
@@ -276,7 +356,7 @@
        }
        if(job.inflight)task.append(el('p','mint','请先核对上次操作 · '+job.inflight))
        const controls=row(btn('移除',()=>confirmAction('移除任务',job.goal,()=>post('discard',job.id))))
-       if(rows===v.saved&&!v.busy)controls.append(btn(job.id===v.confirm?'已核对，确认恢复':'继续执行',()=>post('resume',job.id),'pill primary'))
+       if(rows===v.saved&&!v.busy)controls.append(restoreButton(job))
        task.append(controls)
      }
    }
@@ -365,6 +445,50 @@
      voiceprint('back')
    }
  })
+ function dictionary(data){
+   if(data.message)notify(data.message)
+   if(!data.items||activeTab()!==2||page!==2)return
+   const add=popup('个人词典')
+   const submit=value=>post('dictionary',value)
+   const entries=Object.entries(data.items)
+   const hint=data.persistent?'仅保存在这台电脑上':'记忆已关闭，别名仅在本次连接有效'
+   add(el('small','mint',hint))
+   const edit=(name='',target='')=>{
+     const append=popup(name?'修改别名':'添加别名')
+     const field=(title,value,max)=>{
+       const node=el('input')
+       node.value=value
+       node.maxLength=max
+       node.placeholder=title
+       node.setAttribute('aria-label',title)
+       node.autocomplete='off'
+       append(node)
+       return node
+     }
+     const alias=field('简称，例如小绿',name,32)
+     alias.readOnly=!!name
+     const value=field('应用名或文档完整路径',target,512)
+     append(el('small','','可以填微信、飞书等内置应用，或桌面、文档、下载目录中的普通文档。'))
+     append(btn('保存',()=>{
+       if(!alias.value.trim()||!value.value.trim())return notify('请填写简称和目标')
+       submit({op:'set',alias:alias.value.trim(),target:value.value.trim()})
+     },'row primary'))
+     if(name)append(btn('删除这个别名',()=>confirmAction('移除“'+name+'”','保留原文件和应用。',()=>{
+       submit({op:'remove',alias:name})
+     }),'row warn'))
+     ;(name?value:alias).focus()
+   }
+   add(btn('＋ 添加别名',()=>edit(),'row primary'))
+   if(!entries.length)add(el('p','','也可以先打开文件，再说“以后叫它周报”。'))
+   for(const [name,target] of entries){
+     const item=btn('',()=>edit(name,target),'row alias-item')
+     const label=el('span','',name)
+     label.append(el('small','',target))
+     item.append(label,svg('right'))
+     add(item)
+   }
+   pop.lastChild.textContent='返回'
+ }
  screens[2]=()=>{
    const d={...state}
    segment('语音识别',['本地识别','远程接口'],d,'asr',update)
@@ -380,6 +504,7 @@
    }
    segment('控制目标',['Windows','安卓 ADB'],d,'target')
    toggle('虚拟光标',d,'cursor')
+   if(!current.preview)detail.append(btn('个人词典 · 应用和文件简称',()=>post('dictionary',{op:'list'}),'row'))
    saveButton(()=>{
      const data={asr_mode:d.asr?'http':'local',asr_api_key:key.value,wake_word:+d.wake+'',device_target:d.target?'android':'windows',virtual_cursor:+d.cursor+''}
      key.value='';return data
@@ -472,6 +597,9 @@
    const options=['default','smart','always'], selection={mode:Math.max(0,options.indexOf(current.review))}
    segment('自动模式 · 结果核验',['跟随配置','按需','严格'],selection,'mode',()=>post('review',options[selection.mode]))
    detail.append(el('p','','按需核验会把低风险操作留到空闲时确认。严格核验会在前台等待结果。下个任务生效。'))
+   const help={on:current.onlineHelp}
+   toggle('遇到困难时查阅官方帮助',help,'on',()=>post('onlineHelp',help.on))
+   detail.append(el('p','','优先使用本地指南。开启后可用预设的软件名和功能词查询官方支持网站，不提交你的文件名和对话。'))
  }
  screens[7]=()=>{
    toggle('完成提示音',state,'sound',()=>setConfig({sound:state.sound}))
@@ -491,7 +619,15 @@
  function update(v,route){
    const old=current
    current=v
-   if(old?.plan.task_id!==v.plan.task_id||!v.busy)extra.value=''
+   if(first||old?.plan.task_id!==v.plan.task_id||!old?.busy)start=performance.now()-v.elapsed*1000
+   if(old?.plan.task_id!==v.plan.task_id||!v.busy){
+     if(extra.value&&pending?.field===extra&&!message.value){
+       message.value=extra.value
+       pending.field=message
+       fitMessage()
+     }
+     extra.value=''
+   }
    if(v.shelf&&v.shelf!==old?.shelf&&v.busy)notify(v.shelf)
    const c=v.config
    Object.assign(state,{asr:+(c.asr_mode==='http'),wake:c.wake_word==='1',target:+(c.device_target==='android'),cursor:c.virtual_cursor==='1',
@@ -524,6 +660,7 @@
      bridge.postMessage('painted')
      if(activeTab()===0)message.focus()
    }
+   tickClock()
  }
  bridge.addEventListener('message',({data})=>{
    if(data.fold)return foldPanel()
@@ -534,7 +671,6 @@
      files=[]
      reading=false
      showFiles()
-     pending=null
      first=true
      return
    }
@@ -546,14 +682,14 @@
    }
    if(data.state)update(data.state,data.route)
    if(data.history)history(data.history)
+   if(data.dictionary)dictionary(data.dictionary)
    if(data.message)notify(data.message)
    if(pending&&typeof data[pending.kind]==='boolean'){
-     const {field,value,kind,fold}=pending
+     const {field,value,kind}=pending
      pending=null
      if(data[kind]&&field.value===value)field.value=''
      updateButtons()
      fitMessage()
-     if(fold)foldPanel()
    }
    if(data.route&&activeTab()===0)fitMessage()
  })

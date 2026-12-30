@@ -38,13 +38,14 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.local_windows import LocalWindowsCommand, defer_windows_partial
+from ..actions.local_windows import LocalWindowsCommand, check_dispatch, defer_windows_partial
 from ..actions.voice_interaction import preparation_commands, voice_control
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+from .receipts import ReceiptBook, TRACKED, valid_id
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -572,10 +573,11 @@ class _SkydiveWireExecutor:
 
 
 from ..agent.tasks import TaskControl, TaskShelf
+from .voice_choices import VoiceChoices
 from ..timing import TaskTiming, current_report, measure
 
 
-class SkydiveAppSession(TaskControl):
+class SkydiveAppSession(TaskControl, VoiceChoices):
     """One connected `Skydive-Agent.app` WebSocket session backed by `SkyDiveRuntime`."""
 
     REVIEW_DELAY = 1.5
@@ -583,6 +585,10 @@ class SkydiveAppSession(TaskControl):
     def __init__(self, ws: WebSocket, base_runtime: SkyDiveRuntime) -> None:
         self.ws = ws
         self.base_runtime = base_runtime
+        if not hasattr(base_runtime, "_desktop_receipts"):
+            base_runtime._desktop_receipts = ReceiptBook()
+        self.receipts = base_runtime._desktop_receipts
+        self.receipts_enabled = False
         self.session_id = "s_" + uuid.uuid4().hex[:16]
         self._t0 = time.monotonic()
         self._send_lock = asyncio.Lock()
@@ -633,6 +639,9 @@ class SkydiveAppSession(TaskControl):
         self.client_capabilities: set[str] = set()
         self.reasoning_mode = None
         self.review_mode = "default"
+        self._voice_targets = None
+        self._choice_token = ""
+        self._speech_choice = None
         self.saved_tasks = []
         self.ending = False
         self.pump = None
@@ -884,6 +893,8 @@ class SkydiveAppSession(TaskControl):
             self._fresh_frame_futures.pop(req_id, None)
 
     async def emit(self, kind: str, **data: Any) -> None:
+        if self.receipts_enabled and kind in ("say", "say.preview") and self._active_task_id:
+            data.setdefault("task_id", self._active_task_id)
         if kind == "ink.draw":
             is_draw = data.get("shape") != "clear"
             self._has_emitted_ink = is_draw
@@ -902,6 +913,8 @@ class SkydiveAppSession(TaskControl):
             allow_nan=False,
         )
         async with self._send_lock:
+            if kind == "computer.commands":
+                check_dispatch()
             await self.ws.send_text(payload)
 
     async def set_label(self, label: str, detail: str | None = None) -> None:
@@ -920,6 +933,10 @@ class SkydiveAppSession(TaskControl):
         try:
             await self.emit("computer.commands", cmds=[item], frame_seq=item.get("frame_seq"))
             return await asyncio.wait_for(fut, timeout=timeout)
+        except RuntimeError as exc:
+            if str(exc) != "dispatch_target_changed":
+                raise
+            return {"ok": False, "error": str(exc)}
         except TimeoutError:
             return None
         finally:
@@ -1069,7 +1086,9 @@ class SkydiveAppSession(TaskControl):
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
             elif ev.type == "model.wait" and self._active_task_id:
-                await self.set_label("Working", detail=f"等待模型回复 · {ev.data['seconds']} 秒")
+                phase = ev.data.get("phase")
+                label = f"正在{phase} · 已等待" if phase else "等待模型回复 ·"
+                await self.set_label("Working", detail=f"{label} {ev.data['seconds']} 秒")
             elif ev.type == "queue.changed":
                 await self.publish_tasks(ev.data["note"])
             elif ev.type == "assistant.reply" and ev.data.get("source") == "clarification":
@@ -1160,9 +1179,9 @@ class SkydiveAppSession(TaskControl):
                     if stop_reason in ("superseded_by_new_input", "superseded_by_partial_speech", "superseded_by_instant_partial")
                     else "cancelled"
                 )
-                if stop_reason == "checkpoint":
+                if stop_reason in ("takeover", "checkpoint"):
                     stop_outcome = "paused"
-                    stop_reason = "已手动保存，任务页可继续执行"
+                    stop_reason = "已交给你操作" if stop_reason == "takeover" else "已手动保存，任务页可继续执行"
                 await self.terminal(stop_outcome, stop_reason)
                 await self._close_active_tasks("stopped", outcome=stop_outcome, reason=stop_reason)
                 if stop_reason not in ("superseded_by_new_input", "superseded_by_partial_speech"):
@@ -1177,6 +1196,7 @@ class SkydiveAppSession(TaskControl):
                                         "rate_limit": "模型限流", "context_length": "上下文超限",
                                         "model_balance": "模型账户余额不足", "model_auth": "模型认证失败",
                                         "model_config": "请检查模型设置", "model_forbidden": "模型访问被拒绝",
+                                        "model_stream": "模型输出中断，继续前请核对已完成操作",
                                         "model_unavailable": "模型服务暂时不可用"}.get(stage, "执行异常，请核对现场"))
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
                     await self.set_label("Listening" if self.live_on else "Idle")
@@ -1196,6 +1216,10 @@ class SkydiveAppSession(TaskControl):
         if not self._skills_allowed():
             return None
         from ..windows_skills import match, match_screen_task
+        if self.reasoning_mode == "auto":
+            from ..agent.context_read import match as context_read
+            if read := context_read(text):
+                return True if partial else read
         if self.runtime.cfg.agent.windows_local_commands:
             from ..native_capture import match_capture
             if request := match_capture(text):
@@ -1217,16 +1241,16 @@ class SkydiveAppSession(TaskControl):
                 elif queued:
                     shelf.queue.appendleft(queued)
                 else:
-                    await self.enqueue(text)
+                    return await self.enqueue(text)
                 return
             if restored and (not shelf or not any(j["id"] == restored["id"] for j in shelf.available())):
                 return
             if (restored or queued) and not self._skills_allowed():
                 return
-            await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored, queued=queued,
-                                 started=started)
+            return await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored,
+                                        queued=queued, started=started)
 
-    async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None, started=None):
+    async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None, started=None, selection=None):
         goal = text.strip()
         if not goal:
             return
@@ -1238,23 +1262,45 @@ class SkydiveAppSession(TaskControl):
         if source == "voice" and self._pending_asr_elapsed_ms is not None:
             trace.phase("asr", self._pending_asr_elapsed_ms / 1000)
         routing = time.perf_counter()
-        local = self.runtime.local_command(goal, source)
-        skill = self._match_skill(goal) if source in ("text", "voice") and not local else None
+        match_note = ""
+        opened_document = False
+        private_document = None
+        if (source in ("voice", "text") and not restored and not queued and self._names_allowed()
+                and self.runtime.is_idle and not self._active_task_id):
+            resolved = await self._resolve_target(goal, source, selection)
+            if resolved is None:
+                return False
+            if resolved.confidential:
+                private_document = resolved
+                goal = resolved.text
+            elif resolved.kind in ("reply", "choose", "open"):
+                return await self._answer_target(goal, resolved)
+            elif resolved.kind in ("rewrite", "prepare"):
+                opened_document = resolved.kind == "prepare"
+                goal, match_note = resolved.text, resolved.message
+        elif selection:
+            return False
+        elif self._choice_token:
+            await self._clear_choices()
+        local = self.runtime.local_command(goal, source) if not private_document else None
+        skill = self._match_skill(goal) if source in ("text", "voice") and not local and not private_document else None
         tool_requested = isinstance(skill, tuple)
         from ..agent.planner import Plan, complex_request, control_request
         from ..agent.policy import TaskPolicy
-        from ..agent.read_batch import multiple_workbooks, supports_batch
+        from ..agent.read_batch import count_excerpts, multiple_workbooks, supports_batch, supports_count
         eligible = source in ("text", "voice") and self._skills_allowed()
         from ..skill_install import Package, requested
         setup = requested(goal) if eligible and "task_plan_v1" in self.client_capabilities else None
         batch = (eligible and self.reasoning_mode == "auto" and "task_plan_v1" in self.client_capabilities
-                 and multiple_workbooks(goal) and isinstance(skill, tuple) and supports_batch(skill[0]))
+                 and isinstance(skill, tuple) and ((multiple_workbooks(goal) and supports_batch(skill[0]))
+                 or (len(count_excerpts(goal)) >= 2 and supports_count(skill[0]))))
         if batch or (isinstance(skill, tuple) and skill[0].manifest.tool in ("managed_dispatch", "playwright")):
             skill = None
             goal = "调用技能 " + goal
         from ..native_capture import CaptureRequest
-        complex_task = (batch or complex_request(goal)) if not skill else (
-            not isinstance(skill, CaptureRequest) and bool(re.search(r"然后|接着|再把|并将|再用", goal)))
+        from ..agent.context_read import ContextRead
+        complex_task = (opened_document or batch or complex_request(goal)) if not skill else (
+            not isinstance(skill, (CaptureRequest, ContextRead)) and bool(re.search(r"然后|接着|再把|并将|再用", goal)))
         if eligible and not (local or skill or complex_task) and control_request(goal):
             from ..windows_skills import bundled
             reader = self._match_skill("查看控件")
@@ -1287,7 +1333,7 @@ class SkydiveAppSession(TaskControl):
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            not local and not isinstance(skill, CaptureRequest)
+            not local and not isinstance(skill, (CaptureRequest, ContextRead))
             and self.runtime._state == "early_acting"
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
@@ -1328,7 +1374,7 @@ class SkydiveAppSession(TaskControl):
                 pass
         if not local and self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
-            return
+            return True
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
@@ -1336,12 +1382,21 @@ class SkydiveAppSession(TaskControl):
         if shelf := (self.runtime.shelf if eligible else None):
             if restored or queued:
                 shelf.claim(restored or queued)
-            elif not local and not skill:
+            elif not local and not skill and not private_document:
                 shelf.make(goal, self.reasoning_mode)
         with trace.bind(), measure("setup"):
             await self.runtime.begin_policy(policy, goal)
         self.runtime.desktop_consent = eligible and "desktop_consent_v1" in self.client_capabilities
         self.runtime.plan = Plan(goal, tool_requested=tool_requested) if planned else None
+        if private_document:
+            self.runtime.plan = Plan(goal)
+            self.runtime.plan.direct = private_document.kind == "open"
+            self.runtime.plan.private_document = True
+        if opened_document:
+            observation = "已向 Windows 请求打开选定文件，先核对目标窗口和文件名。若仍在加载请等待，勿再次打开或改用同名文件。"
+            if self.runtime.plan:
+                self.runtime.plan.recovery.append(observation)
+            self.runtime.memory.append_assistant(observation, tag="voice_prepare_result")
         if shelf and restored and planned:
             self.runtime.plan.restore(restored)
             self.runtime.plan.recovery.append("从检查点恢复，先核验当前窗口与已有结果，不重复已完成操作")
@@ -1359,18 +1414,27 @@ class SkydiveAppSession(TaskControl):
                     or (skill[0].folder == bundled() / "hands" and skill[1] != "停止")):
                 self.runtime.plan = Plan(goal)
                 self.runtime.plan.direct = True
-        rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        rec = {"task_id": tid, "title": text.strip() if match_note and not selection else goal,
+               "state": "active", "notes": []}
         if policy:
             rec["reasoning_mode"] = policy.key
-        if skill is not None:
+        if skill is not None or (private_document and private_document.kind == "open"):
             rec["skill"] = True
+        if self.receipts_enabled:
+            desktop_job = eligible and not local and not rec.get("skill") and not (policy and policy.text_only)
+            rec["can_takeover"] = bool(shelf and shelf.current and desktop_job)
+            rec["can_pause"] = bool(desktop_job)
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
+        if match_note:
+            await self.emit("say", task_id=tid, text=match_note)
         if shelf:
             await self.publish_tasks()
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False, skill=skill,
+        private = {"private_open": (private_document, self._private_open(private_document))} if private_document else {}
+        await self.runtime.submit_text(goal, source=source, wait=False, skill=skill, **private,
                                        prepared_voice=prepared_voice, timing=trace)
+        return True
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1442,6 +1506,9 @@ class SkydiveAppSession(TaskControl):
                 pass
         control = voice_control(transcript)
         if control == "cancel":
+            if self._choice_token:
+                await self._clear_choices()
+                await self.emit("say", text="已取消文件选择。")
             await self.runtime.stop_current(reason="user_stop")
             return
         if control == "pause":
@@ -1510,6 +1577,8 @@ class SkydiveAppSession(TaskControl):
                     self.runtime.warm_model()
                 # Only final ASR binds the utterance's pointer to a fresh frame.
                 if self._point_sampled or pointing:
+                    return
+                if self._choice_token:
                     return
 
                 if self.runtime.shelf and (self.runtime._state == "running" or
@@ -1592,7 +1661,8 @@ class SkydiveAppSession(TaskControl):
         self.wake_standby = False
         self._discard_pending_speech()
 
-    def _discard_pending_speech(self) -> None:
+    def _discard_pending_speech(self, *, keep=None) -> None:
+        self._speech_choice = None
         self._interrupt_review(discard=True)
         self._speech_between_tasks = False
         self._speech_cancel_gen += 1
@@ -1603,7 +1673,8 @@ class SkydiveAppSession(TaskControl):
             self._voice_prepare_task = None
         self.runtime.begin_voice_utterance()
         for task in self._asr_tasks | self._early_dispatch_tasks:
-            task.cancel()
+            if task is not keep:
+                task.cancel()
         self._ptt_audio.clear()
         self.runtime.vad.reset()
         self.runtime.set_soft_pause(False)
@@ -1653,6 +1724,8 @@ class SkydiveAppSession(TaskControl):
         self._asr_in_flight += 1
         standby = self.wake_standby
         cancel_gen = self._speech_cancel_gen
+        choice_token = self._choice_token if self._speech_choice is None else self._speech_choice
+        self._speech_choice = None
         prepared_voice = self.runtime._voice_prepared if self._windows_duplex() else None
         prep = self._voice_prepare_task
         self._voice_prepare_task = None
@@ -1672,6 +1745,8 @@ class SkydiveAppSession(TaskControl):
                     return
                 print(f"[ASR] {elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
+                    if choice_token and await self._voice_choice(transcript, choice_token):
+                        return
                     self._pending_asr_elapsed_ms = float(elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
@@ -1711,7 +1786,7 @@ class SkydiveAppSession(TaskControl):
         async def _run() -> None:
             nonlocal preview
             try:
-                if (not standby and self.live_on and self._asr_in_flight == 1 and not prep
+                if (not standby and not choice_token and self.live_on and self._asr_in_flight == 1 and not prep
                         and not prepared_voice and self.runtime.is_idle and self._windows_duplex()
                         and self.runtime.cfg.agent.early_action_on_partial and self._skills_allowed()
                         and self._local_windows_capture()):
@@ -1792,6 +1867,7 @@ class SkydiveAppSession(TaskControl):
                         print(f"[AUDIO] Live mic stream active (rms={db:.1f} dBFS)", flush=True)
                 for ev in self.runtime.vad.feed(pcm16k):
                     if ev.kind == "speech_start":
+                        self._speech_choice = self._choice_token
                         self._utterance_gen += 1
                         self._interrupt_review()
                         self._speech_between_tasks = self.runtime.finishing or self.runtime.is_idle
@@ -1827,6 +1903,7 @@ class SkydiveAppSession(TaskControl):
                         self._spawn_asr_job(ev.pcm)
             else:
                 if not self._ptt_audio:
+                    self._speech_choice = self._choice_token
                     self._interrupt_review()
                     self._speech_between_tasks = self.runtime.finishing or self.runtime.is_idle
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
@@ -1838,11 +1915,32 @@ class SkydiveAppSession(TaskControl):
         except json.JSONDecodeError:
             await self.emit("error", code="protocol", message="invalid JSON")
             return
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            return
         etype = event.get("type")
         d = event.get("data")
         if not isinstance(d, dict):
             return
+        key = d.get("request_id")
+        if self.receipts_enabled and (etype == "input.status" or (etype in TRACKED and key is not None)):
+            if not valid_id(key):
+                await self.emit("error", code="protocol", message="invalid request id")
+                return
+            if etype != "input.status" and self.receipts.reserve(key):
+                # On interruption leave an unknown disposition. No automatic
+                # retries, in particular for permission and amendment messages.
+                accepted = await self._handle_event(etype, d)
+                self.receipts.record(key, accepted, self._active_task_id)
+            await self.emit("input.receipt", **self.receipts.lookup(key))
+            return
+        await self._handle_event(etype, d)
 
+    async def _handle_event(self, etype, d):
+
+        if etype == "target.pick":
+            return await self._pick_candidate(d)
+        if etype == "target.dictionary":
+            return await self._dictionary(d)
         if etype in ("session.create", "task.mode"):
             from ..agent.policy import MODES as profiles
             mode = d.get("reasoning_mode")
@@ -1851,6 +1949,8 @@ class SkydiveAppSession(TaskControl):
             if isinstance(mode, str) and (mode in profiles or mode == "auto"):
                 self.reasoning_mode = mode
             if etype == "task.mode":
+                if "online_help" in d and self._skills_allowed():
+                    self.runtime.online_help = d["online_help"] is True
                 return
         if etype == "session.create":
             modes = d.get("modes") or []
@@ -1871,6 +1971,7 @@ class SkydiveAppSession(TaskControl):
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.runtime.online_help = d.get("online_help") is True and self._skills_allowed()
             self.runtime.defer_review = (self._defer_review if "idle_review_v1" in self.client_capabilities
                                          and self._skills_allowed() and hasattr(self.runtime.llm, "verify_outcome")
                                          else None)
@@ -1879,9 +1980,13 @@ class SkydiveAppSession(TaskControl):
                 if not self.live_on:
                     self.status_label = "Paused"
 
+            self.receipts_enabled = ("input_receipts_v1" in self.client_capabilities
+                                     and getattr(self.ws.client, "host", "") in ("127.0.0.1", "::1")
+                                     and not self.ws.headers.get("origin"))
             await self.emit(
                 "session.created",
                 session=self.session_id,
+                input_receipts=self.receipts_enabled,
                 brain="skydive-agent/0.1",
                 local_capture=self._local_windows_capture() and not self._realtime_active(),
                 provider=f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
@@ -1904,12 +2009,14 @@ class SkydiveAppSession(TaskControl):
                 await self.set_label("Paused" if paused else "Working", detail="Task paused" if paused else "Working")
             return
 
-        if etype in ("task.resume", "task.discard", "task.queue", "task.checkpoint"):
+        if etype in ("task.resume", "task.discard", "task.queue", "task.checkpoint", "task.takeover"):
             shelf = self.runtime.shelf
             if not shelf or not self._skills_allowed():
                 return
             ident = d.get("id")
-            if etype == "task.checkpoint":
+            if etype == "task.takeover":
+                await self.takeover(d.get("task_id"))
+            elif etype == "task.checkpoint":
                 if shelf.current and self._active_task_id == d.get("task_id"):
                     await self.runtime.stop_current(reason="checkpoint")
             elif etype == "task.resume":
@@ -1961,6 +2068,8 @@ class SkydiveAppSession(TaskControl):
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
+                    await self._clear_choices()
+                    self.runtime.online_help = False
                     self._interrupt_review(discard=True)
                     await self.runtime.stop_current(reason="drive_consent_revoked")
                     self.mode = "dry-run"
@@ -1973,13 +2082,13 @@ class SkydiveAppSession(TaskControl):
                     and d.get("task_id") == self._active_task_id):
                 text = str(d.get("text", "")).strip()
                 if etype == "task.permission":
-                    plan.respond(text)
-                elif text and not plan.direct:
-                    await self.runtime.revise_voice_task(text)
+                    return plan.respond(text)
+                elif text and len(text) <= 16000 and not plan.direct:
+                    return await self.runtime.revise_voice_task(text)
             return
 
         if etype == "input.attachments":
-            from ..attachments import messages
+            from ..attachments import messages, independent_files
             question = str(d.get("text") or "").strip() or "请分析附件"
             async with self.dispatch_lock:
                 if (self.ending or not self.runtime.is_idle or self._active_task_id
@@ -1988,6 +2097,8 @@ class SkydiveAppSession(TaskControl):
                     return
                 try:
                     content = messages(question, d.get("files"))
+                    if self._skills_allowed() and self.reasoning_mode == "auto":
+                        content = independent_files(question, d["files"]) or content
                 except ValueError as exc:
                     await self.emit("say", text=str(exc))
                     return
@@ -1998,13 +2109,20 @@ class SkydiveAppSession(TaskControl):
                 self._tasks[tid] = rec
                 await self.emit("task.updated", **rec)
                 await self.runtime.submit_text(title, source="attachment", wait=False, attachments=content)
-            return
+            return True
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
-            if text and not await self.task_command(text):
-                await self._start_task(text, source="text")
-            return
+            if not text or (self.receipts_enabled and len(text) > 16000):
+                return False
+            if (self.receipts_enabled and self.runtime.shelf and not self.runtime.is_idle
+                    and len(self.runtime.shelf.queue) >= 32
+                    and text.startswith(("排队", "加入队列", "插队"))):
+                await self.publish_tasks("队列已满，请先完成或移除任务")
+                return False
+            if await self.task_command(text):
+                return True
+            return await self._start_task(text, source="text")
 
         if etype == "input.audio.end":
             if not self._ptt_audio:
@@ -2068,6 +2186,7 @@ class SkydiveAppSession(TaskControl):
             return
 
         if etype == "computer.input.nack":
+            await self._clear_choices()
             self._discard_pending_speech()
             scope = str(d.get("scope", "user"))
             self._watch_paused_by_escape = True
@@ -2313,6 +2432,8 @@ class SkydiveAppSession(TaskControl):
             pass
         finally:
             self.ending = True
+            if timer := getattr(self, "_choice_timer", None):
+                timer.cancel()
             self._interrupt_review(discard=True)
             if self._review_worker:
                 self._review_worker.cancel()

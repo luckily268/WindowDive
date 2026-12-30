@@ -146,6 +146,7 @@ def test_voice_partial_then_final_and_consent(tmp_path):
 
 
 def test_windows_shell_dispatch_without_post_action_wait(monkeypatch):
+    monkeypatch.setattr(windows_executor.app_windows, "reuse", AsyncMock(return_value=False))
     monkeypatch.setattr(windows_executor, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(windows_executor.shutil, "which", lambda name: name)
     shell = Mock()
@@ -162,6 +163,7 @@ def test_windows_shell_dispatch_without_post_action_wait(monkeypatch):
 
 
 def test_local_shortcut_uses_exact_localized_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(windows_executor.app_windows, "reuse", AsyncMock(return_value=False))
     monkeypatch.setattr(windows_executor, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(windows_executor.shutil, "which", lambda name: None)
     for var in ("APPDATA", "PROGRAMDATA", "USERPROFILE"):

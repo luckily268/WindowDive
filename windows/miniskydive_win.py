@@ -44,6 +44,7 @@ from skydive_agent.actions.windows_executor import (
     relaunch_windows_as_admin,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.api.receipts import PendingInputs
 from skydive_agent.audio.voiceprint import Profile, VoiceGate
 from skydive_agent.types import ScreenFrame
 from skydive_agent import __version__
@@ -411,6 +412,7 @@ class MiniSkydiveWindowsClient:
         self._want_standby = False
         self.continuous_screen = False
         self.task_active = False
+        self.submissions = PendingInputs()
         self.status_label = "Connecting"
         self.executor = WindowsExecutor(coord_space="pixel")
 
@@ -436,7 +438,7 @@ class MiniSkydiveWindowsClient:
                 save_menu=_save_win_settings,
                 save_keyboard=lambda key: _save_win_settings({"keyboard": key}),
                 save_appearance=lambda key: _save_win_settings({"appearance": key}),
-                task_control=lambda kind, data: self._post_net("json", {"type": kind, "data": data}),
+                task_control=self._submit_event,
                 stop=self._on_stop_clicked,
                 close=self._quit_app, settings=self._save_panel_settings,
                 microphone=self._toggle_mic, live=self.live_on, initial=saved_init,
@@ -626,8 +628,14 @@ class MiniSkydiveWindowsClient:
         else:
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
-    def _send_text(self, txt: str) -> bool:
-        sent = self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+    def _submit_event(self, kind, data):
+        packet = {"type": kind, "data": data}
+        if not getattr(self, "submissions", None):
+            return self._post_net("json", packet)
+        return self.submissions.track(lambda msg: self._post_net("json", msg), packet)
+
+    def _send_text(self, txt: str) -> bool | str:
+        sent = self._submit_event("input.text.append", {"text": txt})
         if sent and txt.strip() and self._mic_enabled:
             self._reset_mic_deadline()
         return sent
@@ -1518,7 +1526,14 @@ class MiniSkydiveWindowsClient:
                 break
             if kind == "connected" and payload:
                 _confirm_startup()
-            if kind == "update_staged":
+            if kind == "input.capabilities":
+                self.submissions.enabled = bool(payload and self.panel)
+                for result in self.submissions.reconcile(lambda msg: self._post_net("json", msg), reconnect=True):
+                    self.panel.receive("input.receipt", result)
+            elif kind == "input.receipt":
+                if self.submissions.resolve(payload) and self.panel:
+                    self.panel.receive(kind, payload)
+            elif kind == "update_staged":
                 self._finish_update(*payload)
                 if self.stop_flag.is_set():
                     return
@@ -1545,7 +1560,7 @@ class MiniSkydiveWindowsClient:
                 if changed and not self.live_on and not getattr(self.panel, "voice_setup", None):
                     self._mute_mic(standby=self.wake_word)
             elif self.panel and kind in ("connected", "say.preview", "task.shelf", "task.plan", "task.voice_update", "task.updated", "task.outcome", "task.review", "error", "action", "hearing",
-                                         "pet_action", "pet_action_end", "pet.transcript",
+                                         "pet_action", "pet_action_end", "pet.transcript", "target.choices", "target.dictionary",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 previous = self.panel.new_version
                 self.panel.receive(kind, payload)
@@ -1567,11 +1582,18 @@ class MiniSkydiveWindowsClient:
             elif kind == "ink":
                 self._apply_ink(payload)
             elif kind == "say":
-                self._show_caption(str(payload), 7000)
+                if self.panel and isinstance(payload, dict):
+                    self.panel.receive(kind, payload)
+                else:
+                    self._show_caption(str(payload), 7000)
             elif kind == "ripple":
                 self._show_ripple(int(payload[0]), int(payload[1]))
             elif kind == "cursor":
                 self._move_virtual_cursor(int(payload[0]), int(payload[1]), str(payload[2]))
+
+        if self.panel and getattr(self, "submissions", None) and self.submissions.pending:
+            for result in self.submissions.reconcile(None):
+                self.panel.receive("input.receipt", result)
 
         # Auto-expire on-screen drawings, virtual cursor & captions
         if self._ink_items:
@@ -1732,11 +1754,12 @@ class MiniSkydiveWindowsClient:
                             "client": "Windive-Windows/0.1",
                             "reasoning_mode": self.reasoning_mode,
                             "review_mode": self.panel.review_mode if self.panel else "default",
+                            "online_help": bool(self.panel and getattr(self.panel, "online_help", False)),
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1", "desktop_consent_v1"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1", "desktop_consent_v1", "input_receipts_v1", "voice_targets_v1"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1924,10 +1947,12 @@ class MiniSkydiveWindowsClient:
                             if etype == "session.created":
                                 local_capture = d.get("local_capture") is True
                                 self.session_id = str(msg.get("session") or d.get("session") or "")
+                                self.ui_queue.put(("input.capabilities", d.get("input_receipts") is True))
                                 self.ui_queue.put(("connected", True))
                                 if self.panel:
                                     threading.Thread(target=self._read_panel_settings, daemon=True).start()
-                            elif etype in ("task.plan", "task.shelf", "task.voice_update", "task.review"):
+                            elif etype in ("task.plan", "task.shelf", "task.voice_update", "task.review", "input.receipt",
+                                           "target.choices", "target.dictionary"):
                                 self.ui_queue.put((etype, d))
                             elif etype in ("task.updated", "task.outcome"):
                                 task_running = etype == "task.updated" and d.get("state") == "active" and not d.get("skill")
@@ -1947,7 +1972,7 @@ class MiniSkydiveWindowsClient:
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
                             elif etype in ("say", "say.preview"):
-                                self.ui_queue.put((etype, d.get("text", "")))
+                                self.ui_queue.put((etype, d if d.get("task_id") and self.panel else d.get("text", "")))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")

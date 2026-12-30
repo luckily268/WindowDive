@@ -1,5 +1,7 @@
 """Convert explicitly selected files locally. Never dereference model-provided paths."""
 from base64 import b64encode, b64decode
+from dataclasses import dataclass
+import re
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -71,6 +73,23 @@ def document(path):
     if not text:
         raise ValueError("没有可提取的文字，扫描件请转为图片")
     return {"name": path.name, "text": text}
+
+
+@dataclass(frozen=True)
+class IndependentFiles:
+    prompts: list
+    names: list[str]
+
+
+def independent_files(question, files):
+    """Split only validated, explicitly independent text attachments, never a comparison."""
+    if (not 2 <= len(files) <= 5 or any("text" not in f or "jpeg" in f for f in files)
+            or not re.fullmatch(r"(?:请|请帮我|帮我)?(?:分别|逐一|逐份)(?:翻译|总结|概括|提取要点)"
+                                r"(?:一下)?(?:这几份|这些|各个|每个|每份|各份|所有|全部)?"
+                                r"(?:附件|文件|文章|文档)?(?:为中文|成中文|为英文|成英文)?[。！!]*", question)):
+        return None
+    prompts = [messages(question + "。只处理本次提供的一份内容，直接给出这一份的结果。", [f]) for f in files]
+    return IndependentFiles(prompts, [f["name"] for f in files])
 
 
 def messages(question, files):

@@ -85,7 +85,9 @@ class TaskPolicy:
         self.forbid_submit, self.sensitive = restrictions(goal)
         self.requires_submit_check = False
         self.composed = False
-        self.text_only = route.text_only and not (local or complex_task or self.sensitive)
+        # A question *about* payments has no desktop side effect. The runtime
+        # enforces a no-action allowlist for this path regardless of vocabulary.
+        self.text_only = route.text_only and not (local or complex_task)
         if self.automatic:
             key = "speed" if local else _mode_for(route, complex_task)
         self.key = key

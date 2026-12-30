@@ -61,8 +61,28 @@ class DualModeLLM(Protocol):
     async def aclose(self) -> None: ...
 
 
-class FastActionTruncatedError(RuntimeError):
+class ModelOutputInterrupted(RuntimeError):
+    """Never include untrusted model output in the error or flush its action tail."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"Fast action LLM stream error ({reason})")
+
+
+class FastActionTruncatedError(ModelOutputInterrupted):
     """The provider explicitly stopped on its output limit."""
+
+
+def _normal_finish(choice: dict[str, Any]) -> bool:
+    reason = choice.get("finish_reason")
+    if reason is None:
+        return False
+    if reason != "stop":
+        # A length-limited prefix can still be syntactically valid, e.g. click 200 1.
+        if reason == "length":
+            raise FastActionTruncatedError("length")
+        raise ModelOutputInterrupted(reason if reason == "content_filter" else "incomplete")
+    return True
 
 
 class FastActionHTTPError(RuntimeError):
@@ -318,7 +338,7 @@ class UnifiedDualModeLLM:
                         raise FastActionHTTPError(resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
                     counted = False
-                    stopped = False
+                    finished = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -326,15 +346,17 @@ class UnifiedDualModeLLM:
                         if not data_str:
                             continue
                         if data_str == "[DONE]":
+                            finished = True
                             break
                         try:
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
-                            # Dropping a delta could splice two pieces of an action.
-                            raise RuntimeError("Fast action LLM stream error") from None
+                            # Dropping a damaged middle delta would join unrelated fragments.
+                            raise ModelOutputInterrupted("invalid_event") from None
+                        if not isinstance(ev, dict):
+                            raise ModelOutputInterrupted("invalid_event")
                         if ev.get("error") is not None:
-                            # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
+                            raise ModelOutputInterrupted("upstream")
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
                             if not counted and self._is_deepseek_api() and type(self.last_usage.get("total_tokens")) is int:
@@ -343,26 +365,25 @@ class UnifiedDualModeLLM:
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
-                        reason = choices[0].get("finish_reason")
-                        if reason == "length":
-                            raise FastActionTruncatedError("模型输出达到长度限制，请核对已执行的操作。")
-                        if reason is not None and reason != "stop":
-                            raise RuntimeError("模型输出未正常结束，请核对已执行的操作。")
-                        delta = choices[0].get("delta") or {}
+                        if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                                or choices[0].get("index", 0) != 0 or finished):
+                            raise ModelOutputInterrupted("invalid_choice")
+                        finished = _normal_finish(choices[0])
+                        delta = choices[0].get("delta", {})
+                        if not isinstance(delta, dict) or delta.get("refusal") or delta.get("tool_calls"):
+                            raise ModelOutputInterrupted("invalid_delta")
                         content = delta.get("content")
-                        if stopped and content:
-                            raise RuntimeError("Fast action LLM stream error")
-                        stopped |= reason == "stop"
+                        if content is not None and not isinstance(content, str):
+                            raise ModelOutputInterrupted("invalid_content")
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
                             yield content
-                    else:
-                        # Returning normally flushes the parser's unterminated line.
-                        # Accept either [DONE] or a successful provider finish marker.
-                        if not stopped:
-                            raise RuntimeError("模型输出未正常结束，请核对已执行的操作。")
+                    # Some compatible servers close immediately after finish_reason=stop,
+                    # others send [DONE] only. A bare EOF proves neither completion.
+                    if not finished:
+                        raise ModelOutputInterrupted("unexpected_eof")
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and attempt < 2 and self._activate_fallback(type(exc).__name__):
@@ -448,7 +469,7 @@ class UnifiedDualModeLLM:
                     content = ""  # An idle verdict with missing evidence cannot confirm completion.
                     break
                 if compact_retry or attempt == 2:
-                    raise FastActionTruncatedError("模型连续输出不完整，已停止本次请求。")
+                    raise FastActionTruncatedError("length")
                 # Reuse the original user data and schema. A planner, tool argument
                 # or audit response must never be rewritten as a reflection verdict.
                 compact_retry = True
