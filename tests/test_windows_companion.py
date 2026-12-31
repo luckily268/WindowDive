@@ -265,10 +265,7 @@ def test_skill_page_and_annotation(tk_host, monkeypatch, tmp_path):
         def get(name):
             return next(s for s in view.skills if s.manifest.id == name)
 
-        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: False)
-        view.toggle_skill(get("word-count"))
-        assert not get("word-count").enabled
-        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: pytest.fail("unexpected permission prompt"))
         view.toggle_skill(get("word-count"))
         assert get("word-count").enabled
         view.toggle_skill(get("word-count"))
@@ -346,7 +343,14 @@ def test_orb_opens_wave_and_wave_closes_mic(tk_host):
         settle()
         assert wave.active and wave.timer and wave.win.winfo_ismapped()
         assert wave.canvas.winfo_width() == wave.width
-        assert not root.winfo_ismapped() and wave.cy > view.sh * 0.7
+        assert root.winfo_ismapped()
+        assert abs(wave.cy - view.p(29) - 70) < view.p(96)
+        view.position(view.p(320), view.p(300))
+        root.update()
+        assert wave.cx == view.p(320) + view.p(29)
+        assert wave.cy + wave.mid < view.p(300)
+        view.position(40, 70)
+        root.update()
         wave.preview = False
         # Start the loud/quiet comparison without samples from the timed preview animation.
         from windows.voice_wave import Envelope
@@ -435,7 +439,7 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
     monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: pytest.fail("network"))
     root = tk.Toplevel(tk_host)
     try:
-        demo = Preview(root, classic=True)
+        demo = Preview(root)
         view = demo.view
         view.chat.sound = False
         root.update()
@@ -450,12 +454,12 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         root.update()
         assert view.tab == "对话"
         view.entry.insert("end", "第一次")
-        tap(312, 395)
+        tap(315, 518)
         assert view.chat.active.prompt == "第一次"
-        tap(312, 395)
+        tap(315, 518)
         assert not demo.pending and view.chat.active is None
         view.entry.insert("end", "第二次")
-        tap(312, 395)
+        tap(315, 518)
         assert view.chat.active.prompt == "第二次"
         tap(336, 27)
         assert view.w > view.h and not view.entry.winfo_ismapped()
@@ -465,7 +469,8 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         assert view.w == view.h == 58
         view.canvas.event_generate("<Button-3>", x=view.p(29), y=view.p(29))
         root.update()
-        tap(175, 72)
+        tap(290, 78)
+        tap(185, 136)
         assert view.tab == "设置" and view.fields["model"].winfo_ismapped()
         assert view.fields["token"].cget("show")
         assert view.vars["thinking_mode"].get() == "auto"
@@ -477,18 +482,21 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         tap(220, 193)
         assert view.vars["thinking_mode"].get() == "off"
         tap(65, 156)
-        tap(225, 120)
+        tap(46, 118)
+        tap(200, 290)
         assert view.page == "画面" and view.fields["capture_max_edge"].winfo_ismapped()
         view.vars["capture_jpeg_quality"].set("110")
         tap(285, 393)
         assert "30–95" in view.tip
         view.vars["capture_jpeg_quality"].set("85")
-        tap(145, 120)
+        tap(46, 118)
+        tap(200, 245)
         tap(254, 190)
         assert view.fields["asr_api_key"].winfo_ismapped()
         tap(285, 393)
         assert "预览" in view.tip
-        tap(107, 72)
+        tap(65, 78)
+        tap(307, 432)
         assert "第二次" in view.body.get("1.0", "end")
         assert "第一次" in view.body.get("1.0", "end")
     finally:
@@ -766,12 +774,9 @@ def test_liquid_menu_navigation_and_controls(tk_host, monkeypatch):
         click(298, 118)
         click(43, 209)
         click(290, 264)
-        click(125, 329)
-        assert view.classic and view.page == "外观"
-        click(292, 382)
-        assert not view.classic
-        assert prefs == [{"menu_opacity": 88}, {"menu_motion": False},
-                         {"classic_menu": True}, {"classic_menu": False}]
+        assert not view.hit(SimpleNamespace(x=view.p(125), y=view.p(329)))
+        assert view.page == "面板"
+        assert prefs == [{"menu_opacity": 88}, {"menu_motion": False}]
         view.layout("对话")
         assert not view.vars["token"].get() and view.orb_timer is None
         click(76, 518)

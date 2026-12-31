@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import subprocess
 from threading import RLock
 import time
 from typing import Iterable
@@ -36,7 +37,13 @@ _TYPES = {
 }
 _EXT = frozenset(s for types in _TYPES.values() for s in types)
 _SUFFIX = re.compile(r"(?:(?:的)?(" + "|".join(_TYPES) + r")|(\.[a-z0-9]+))$", re.I)
-_LAUNCH = re.compile(r"^(?:(?:麻烦|请)(?:你)?(?:帮我|给我)?|帮我|给我)?[，, ]*(?:打开|启动|开一下)(?:一下)?\s*")
+_PLEASE = r"(?:麻烦|请)?你?(?:帮我|给我)?[，, ]*"
+_LAUNCH = re.compile(r"^" + _PLEASE + r"(?:打开|启动|开一下)(?:一下)?\s*")
+_LOCATION = re.compile(r"^(?:在)?(?:我的?)?(桌面|文档目录|下载目录|下载文件夹)(?:上面?|里面?|中)?的?\s*")
+_OBJECT_FIRST = re.compile(r"^" + _PLEASE + r"(?:把|将)([^，,。；;]{1,100}?)打开(?:一下)?(?:吧)?$")
+_DESKTOP_INTRO = re.compile(
+    r"^(?:我的?)?桌面(?:上面?)?有(?:一|1)(?:篇|份|个)(?:文档|文件)?(?:叫做?|名为)?"
+    r"([^，,。；;]{1,80}?)[，,。 ]*" + _PLEASE + r"(?:把它)?打开(?:一下)?(?:它)?(?:吧)?$")
 _VIEW_DOCUMENT = re.compile(
     r"^(?:请|帮我|请帮我)?(?:查看|看一下|调出)(?:一下)?(?=.{0,80}(?:文档|文件|表格|报价单|报价表|工作簿|"
     r"报告|周报|合同|Excel|Word|PDF|PPT|\.xlsx|\.docx|\.csv|\.txt|\.pptx)$)", re.I)
@@ -133,6 +140,36 @@ def _identity(info):
     return f"{info.st_dev}/{info.st_ino}"
 
 
+def _needs_editor(ext):
+    """OpenWith is a chooser, not an application that displays the document."""
+    if os.name != "nt":
+        return False
+    import ctypes as ct
+    buf = ct.create_unicode_buffer(4096)
+    size = ct.c_uint(len(buf))
+    hr = ct.windll.shlwapi.AssocQueryStringW(0, 2, ext, "open", buf, ct.byref(size))
+    return (hr & 0xffffffff) in (0x80070483, 0x80070002) or (
+        hr == 0 and Path(buf.value).name.casefold() == "openwith.exe")
+
+
+def _launch_document(path):
+    ext = path.suffix.casefold()
+    plain = ext in (".md", ".txt")
+    if not plain or not _needs_editor(ext):
+        try:
+            os.startfile(str(path), "open")
+            return
+        except OSError as exc:
+            if not plain or getattr(exc, "winerror", None) != 1155:  # ERROR_NO_ASSOCIATION
+                raise
+    import ctypes as ct
+    folder = ct.create_unicode_buffer(1024)
+    if not 0 < ct.windll.kernel32.GetSystemDirectoryW(folder, len(folder)) < len(folder):
+        raise OSError("System directory unavailable")
+    # Use a fully qualified editor path and pass the filename as one argument.
+    os.startfile(str(Path(folder.value) / "notepad.exe"), "open", subprocess.list2cmdline([str(path)]))
+
+
 @dataclass(frozen=True)
 class TargetResult:
     kind: str
@@ -141,6 +178,7 @@ class TargetResult:
     choices: tuple[str, ...] = ()
     token: str = ""
     confidential: bool = False
+    filename: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,7 +244,7 @@ def _parse(target):
         target = target[match.end():]
         if when == "最近" and re.search(r"打开|看|用", match[0]):
             when = "上次"
-    target = re.sub(r"^(?:那|这)(?:个|份|张)(?:叫做?|名为)?", "", target).strip(_STRIP)
+    target = re.sub(r"^(?:那|这|一|1)(?:个|份|张|篇)(?:叫做?|名为)?\s*", "", target).strip(_STRIP)
     target = re.sub(r"(?i)(excel)\s*(?:工作簿|表格|文件|文档)$", r"\1", target)
     ext = ()
     typed = False
@@ -404,7 +442,7 @@ class VoiceTargets:
             return TargetResult("prepare", f"打开“{doc.path.name}”{request.tail}", f"匹配到 {doc.label}",
                                 token=request.token, confidential=confidential)
         return TargetResult("open", request.text, f"匹配到 {doc.label}", token=request.token,
-                            confidential=confidential)
+                            confidential=confidential, filename=doc.path.name)
 
     def select(self, token: str, index: int):
         with self._lock:
@@ -427,7 +465,7 @@ class VoiceTargets:
             if not allowed():
                 raise ValueError("文件操作已取消。")
             try:
-                os.startfile(str(doc.path), "open")
+                _launch_document(doc.path)
             except (OSError, AttributeError) as exc:
                 raise ValueError("Windows 无法打开该文件，请检查默认应用。") from exc
             if confidential_document(req.text + "\n" + doc.label):
@@ -498,6 +536,12 @@ class VoiceTargets:
         """Resolve a final utterance after permission and cancel/pause handling."""
         with self._lock:
             clean = text.strip().rstrip("。！!，, ")
+            # Parse only complete imperatives. Keep the original text for safety
+            # checks and never interpret a model response as a local file command.
+            if match := _OBJECT_FIRST.fullmatch(clean):
+                clean = "打开" + match[1]
+            elif match := _DESKTOP_INTRO.fullmatch(clean):
+                clean = "打开桌面上的" + match[1]
             if self.pending:
                 if result := self._follow(clean, voice):
                     return result
@@ -542,16 +586,21 @@ class VoiceTargets:
             if (not name or len(name) > 100 or re.search(r'[:\\/*?"<>|]', name)
                     or re.search(r"^(?:所有|全部)|和|以及|或是|还有|输入|写入|搜索|查找|运行", name)):
                 return original
+            location = None
+            if match := _LOCATION.match(name):
+                location = {"桌面": {"桌面", "desktop"}, "文档目录": {"文档", "documents"}}.get(
+                    match[1], {"下载", "downloads"})
+                name = name[match.end():].strip(_STRIP)
             key = _key(name)
-            if key in _RESERVED or match_windows_command(clean):
+            if not location and (key in _RESERVED or match_windows_command(clean)):
                 if not tail and key in _APPS_BY_NAME:
                     self._last = (_APPS_BY_NAME[key], time.monotonic() + _TTL)
                 return original
             with self._db() as db:
-                alias = db.execute("SELECT target, identity FROM aliases WHERE name=?", (key,)).fetchone()
-                if voice and not alias and key in _SPOKEN_NAMES:
+                alias = None if location else db.execute("SELECT target, identity FROM aliases WHERE name=?", (key,)).fetchone()
+                if voice and not location and not alias and key in _SPOKEN_NAMES:
                     return self._app(_SPOKEN_NAMES[key], tail)
-                sound_match = voice and re.fullmatch(r"[\u4e00-\u9fff]{2,12}", key)
+                sound_match = voice and not location and re.fullmatch(r"[\u4e00-\u9fff]{2,12}", key)
                 by_sound = False
                 if not alias and sound_match:
                     # A near match must not silently redirect a built-in application.
@@ -570,11 +619,6 @@ class VoiceTargets:
                     if not doc or doc.identity != alias[1]:
                         return TargetResult("reply", message="别名指向的文件已移动或被替换，请在设置中更新。")
                     return self._answer(text, tail, [doc], choose=by_sound)
-                location = None
-                if match := re.match(r"^(桌面|文档目录|下载目录|下载文件夹)(?:上|里|中)?的?", name):
-                    location = {"桌面": {"桌面", "desktop"}, "文档目录": {"文档", "documents"}}.get(
-                        match[1], {"下载", "downloads"})
-                    name = name[match.end():]
                 if voice:
                     for spoken, canonical in _SPOKEN_NAMES.items():
                         if canonical == "Excel" and spoken in name:

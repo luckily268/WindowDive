@@ -521,6 +521,8 @@ async def _stdio(skill, confirmed):
         env["WINDIVE_CLIPBOARD_SEQUENCE"] = confirmed.target
     if confirmed and skill.folder == bundled() / "hands":
         env["MINISKYDIVE_CAMERA_APPROVED"] = "1"
+    if confirmed and skill.folder == bundled() / "multiclick":
+        env["WINDIVE_MULTICLICK_APPROVED"] = "1"
     if skill.folder == bundled() / "reader":
         ocr = bundled() / "ocr"
         accepted = approvals().get(str(ocr.resolve()))

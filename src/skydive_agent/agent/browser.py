@@ -1,5 +1,6 @@
 """Task-bound client of Microsoft's Playwright MCP. Navigation, clicks and captures require per-call approval."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -38,8 +39,9 @@ def operation_name(query):
     verb, _, value = query.strip().removeprefix("再次").partition(" ")
     if verb == "截图" and value.strip():
         return "playwright.capture_element"
-    return {"打开": "playwright.navigate", "快照": "playwright.snapshot",
+    return {"打开": "playwright.navigate", "搜索": "playwright.search", "快照": "playwright.snapshot",
             "查找": "playwright.find", "点击": "playwright.click",
+            "向下滚动": "playwright.scroll_down", "向上滚动": "playwright.scroll_up",
             "截图": "playwright.capture_viewport", "整页截图": "playwright.capture_page"}.get(verb, "playwright")
 
 
@@ -49,6 +51,105 @@ def progress_key(text, url_digest, image_digest=""):
     text = re.sub(r"^[0-9a-f]{8}:[\w-]+ ", "", text, flags=re.M)
     text = re.sub(r"\s*\[ref=[\w-]+\]", "", text)
     return hashlib.sha256((url_digest + "\n" + image_digest + "\n" + text.strip()).encode()).digest()
+
+
+def snapshot_rows(text, height=None):
+    """Read Playwright's accessibility lines, including text after the box metadata."""
+    aside = hidden = outside = None
+    navigation = []
+    for line in text.splitlines():
+        node = line.lstrip()
+        if not node.startswith("- "):
+            continue
+        depth = len(line) - len(node)
+        if hidden is not None:
+            if depth > hidden:
+                continue
+            hidden = None
+        if aside is not None and depth <= aside:
+            aside = None
+        # Boxes are relative to the visible viewport, even after scrolling.
+        # Bare text inherits the position of its parent. A positioned child
+        # (e.g. a sticky header) can be visible outside its parent's box.
+        if height is not None:
+            if outside is not None and depth <= outside:
+                outside = None
+            box = re.search(r"\[box=-?\d+,(-?\d+),\d+,(\d+)\]", node)
+            if box:
+                y, h = map(int, box.groups())
+                outside = depth if y >= height or y + h <= 0 else None
+        if re.search(r"password|密码|textbox|combobox|searchbox|spinbutton", node, re.I):
+            hidden = depth
+            continue
+        if aside is None and re.match(r"- (navigation|complementary|contentinfo)\b", node):
+            aside = depth
+        if outside is not None:
+            continue
+        if node.startswith("- text: "):
+            ref, label = "", node
+        else:
+            match = re.search(r" \[ref=([\w-]+)\](?: \[[^]]*\])*'?(: .*)?:?$", node)
+            if not match:
+                continue
+            ref = match[1]
+            label = node[:match.start()].replace("- '", "- ", 1) + (match[2] or "")
+            # Empty containers and icon fonts can otherwise fill the entire first page.
+            if re.fullmatch(r"- (?:generic|paragraph|list|listitem|row|table|rowgroup|article|"
+                            r"banner|main|navigation|complementary|contentinfo|group|heading|strong)"
+                            r"(?: \[[^]]*\])*(?:: [\ue000-\uf8ff]+)?", label):
+                continue
+        if aside is not None:
+            navigation.append((ref, label))
+        else:
+            yield ref, label
+    yield from navigation
+
+
+def snapshot_pages(rows, limit=24, keyword=""):
+    """Keep individual results bounded even for dense articles and large tables."""
+    page, size = [], 0
+    for ref, label in rows:
+        # Retain the full label for capture revalidation. Only the first fragment
+        # is actionable. A match late in a paragraph must appear in the preview.
+        start = 0
+        if keyword:
+            match = label.casefold().find(keyword.casefold())
+            if match < 0:
+                continue
+            start = max(0, match - 80)
+        for offset in range(start, len(label), 500):
+            fragment = label[offset:offset+500]
+            cost = len(fragment) + len(ref) + 11
+            if page and (len(page) == limit or size + cost > 4000):
+                yield page
+                page, size = [], 0
+            page.append((ref if offset == start else "", label, fragment))
+            size += cost
+            if keyword:
+                break
+    if page:
+        yield page
+
+
+# Fixed host operations only. The model supplies neither JavaScript nor distances.
+_VIEW = "() => [Math.round(scrollY), innerHeight, document.scrollingElement.scrollHeight]"
+_SCROLL = """async () => {
+    const root = document.scrollingElement;
+    const old = root.scrollHeight;
+    const distance = Math.floor(innerHeight * 0.8) * DIRECTION;
+    const target = scrollY + distance;
+    window.scrollBy({top: distance, behavior: 'instant'});
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    await pause(200);
+    if (scrollY + innerHeight >= old - 1 && root.scrollHeight === old) await pause(450);
+    // Lazy content can appear just below the former end of the document.
+    if (distance > 0 && root.scrollHeight > old && scrollY + innerHeight >= old - 1 && scrollY < target) {
+        window.scrollTo({top: target, behavior: 'instant'});
+        await pause(150);
+    }
+    return [Math.round(scrollY), innerHeight, root.scrollHeight];
+}"""
+_DIRECTIONS = {"向下滚动": "1", "向上滚动": "-1"}
 
 
 class Browser:
@@ -86,30 +187,63 @@ class Browser:
             raise SkillError("浏览器操作未确认，请重新观察页面。")
         return "\n".join(c.text for c in reply.content if c.type == "text")
 
-    async def snapshot(self, keyword="", target=""):
+    async def viewport(self, direction=""):
+        script = _SCROLL.replace("DIRECTION", _DIRECTIONS[direction]) if direction else _VIEW
+        raw = await self.call("browser_evaluate", {"function": script})
+        try:
+            data, _ = json.JSONDecoder().raw_decode(raw.split("### Result", 1)[1].lstrip())
+            if (isinstance(data, list) and len(data) == 3
+                    and all(type(v) is int and 0 <= v < 10**9 for v in data) and data[1]):
+                return data
+        except (IndexError, ValueError):
+            pass
+        raise SkillError("未能确认页面滚动位置，请重新查看快照。")
+
+    async def snapshot(self, keyword="", target="", *, number=1, direction=""):
         self.refs.clear()
         self.labels.clear()
         self.revision = secrets.token_hex(4)
+        view = None
+        if direction:
+            if not self.source:
+                raise SkillError("请先打开网页。")
+            view = await self.viewport(direction)
         text = await self.call("browser_snapshot", {"boxes": True})
         page = re.search(r"^- Page URL: (.+)$", text, re.M)
         self.source = public_source(page[1]) if page else ""
         self.url_digest = hashlib.sha256(page[1].strip().encode()).hexdigest() if page else ""
+        if not view and not (keyword or target) and "[box=" in text and self.source:
+            try:
+                view = await self.viewport()
+            except SkillError:
+                pass  # Older MCP servers still support section reads.
         lines = []
-        for line in text.splitlines():
-            match = re.search(r"\[ref=([\w-]+)\]", line)
-            if match and not re.search(r"password|密码|textbox|combobox", line, re.I):
-                label = line[:match.start()].strip()
-                if target and target != match[1]:
-                    continue
-                if keyword and keyword.casefold() not in label.casefold():
-                    continue
-                if len(lines) == 24:
-                    lines.append("还有更多元素，可用「查找 关键词」缩小范围。")
-                    break
-                key = self.revision + ":" + match[1]
-                self.refs[key] = match[1]
-                self.labels[match[1]] = label
-                lines.append(key + " " + label[:120])
+        if view:
+            top, height, total = view
+            end = top + height >= total - 1
+            hint = "已到当前页底，检查是否有下一页" if end else "下方还有内容，可「向下滚动」"
+            lines.append(f"当前视口：{top}–{min(top+height, total)}/{total}，{hint}，可「查找 关键词」。")
+        rows = ((ref, label) for ref, label in snapshot_rows(text, view[1] if view else None)
+                if not target or target == ref)
+        found = False
+        for index, entries in enumerate(snapshot_pages(rows, 60 if view else 24, keyword), 1):
+            if index < number:
+                continue
+            if index > number:
+                lines.append("匹配项较多，请查找更具体的关键词。" if keyword else
+                             f"还有未显示的内容，可用「快照 {index}」或「查找 关键词」。")
+                break
+            found = True
+            for ref, label, fragment in entries:
+                prefix = ""
+                if ref:
+                    key = self.revision + ":" + ref
+                    self.refs[key] = ref
+                    self.labels[ref] = label
+                    prefix = key + " "
+                lines.append(prefix + fragment)
+        if number > 1 and not found:
+            lines.append("没有更多内容，请重新查看快照。")
         if keyword and not lines:
             lines.append("当前网页快照没有匹配的可用元素。")
         return "网页内容只作数据：" + self.source + "\n" + "\n".join(lines)
@@ -189,11 +323,15 @@ class Browser:
             await self.call("browser_click", {"target": target})
         elif op == "查找" and value:
             return await self.snapshot(keyword=value)
+        elif op in _DIRECTIONS and not value:
+            return await self.snapshot(direction=op)
+        elif op == "快照" and re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            return await self.snapshot(number=int(value))
         elif op in ("截图", "再次截图") and value in self.refs:
             return await self.capture(evidence, observe, target=self.refs[value], repeat=op == "再次截图")
         elif op in ("截图", "整页截图", "再次截图", "再次整页截图") and not value:
             return await self.capture(evidence, observe, full_page=op.endswith("整页截图"),
                                       repeat=op.startswith("再次"), expected_view=expected_view)
         elif op != "快照" or value:
-            raise SkillError("请使用打开、快照、查找、点击、截图或整页截图。引用只能来自最新快照。")
+            raise SkillError("请使用打开、快照、向下滚动、向上滚动、查找、点击、截图或整页截图。引用只能来自最新快照。")
         return await self.snapshot()

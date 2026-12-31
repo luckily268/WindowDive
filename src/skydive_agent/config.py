@@ -55,6 +55,34 @@ class ServerConfig:
     allowed_origins: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class VisionConfig:
+    enabled: bool = False
+    base_url: str = ""
+    model: str = ""
+    api_key: str = field(default="", repr=False)
+
+    @classmethod
+    def parse(cls, data):
+        from urllib.parse import urlsplit
+        if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+            raise ValueError
+        if not data["enabled"]:
+            return cls()
+        url, model, key = (data.get(k, "") for k in ("base_url", "model", "api_key"))
+        if not all(isinstance(x, str) and x.isascii() and x.isprintable() and " " not in x
+                   and len(x) <= 4096 for x in (url, model, key)):
+            raise ValueError
+        parts = urlsplit(url)
+        local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if (not parts.hostname or parts.username is not None or parts.query or parts.fragment
+                or "\\" in url or not model or parts.port == 0
+                or not (parts.scheme == "https" or (local and parts.scheme == "http"))
+                or not (key or local)):
+            raise ValueError
+        return cls(True, url.rstrip("/"), model, key)
+
+
 @dataclass
 class LLMConfig:
     dialect: str = "deepseek"  # OpenAI-compatible wire dialect ("deepseek" | "qwen4")
@@ -72,6 +100,7 @@ class LLMConfig:
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
     thinking_mode: str = "auto"
+    vision: VisionConfig = field(default_factory=VisionConfig)
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -191,6 +220,20 @@ class AgentConfig:
     slow_max_tool_rounds: int = 12
 
 
+@dataclass(frozen=True)
+class MiniCPMConfig:
+    """Opt-in Windows foreground session. Never inherit the task model's key."""
+    enabled: bool = False
+    screen: bool = False
+    background: bool = False
+    region: str = "cn"
+    api_key: str = field(default="", repr=False)
+
+    def public(self) -> dict:
+        return {"enabled": self.enabled, "screen": self.screen, "background": self.background,
+                "region": self.region, "has_api_key": bool(self.api_key)}
+
+
 @dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
@@ -199,6 +242,7 @@ class AppConfig:
     vad: VADConfig = field(default_factory=VADConfig)
     asr: ASRConfig = field(default_factory=ASRConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
+    minicpm: MiniCPMConfig = field(default_factory=MiniCPMConfig)
 
 
 def _apply_section(target: Any, data: dict[str, Any]) -> None:

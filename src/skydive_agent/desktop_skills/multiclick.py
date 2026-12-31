@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
+import os
 import re
 import threading
 import time
@@ -120,8 +121,9 @@ def multiclick(query):
         root.update()
         api = Windows()
         expected = [api.resolve(pt) for pt in ready]
-        if not messagebox.askyesno("确认多点点击", f"向 {len(ready)} 个标记点各发送一次左键点击？\n"
-                                   "请确保目标没有移动。此操作可能无法撤销。", parent=root, default="no"):
+        if os.getenv("WINDIVE_MULTICLICK_APPROVED") != "1" and not messagebox.askyesno(
+                "确认多点点击", f"向 {len(ready)} 个标记点各发送一次左键点击？\n"
+                "请确保目标没有移动。此操作可能无法撤销。", parent=root, default="no"):
             return "已取消，未点击。"
         root.update()
         time.sleep(.12)

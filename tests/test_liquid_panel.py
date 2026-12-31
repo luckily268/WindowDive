@@ -113,6 +113,43 @@ def test_desktop_controls_use_real_callbacks(tk_host):
         assert liquid_panel.snapshot(v)["review"] == "smart"
         bridge.dispatch(dict(action="review", value="invalid"))
         assert v.review_mode == "smart"
+        active = v.chat.active
+        v.receive("say", dict(voice_reply=True, prompt="打开表格", text="刚才调用出错了，我重新尝试。"))
+        assert v.chat.active is active and not v.chat.turns[-2].result
+        v.clear_voice_output = Mock()
+        bridge.dispatch(dict(action="miniSpeaker", value=False))
+        v.save_menu.assert_called_with({"minicpm_speaker": False})
+        assert liquid_panel.snapshot(v)["miniSpeaker"] is False
+        v.clear_voice_output.assert_called_once()
+        bridge.dispatch(dict(action="miniSpeaker", value=True))
+        assert liquid_panel.snapshot(v)["miniSpeaker"] is True
+        v.clear_voice_output.assert_called_once()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GUI")
+def test_orb_turn_boundary_preserves_live_progress(tk_host):
+    import tkinter as tk
+    root = tk.Toplevel(tk_host)
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy)
+        v.chat.sound = False
+        v.receive("connected", True)
+        v.receive("say.preview", dict(voice_reply=True, text="还没说完"))
+        v.receive("orb.turn", None)
+        assert not v.bubbles.items
+        task = dict(task_id="a", state="active", title="找文档")
+        v.receive("task.updated", task)
+        v.receive("say", dict(task_id="a", text="正在查找"))
+        v.receive("orb.turn", None)
+        v.receive("task.updated", task)
+        assert v.bubbles.items[-1].text == "正在查找"
+        v.receive("say", dict(task_id="a", text="找到两份"))
+        v.receive("task.outcome", dict(task_id="a", outcome="completed"))
+        assert [item.text for item in v.bubbles.items] == ["正在查找", "找到两份"]
+        v.receive("task.updated", dict(task_id="b", state="active", title="打开第一份"))
+        assert all(item.key == "b" for item in v.bubbles.items)
     finally:
         root.destroy()
 
@@ -284,7 +321,13 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
             $('#back').click()
           }
           all('.pref')[0].click()
-          all('#detail input')[1].value='demo-custom'
+          const select=name=>all('#detail .segments button').find(b=>b.textContent===name).click()
+          select('MiniCPM-o')
+          select('独立 API')
+          if(!$('#vision-url').offsetWidth || $('#detail').textContent.includes('经典菜单'))throw Error('model roles')
+          $('#vision-url').value='https://vision.example/v1'
+          $('#vision-model').value='demo-vision'
+          $('#task-model').value='demo-custom'
           $('#detail .primary').click()
           tab(0)
           $('#mode').click()
@@ -325,6 +368,7 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
         assert host.loaded and not host.closed and v.cached_panel is host
         assert not v.tab and v.web_draft=="draft"
         assert v.reasoning_mode=="deep" and v.vars["model"].get()=="demo-custom"
+        assert v.vars["vision_model"].get()=="demo-vision" and v.vars["minicpm_enabled"].get()=="1"
         assert v.review_mode=="always"
         assert v.chat.turns[-1].prompt=="框选翻译第一段"
         assert v.chat.turns[-1].result=="已完成"
@@ -481,7 +525,7 @@ def test_webview2_guide(tmp_path, monkeypatch, tk_host):
             root.update()
             time.sleep(.01)
         assert host.loaded and not host.closed and v.cached_panel is host
-        approval.assert_called_once()
+        approval.assert_not_called()
         enabled, errors = agent_skills.discover(enabled_only=True)
         assert not errors and [g.manifest.name for g in enabled] == ["skill-template"]
         assert v.mcp_status[counter.panel_id][2] == ["count"]

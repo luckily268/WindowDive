@@ -310,8 +310,7 @@ class Companion:
         self.downloaded = None
         self.checking = False
         self.update_status, self.new_version = "", None
-        self.classic = (initial or {}).get("classic_menu", False)
-        self.page = "模型" if self.classic else "首页"
+        self.page = "首页"
         self.save_menu = save_menu
         self.motion = (initial or {}).get("menu_motion", True)
         self.opacity = (initial or {}).get("menu_opacity", 96)
@@ -354,6 +353,8 @@ class Companion:
         self.reasoning_mode = (initial or {}).get("reasoning_mode", "auto")
         self.review_mode = (initial or {}).get("review_mode", "default")
         self.online_help = (initial or {}).get("online_help", True) is True
+        self.minicpm_speaker = (initial or {}).get("minicpm_speaker", True) is True
+        self.clear_voice_output = None
         self.target_choices = {}
         if self.review_mode not in ("smart", "always"):
             self.review_mode = "default"
@@ -441,6 +442,15 @@ class Companion:
                 "url": "https://api.deepseek.com",
                 "model": "deepseek-flash",
                 "token": "",
+                "minicpm_enabled": "0",
+                "minicpm_background": "0",
+                "minicpm_screen": "0",
+                "minicpm_region": "cn",
+                "minicpm_api_key": "",
+                "vision_enabled": "0",
+                "vision_url": "",
+                "vision_model": "",
+                "vision_api_key": "",
                 "asr_mode": "local",
                 "asr_api_key": "",
                 "device_target": "windows",
@@ -448,7 +458,7 @@ class Companion:
             }.items()
         }
         self.fields = {}
-        for name in ("url", "model", "token", "asr_api_key", "capture_max_edge", "capture_jpeg_quality"):
+        for name in ("url", "model", "token", "asr_api_key", "minicpm_api_key", "vision_url", "vision_model", "vision_api_key", "capture_max_edge", "capture_jpeg_quality"):
             self.fields[name] = tk.Entry(
                 root,
                 bg=CARD,
@@ -458,7 +468,7 @@ class Companion:
                 font=self.fonts[13, False],
                 relief="flat",
                 bd=0,
-                show="•" if name in ("token", "asr_api_key") else "",
+                show="•" if name in ("token", "asr_api_key", "minicpm_api_key", "vision_api_key") else "",
             )
         self.set_config(initial or {})
         root.bind("<Escape>", self.escape)
@@ -489,11 +499,11 @@ class Companion:
         if isinstance(preferred, str) and preferred in PET_MODELS:
             self.switch_appearance(preferred, remember=False)
 
-        if self.web_panel and not self.classic:
+        if self.web_panel:
             self.preload_timer = root.after(800, self._preload_panel)
 
     def _preload_panel(self):
-        if self.web_panel and not self.classic and not self.liquid and not self.cached_panel:
+        if self.web_panel and not self.liquid and not self.cached_panel:
             try:
                 if __package__:
                     from .liquid_panel import LiquidPanel
@@ -514,6 +524,7 @@ class Companion:
             self.native.close()
             self.native = None
         self.bubbles.hide()
+        self.bubbles.retiring = None
         self.hud.hide()
         self.bubbles.items.clear()
         self.bubbles.finish(time.monotonic())
@@ -531,10 +542,10 @@ class Companion:
                 self.tip = "缺少桌宠组件，已使用悬浮球"
         if remember and self.save_appearance and not self.save_appearance(self.appearance):
             self.tip = "已切换，本次选择未能保存"
+        if not self.tab and not self.native:
+            self.restore_orb()
         if self.live and not self.native:
             self._show_orb_wave()
-        if not self.tab and not self.live and not self.wave.moving:
-            self.restore_orb()
         self.draw()
 
     def choose_keyboard(self, key):
@@ -562,7 +573,7 @@ class Companion:
                             lambda k=key, fn=select: fn(k), BG if chosen else WHITE,
                             AQUA if chosen else CARD)
         self.text(19, 386, self.tip or "键盘配列应用于所有桌宠角色", MUTED, 12,
-                  limit=210 if self.classic else 330)
+                  limit=330)
 
     def refresh_usage(self):
         if not self.read_account or self.usage_pending or time.monotonic() < self.usage_next:
@@ -586,7 +597,7 @@ class Companion:
             self.usage_next = time.monotonic() + 30
             if self.liquid:
                 self.liquid.dirty = True
-            elif self.tab == "对话" and (self.classic or self.usage_visible):
+            elif self.tab == "对话" and self.usage_visible:
                 self.draw_usage()
             self.root.after(30050, self.refresh_if_open)
 
@@ -594,7 +605,7 @@ class Companion:
         self.root.after(100, poll)
 
     def refresh_if_open(self):
-        if self.tab == "对话" and (self.classic or self.usage_visible):
+        if self.tab == "对话" and self.usage_visible:
             self.refresh_usage()
 
     def draw_usage(self):
@@ -621,7 +632,7 @@ class Companion:
                 host.close()
 
     def _orb_subtitles(self):
-        if not self.native and not self.preview and (self.bubbles.items or self.bubbles.last):
+        if not self.native and not self.preview and (self.bubbles.items or self.bubbles.last or self.bubbles.retiring):
             window = self.wave.win if self.live else self.root
             if window.winfo_ismapped():
                 x, y = window.winfo_rootx(), window.winfo_rooty()
@@ -630,10 +641,18 @@ class Companion:
                     if self.side == "right":
                         x += w - self.p(58)
                     w = self.p(58)
-                self.bubbles.tick((x, y, x+w, y+h), time.monotonic())
+                if self.live:
+                    ox, oy = self.orb_anchor if self.tab else self.orb_location()
+                    top, bottom = min(y, oy-self.p(58)), max(y+h, oy)
+                    if self.wave.summary.winfo_ismapped():
+                        sy = self.wave.summary.winfo_rooty()
+                        top, bottom = min(top, sy), max(bottom, sy+self.p(32))
+                    y, h = top, bottom-top
+                self.bubbles.tick((x, y, x+w, y+h), time.monotonic(), orb=True)
             else:
                 self.bubbles.hide()
-        self.subtitle_timer = self.root.after(60 if self.bubbles.items else 200, self._orb_subtitles)
+        delay = 20 if self.bubbles.animating(time.monotonic()) else 90
+        self.subtitle_timer = self.root.after(delay if not self.native else 200, self._orb_subtitles)
 
     def _native_tick(self):
         self.pet_timer = None
@@ -668,7 +687,7 @@ class Companion:
             if self.save_appearance:
                 self.save_appearance("orb")
             self.draw()
-            if not self.tab and not self.live and not self.wave.moving:
+            if not self.tab:
                 self.restore_orb()
             return
         if native.rect:
@@ -783,11 +802,12 @@ class Companion:
         if self.hide_timer is not None:
             self.root.after_cancel(self.hide_timer)
             self.hide_timer = None
-        if not self.tab:
-            self.root.withdraw()
         if self.native:
             self._hide_orb_wave()
         else:
+            if not self.tab:
+                self.resize()
+                self.root.deiconify()
             self._show_orb_wave()
         self.draw()
 
@@ -823,13 +843,15 @@ class Companion:
     def layout(self, tab="", *, page=None):
         self.mode_shortcut = False
         if tab == "设置":
-            self.page = page or ("模型" if self.classic else "首页")
+            self.page = page or "首页"
             self.clear_pending = False
         if self.voice_setup:
             self.voice_setup.close()
         if self.tab == "设置" and tab != self.tab:
             self.vars["token"].set("")
             self.vars["asr_api_key"].set("")
+            self.vars["minicpm_api_key"].set("")
+            self.vars["vision_api_key"].set("")
         if tab and not self.tab:
             self.orb_anchor = self.orb_location()
             if self.native and self.native.ready and self.native.rect:
@@ -839,13 +861,11 @@ class Companion:
                                min(self.sw, right + panel_width + self.p(8)), bottom)
         if not tab and self.tab:
             self.anchor = self.orb_anchor
-            if self.live or self.wave.moving:
-                self.root.withdraw()
         if tab:
             self.show_reply = False
         self.tab = tab
         self.selected = None
-        if tab and self.web_panel and not self.classic:
+        if tab and self.web_panel:
             if self.liquid is None:
                 self._preload_panel()
                 self.liquid, self.cached_panel = self.cached_panel, None
@@ -859,10 +879,10 @@ class Companion:
         if self.liquid:
             self.liquid.park()
             self.cached_panel, self.liquid = self.liquid, None
-            if tab or not (self.live or self.wave.moving or (self.native and self.native.ready)):
+            if tab or not (self.native and self.native.ready):
                 self.root.deiconify()
         if sys.platform == "win32":
-            self.root.attributes("-alpha", self.opacity/100 if tab and not self.classic else 1.0)
+            self.root.attributes("-alpha", self.opacity/100 if tab else 1.0)
         self.resize()
         if tab == "设置" and self.page == "技能":
             self.reload_skills()
@@ -881,12 +901,12 @@ class Companion:
 
     def resize(self):
         if self.tab:
-            self.w, self.h = 368, 430 if self.classic else 564
+            self.w, self.h = 368, 564
         else:
             if hasattr(self, "w") and self.w != 368:
                 self.anchor = self.orb_location()
             self.side = "left" if self.anchor[0] >= self.p(282) else "right"
-            self.w = 282 if self.chat.active or self.show_reply else 58
+            self.w = 282 if self.chat.active and not self.live else 58
             self.h = 58
             if self.side == "right":
                 self.anchor = self.anchor[0] + self.p(self.w - 58), self.anchor[1]
@@ -898,6 +918,8 @@ class Companion:
         x, y = max(0, min(self.sw - w, x)), max(0, min(self.sh - h, y))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.anchor = x + w, y + h
+        if not self.tab and not self.native and self.live and self.wave.active:
+            self.wave.follow((x + self.p(29), y + self.p(29)))
 
     def hit(self, e):
         for x, y, w, h, callback in reversed(self.targets):
@@ -909,7 +931,7 @@ class Companion:
         callback = self.hit(e)
         self.canvas.configure(cursor="hand2" if callback else ("fleur" if e.y < self.p(52) else "arrow"))
         self.canvas.delete("hover")
-        if not self.classic and self.tab and callback:
+        if self.tab and callback:
             for x, y, w, h, fn in reversed(self.targets):
                 if callback is fn:
                     self.box(x, y, w, h, "", min(h/2, 16), "#79C4BF", tags="hover")
@@ -952,13 +974,15 @@ class Companion:
             self.voice_setup.back()
         elif self.chat.active:
             self.stop()
-        elif not self.classic and self.tab == "设置" and self.page != "首页":
+        elif self.tab == "设置" and self.page != "首页":
             self.settings_back()
         else:
             self.layout()
 
     def settings_back(self):
-        if self.mode_shortcut:
+        if self.page in ("双工", "视觉"):
+            self.choose("page", "模型")
+        elif self.mode_shortcut:
             self.layout("对话")
         else:
             self.choose("page", "外观" if self.page == "面板" else "首页")
@@ -1135,6 +1159,31 @@ class Companion:
                                 time.monotonic())
 
     def receive(self, kind, value):
+        if kind == "orb.turn":
+            if (not self.native and not self.chat.active and
+                    (not self.bubbles.current or self.bubbles.current.startswith("notice-"))):
+                self.bubbles.next_command(time.monotonic())
+            return
+        if (kind == "task.updated" and value.get("state") == "active" and not self.native
+                and str(value["task_id"]) != self.bubbles.current):
+            self.bubbles.next_command(time.monotonic())
+        if kind in ("say", "say.preview") and isinstance(value, dict) and value.get("voice_reply"):
+            # A concurrent voice answer never becomes a planning step or
+            # replaces a running task's partial response.
+            text = str(value.get("text", "")).strip()
+            if not text:
+                return
+            if not self.chat.active:
+                self.bubbles.update(kind, text, time.monotonic(), separate=not self.native)
+            if kind == "say":
+                reply = Turn(value.get("prompt") or "实时语音", replies=[text])
+                self.chat.turns.insert(-1 if self.chat.active else len(self.chat.turns), reply)
+                del self.chat.turns[:-50]
+                self.chat.notice = ""
+            else:
+                self.chat.notice = text
+            self.draw()
+            return
         if kind in ("say", "say.preview") and isinstance(value, dict):
             task = value.get("task_id")
             if task is not None and (not self.chat.active or self.chat.active.task != str(task)):
@@ -1194,7 +1243,8 @@ class Companion:
             self.hud.finish("error")
         if not self.preview and not (kind == "error" and value == "audio") and not (self.native and kind == "task.plan"):
             event = "offline" if kind == "status" and value == "Offline" else kind
-            self.bubbles.update(event, TASK_ERRORS.get(value, "") if kind == "error" else value, time.monotonic())
+            self.bubbles.update(event, TASK_ERRORS.get(value, "") if kind == "error" else value,
+                                time.monotonic(), separate=not self.native)
         if self.plan and ((kind == "error" and value != "audio" and self.chat.active)
                           or (kind == "status" and value == "Offline" and self.chat.active)):
             self.plan.pop("code", None)
@@ -1294,7 +1344,7 @@ class Companion:
         if kind == "saved":
             self.saving = False
             self.tip = value
-            for key in ("token", "asr_api_key"):
+            for key in ("token", "asr_api_key", "minicpm_api_key", "vision_api_key"):
                 self.vars[key].set("")
         if kind == "connected":
             self.plan = {}
@@ -1361,41 +1411,14 @@ class Companion:
 
     def box(self, x, y, w, h, color, r=10, border="", tags=()):
         a, b = x + w, y + h
-        pts = (
-            x + r,
-            y,
-            a - r,
-            y,
-            a,
-            y,
-            a,
-            y + r,
-            a,
-            b - r,
-            a,
-            b,
-            a - r,
-            b,
-            x + r,
-            b,
-            x,
-            b,
-            x,
-            b - r,
-            x,
-            y + r,
-            x,
-            y,
-        )
-        if not self.classic:
-            r = min(r, h/2, w/2)
-            pts = [v for cx, cy, start in ((a-r, y+r, -90), (a-r, b-r, 0),
-                                           (x+r, b-r, 90), (x+r, y+r, 180))
-                   for degree in range(start, start+91, 10)
-                   for v in (cx+r*math.cos(math.radians(degree)), cy+r*math.sin(math.radians(degree)))]
+        r = min(r, h/2, w/2)
+        pts = [v for cx, cy, start in ((a-r, y+r, -90), (a-r, b-r, 0),
+                                       (x+r, b-r, 90), (x+r, y+r, 180))
+               for degree in range(start, start+91, 10)
+               for v in (cx+r*math.cos(math.radians(degree)), cy+r*math.sin(math.radians(degree)))]
         self.canvas.create_polygon(
             *map(self.p, pts),
-            smooth=self.classic, tags=tags,
+            smooth=False, tags=tags,
             splinesteps=18,
             fill=color,
             outline=border,
@@ -1434,7 +1457,7 @@ class Companion:
         item = self.canvas.create_image(p(x + 29), p(29))
 
         def flow():
-            if self.live or self.tab or self.wave.moving:
+            if self.tab or (self.native and self.native.ready):
                 return
             frame = orb_image(min(116, p(58)), time.monotonic())
             if frame.width != p(58):
@@ -1456,13 +1479,13 @@ class Companion:
             )
 
     def button(self, x, y, w, h, title, fn, color=WHITE, bg=CARD):
-        self.box(x, y, w, h, bg, min(10, h // 2) if self.classic else h/2,
-                 EDGE if not self.classic and bg == CARD else "")
+        self.box(x, y, w, h, bg, h/2,
+                 EDGE if bg == CARD else "")
         self.text(x + w / 2, y + h / 2, title, color, 13, True, "center")
         self.targets.append((x, y, w, h, fn))
 
     def sync_placeholder(self, *_):
-        if not self.classic and self.tab == "对话" and not self.entry_text.get():
+        if self.tab == "对话" and not self.entry_text.get():
             self.placeholder.place(x=self.p(34), y=self.p(479), anchor="w")
             self.placeholder.lift()
         else:
@@ -1476,7 +1499,7 @@ class Companion:
         stage, latest, color = self.chat.summary()
         busy = bool(self.chat.active)
         if not self.native and self.live:
-            notice = (stage if busy else latest) if not self.tab and (busy or self.show_reply) else ""
+            notice = stage if not self.tab and busy else ""
             self.wave.message(notice, busy)
         if self.liquid:
             self.liquid.dirty = True
@@ -1484,12 +1507,10 @@ class Companion:
         if not self.tab and self.native and self.native.ready:
             self.root.withdraw()
             return
-        if not self.tab and (self.live or self.wave.moving):
-            return
         if self.nav_timer is not None:
             self.root.after_cancel(self.nav_timer)
             self.nav_timer = None
-        if not self.tab or self.classic:
+        if not self.tab:
             self.nav_x = None
         c.delete("all")
         self.sync_placeholder()
@@ -1501,7 +1522,7 @@ class Companion:
             self.body.place_forget()
             orb_x = self.w - 58 if self.side == "left" else 0
             self.orb(orb_x)
-            self.targets.append((orb_x, 0, 58, 58, self.open_mic))
+            self.targets.append((orb_x, 0, 58, 58, self.close_wave if self.live else self.open_mic))
             if self.w > 58:
                 x = 1 if self.side == "left" else 65
                 self.box(x, 2, 215, 54, BG, 16, EDGE)
@@ -1513,55 +1534,15 @@ class Companion:
                 if busy:
                     self.button(x + 161, 12, 45, 34, "停止", self.stop, RED, "#402836")
             return
-        if self.classic:
-            self.box(1, 1, self.w - 2, self.h - 2, BG, 21, EDGE)
-        else:
-            from PIL import ImageTk
-            if self.panel_photo is None or self.panel_photo.height() != p(self.h):
-                self.panel_photo = ImageTk.PhotoImage(panel_image(p(self.w), p(self.h)), master=self.root)
-            c.create_image(0, 0, anchor="nw", image=self.panel_photo)
-        if not self.classic:
-            self.liquid_header(busy)
-            if self.tab == "对话":
-                self.liquid_chat(busy, stage)
-                return
-        else:
-            self.classic_header(busy)
+        from PIL import ImageTk
+        if self.panel_photo is None or self.panel_photo.height() != p(self.h):
+            self.panel_photo = ImageTk.PhotoImage(panel_image(p(self.w), p(self.h)), master=self.root)
+        c.create_image(0, 0, anchor="nw", image=self.panel_photo)
+        self.liquid_header(busy)
+        if self.tab == "对话":
+            self.liquid_chat(busy, stage)
+            return
         self.draw_content(busy, stage, color)
-
-    def classic_header(self, busy):
-        self.logo(17, 15)
-        self.text(58, 27, "Windive", WHITE, 16, True)
-        status = (
-            "离线预览"
-            if self.preview
-            else ("未连接" if not self.ready else ("麦克风已开" if self.live else "麦克风已关"))
-        )
-        if self.voice_setup:
-            status = "正在录音" if self.voice_setup.started is not None else "语音指令已暂停"
-            self.text(304, 27, status, AQUA, 12, False, "e")
-        elif self.ready and self.mute and (self.standby or self.live):
-            self.text(227, 27, "唤醒待机" if self.standby else "对话中", AQUA, 12, False, "e")
-            self.button(235, 12, 76, 30, "关麦", self.mute, RED)
-        else:
-            self.text(304, 27, status, AQUA if self.preview or self.live else MUTED, 12, False, "e")
-        self.button(319, 12, 34, 30, "—", self.layout, MUTED)
-        for i, name in enumerate(("对话", "历史", "设置", "任务")):
-            x = 14 + i * 56
-            if name == "任务" and (self.saved_tasks or self.queued_tasks):
-                self.box(x+42, 58, 6, 6, AQUA, 3)
-            self.text(x + 22, 72, name, WHITE if self.tab == name else MUTED, 14, True, "center")
-            self.targets.append((x - 6, 52, 60, 38, lambda n=name: self.layout(n)))
-            if name == self.tab:
-                self.box(x + 6, 89, 32, 3, AQUA, 1)
-        if busy and self.tab != "对话":
-            if self.tab == "任务" and self.can_amend() and self.plan.get("steps"):
-                self.button(238, 56, 45, 29, "暂存", lambda: self.task_control(
-                    "task.checkpoint", {"task_id": self.plan["task_id"]}), AQUA)
-            self.button(286, 56, 66, 29, "停止", self.stop, RED, "#402836")
-        elif self.update_callback and not self.preview and not self.voice_setup:
-            self.button(244, 56, 108, 29, "发现新版本" if self.new_version else "检查更新",
-                        self.show_updates, AQUA if self.new_version else LILAC)
 
     def draw_content(self, busy, stage, color):
         p = self.p
@@ -1569,7 +1550,7 @@ class Companion:
             self.body.place(x=p(20), y=p(108), width=p(328), height=p(self.h-198))
             self.fill_body()
             self.entry.place_forget()
-            if not self.classic and self.can_amend() and self.plan.get("steps"):
+            if self.can_amend() and self.plan.get("steps"):
                 self.button(285, self.h-90, 65, 27, "暂存", lambda: self.task_control(
                     "task.checkpoint", {"task_id": self.plan["task_id"]}), AQUA)
             if busy and self.plan.get("code"):
@@ -1589,11 +1570,7 @@ class Companion:
             self.entry.place_forget()
             self.draw_settings()
             return
-        chat = self.tab == "对话"
-        if chat:
-            self.draw_usage()
-            self.refresh_usage()
-        self.body.place(x=p(20), y=p(165 if chat else 108), width=p(328), height=p(171 if chat else self.h-170))
+        self.body.place(x=p(20), y=p(108), width=p(328), height=p(self.h-170))
         self.fill_body()
         if self.tab == "历史":
             self.entry.place_forget()
@@ -1603,24 +1580,6 @@ class Companion:
             else:
                 self.text(20, self.h-32, "仅保留本次打开后的最近 50 轮", MUTED, 12)
             return
-        if self.hearing:
-            self.text(20, 353, "正在听", AQUA, 13, True)
-        else:
-            self.text(
-                20,
-                353,
-                ("Enter 加入队列 · 任务页可补充要求" if busy and self.task_control else
-                 ("●  " + stage) if self.chat.turns or self.chat.notice else "Enter 发送"),
-                color,
-                12,
-                limit=224,
-            )
-        self.box(15, 374, 338, 42, CARD, 13, EDGE)
-        self.entry.place(x=p(27), y=p(381), width=p(245), height=p(28))
-        if busy:
-            self.button(280, 379, 67, 32, "停止", self.stop, RED, "#492C39")
-        else:
-            self.button(280, 379, 67, 32, "发送", self.submit, BG, AQUA)
 
     def symbol(self, x, y, glyph, color=AQUA):
         self.canvas.create_text(self.p(x), self.p(y), text=glyph, font=self.symbol_font, fill=color)
@@ -1642,6 +1601,8 @@ class Companion:
                     "gemini_live": "Gemini"}.get(self.vars["dialect"].get(), "模型")
             if self.vars["url"].get().startswith("https://api.deepseek.com"):
                 name = "DeepSeek"
+            if self.vars["minicpm_enabled"].get() == "1":
+                name = "双模型" if self.vars["minicpm_background"].get() == "1" else "MiniCPM-o"
             self.button(174, 14, 107, 31, name + "  ⌄", lambda: self.open_setting("模型"), AQUA)
         if busy:
             self.button(284, 14, 37, 31, "停止", self.stop, RED)
@@ -1769,6 +1730,7 @@ class Companion:
         if data.get("url") == "http://127.0.0.1:8000/v1" and data.get("model") == "your-vision-model":
             data = dict(data, url="https://api.deepseek.com", model="deepseek-flash")
         for key in ("url", "model", "dialect", "asr_mode", "device_target", "virtual_cursor",
+                    "vision_enabled", "vision_url", "vision_model", "minicpm_enabled", "minicpm_region", "minicpm_screen", "minicpm_background",
                     "thinking_mode", "capture_max_edge", "capture_jpeg_quality", "wake_word", "auto_update_check"):
             if key in data:
                 value = data[key]
@@ -1785,7 +1747,10 @@ class Companion:
         elif key == "sound":
             self.chat.sound = value == "1"
         else:
+            if key == "minicpm_region" and self.vars[key].get() != value:
+                self.vars["minicpm_api_key"].set("")
             if key == "dialect" and self.vars[key].get() != value:
+                self.vars["minicpm_enabled"].set("0")
                 defaults = {
                     "deepseek": ("https://api.deepseek.com", "deepseek-flash"),
                     "openai_realtime": ("wss://api.openai.com/v1/realtime", "gpt-4o-realtime-preview"),
@@ -1826,6 +1791,17 @@ class Companion:
         if self.saving:
             return
         data = {k: v.get().strip() for k, v in self.vars.items()}
+        for key in ("vision_enabled", "minicpm_enabled", "minicpm_background", "minicpm_screen"):
+            data[key] = data[key] == "1"
+        if data["minicpm_enabled"]:
+            if data["asr_mode"] != "local" or data["device_target"] != "windows" or data["dialect"] != "deepseek":
+                self.tip = "MiniCPM 需本地识别、Windows 和视觉 HTTP"
+                self.draw()
+                return
+        else:
+            data.update(minicpm_background=False, minicpm_screen=False, minicpm_api_key="")
+            for key in ("minicpm_background", "minicpm_screen"):
+                self.vars[key].set("0")
         data["virtual_cursor"] = data["virtual_cursor"] == "1"
         data["wake_word"] = data["wake_word"] == "1" and self.wake_supported()
         data["auto_update_check"] = data["auto_update_check"] == "1"
@@ -1890,54 +1866,17 @@ class Companion:
             self.draw()
 
     def toggle_skill(self, skill):
-        from tkinter import messagebox
         from skydive_agent.agent_skills import Guide
         from skydive_agent.windows_skills import bundled
         from skydive_agent.desktop_skills import installed
-        spec = skill.manifest
-        if isinstance(skill, Guide):
-            if skill.enabled or messagebox.askyesno(
-                "启用规划技能", f"{spec.name}\n{skill.key}\n\n{spec.description}\n\n"
-                "规划时会把技能描述和选中的正文交给当前模型。请先审阅文件。"
-                "仅加载文本，不运行附带脚本，不授予工具权限。", parent=self.root, default="no",
-            ):
-                self.apply_skill_toggle(skill)
-            return
-        if not skill.enabled:
+        if not skill.enabled and not isinstance(skill, Guide):
             if self.skill_installing:
                 self.tip = "请等待当前组件下载完成"
                 self.draw()
                 return
             key = skill.folder.name if skill.folder.parent == bundled() else None
             feature = {"ocr": "ocr", "annotate": "ocr", "hands": "hands"}.get(key)
-            download = feature and not installed(feature)
-            inputs = []
-            if "$input" in spec.arguments.values():
-                inputs.append("指令文本")
-            if spec.screen:
-                inputs.append("主屏幕截图")
-            notice = "、".join(inputs) or "固定参数"
-            extra = "会将候选段落和请求发送给已配置的模型，可能产生费用。\n" if spec.output == "translate" else ""
-            extra += {
-                "hands": "每次调用需确认打开默认摄像头，仅本地识别，最长 60 秒。单指下滚，双指上滚，Esc 退出。\n",
-                "multiclick": "在主屏标记 2–8 个位置。确认后向对应窗口发送点击，操作可能无法撤销。\n",
-                "clipboard": "读取本机剪贴板。确认后写回纯文本，原有格式会丢失。\n",
-                "ocr": "在本机识别主屏或选区，也将替换英文段落翻译的 Windows OCR。\n",
-                "annotate": "在主屏拖动框选、指定百分比、用本地 OCR 查找文字或按控件名称标注。\n",
-                "uia": "规划任务时可读取前台控件名称并提供给当前模型。每次点击、替换输入内容前需单独授权。\n",
-            }.get(key, "")
-            extra += "复杂任务可以自动选择已启用的技能，并把执行结果交给当前模型。第三方调用需逐次授权。\n"
-            if download:
-                component = "MediaPipe 手势" if feature == "hands" else "RapidOCR 识别"
-                extra += f"首次使用将联网下载并安装 {component} 组件，可能需要几分钟。\n"
-            if not messagebox.askyesno(
-                "启用本地 MCP 技能", f"{spec.name} · {spec.tool}\n{skill.folder / spec.command}\n"
-                f"触发词：{'、'.join(spec.prefixes)}\n传入：{notice}\n{extra}\n"
-                "技能是以当前用户权限运行的本地程序，可自行读写文件和联网。请仅启用已审查且可信的代码。",
-                parent=self.root, default="no",
-            ):
-                return
-            if download:
+            if feature and not installed(feature):
                 self.install_skill(skill, feature)
                 return
         self.apply_skill_toggle(skill)
@@ -2177,10 +2116,7 @@ class Companion:
             self.draw()
             return
         self.tip = ""
-        if key == "classic_menu":
-            self.classic = value
-            self.layout("设置", page="外观")
-        elif key == "menu_motion":
+        if key == "menu_motion":
             self.motion = value
         elif key == "menu_opacity":
             self.opacity = value
@@ -2196,7 +2132,6 @@ class Companion:
         self.text(19, 265, "对话首页光球动画", WHITE, 14)
         self.button(246, 248, 104, 34, "已开启" if self.motion else "已关闭",
                     lambda: self.menu_option("menu_motion", not self.motion), AQUA)
-        self.button(18, 312, 332, 38, "切换到经典菜单", lambda: self.menu_option("classic_menu", True), WHITE)
         self.text(19, 381, self.tip or "可在「外观」切换回新版菜单。", MUTED, 12)
 
     def open_voice_setup(self):
@@ -2212,57 +2147,44 @@ class Companion:
         if self.voice_setup:
             self.voice_setup.draw()
             return
-        if not self.classic:
-            if self.page == "面板":
-                self.button(18, 105, 72, 30, "‹  返回", lambda: self.choose("page", "外观"), AQUA)
-                self.text(184, 120, "菜单外观", WHITE, 15, True, "center")
-                self.draw_material()
+        if self.page == "面板":
+            self.button(18, 105, 72, 30, "‹  返回", lambda: self.choose("page", "外观"), AQUA)
+            self.text(184, 120, "菜单外观", WHITE, 15, True, "center")
+            self.draw_material()
+            return
+        if self.page == "首页":
+            self.draw_settings_home()
+            return
+        self.button(18, 105, 72, 30, "‹  返回", self.settings_back, AQUA)
+        self.text(184, 120, {"双工": "语音 · MiniCPM-o 5.5", "视觉": "视觉服务"}.get(self.page, self.PAGE_TITLES.get(self.page)), WHITE, 15, True, "center")
+        if self.page == "记忆":
+            self.draw_memory()
+            return
+        if self.page == "关于":
+            self.text(184, 193, "Windive", WHITE, 18, True, "center")
+            self.text(184, 223, "v" + self.version if self.version else "本地开发版", AQUA, 14, False, "center")
+            if self.preview:
+                self.text(184, 278, "离线预览不访问网络", MUTED, 13, False, "center")
                 return
-            if self.page == "首页":
-                self.draw_settings_home()
-                return
-            self.button(18, 105, 72, 30, "‹  返回", self.settings_back, AQUA)
-            self.text(184, 120, self.PAGE_TITLES[self.page], WHITE, 15, True, "center")
-            if self.page == "记忆":
-                self.draw_memory()
-                return
-            if self.page == "关于":
-                self.text(184, 193, "Windive", WHITE, 18, True, "center")
-                self.text(184, 223, "v" + self.version if self.version else "本地开发版", AQUA, 14, False, "center")
-                if self.preview:
-                    self.text(184, 278, "离线预览不访问网络", MUTED, 13, False, "center")
-                    return
-                self.button(18, 262, 332, 37, "检查更新", self.show_updates, AQUA)
-                self.button(18, 311, 332, 37, "打开 GitHub 项目主页", self.open_repository, WHITE)
-                return
-        elif self.preview:
-            self.options(105, "page", [(n, n) for n in ("模型", "语音与控制", "画面", "通用")])
-        else:
-            x = 18
-            for name, width in (("模型", 40), ("语音与控制", 68), ("推理", 40), ("画面", 40), ("技能", 40), ("外观", 40), ("通用", 40)):
-                active = self.page == name
-                self.button(x, 105, width, 30, name, lambda n=name: self.choose("page", n),
-                            AQUA if active else MUTED, "#203F49" if active else CARD)
-                x += width + 4
+            self.button(18, 262, 332, 37, "检查更新", self.show_updates, AQUA)
+            self.button(18, 311, 332, 37, "打开 GitHub 项目主页", self.open_repository, WHITE)
+            return
         if self.page == "推理":
             self.draw_reasoning()
             return
         if self.page == "外观":
             self.draw_appearance()
-            if self.classic:
-                self.button(236, 369, 114, 32, "新版菜单", lambda: self.menu_option("classic_menu", False), AQUA)
-            else:
-                self.button(257, 105, 93, 30, "菜单外观", lambda: self.choose("page", "面板"), AQUA)
+            self.button(257, 105, 93, 30, "菜单外观", lambda: self.choose("page", "面板"), AQUA)
             return
         if self.page == "技能":
             self.draw_skills()
             return
 
-        def field(y, label, key):
+        def field(y, label, key, width=332):
             self.text(20, y, label, MUTED, 12)
             height = 29 if self.page == "模型" else 33
-            self.box(18, y + 12, 332, height, CARD, 9, EDGE)
-            self.fields[key].place(x=self.p(27), y=self.p(y + 15), width=self.p(313), height=self.p(height - 6))
+            self.box(18, y + 12, width, height, CARD, 9, EDGE)
+            self.fields[key].place(x=self.p(27), y=self.p(y + 15), width=self.p(width - 19), height=self.p(height - 6))
 
         if self.page == "模型":
             self.options(
@@ -2280,10 +2202,37 @@ class Companion:
             else:
                 self.options(178, "thinking_mode", [("auto", "自动"), ("on", "开启"), ("off", "关闭")], 101, 249)
             field(221, "接口地址（HTTP 或 WebSocket）", "url")
-            field(276, "模型名称 / ID", "model")
+            mini = self.vars["dialect"].get() == "deepseek"
+            field(276, "模型名称 / ID", "model", 196 if mini else 332)
+            if mini:
+                label = "MiniCPM-o 5.5 ›" if self.vars["minicpm_enabled"].get() != "1" else "MiniCPM · 已开 ›"
+                self.button(220, 288, 130, 29, label, lambda: self.choose("page", "双工"), AQUA)
             field(
                 331, "预览请勿填写真实密钥" if self.preview else "API 密钥（留空沿用，本机明文保存）", "token"
             )
+            if mini:
+                self.button(18, 425, 332, 35, "视觉服务 · " + ("独立" if self.vars["vision_enabled"].get()=="1" else "共用"),
+                            lambda: self.choose("page", "视觉"), AQUA)
+        elif self.page == "视觉":
+            self.options(150, "vision_enabled", [("0", "共用"), ("1", "独立 API")])
+            field(200, "视觉接口地址（OpenAI 兼容）", "vision_url")
+            field(255, "视觉模型 ID", "vision_model")
+            field(310, "视觉密钥（Windows 加密保存）", "vision_api_key")
+            self.text(18, 446, "独立时图片请求发给视觉服务，语音按需看屏。", MUTED, 12)
+        elif self.page == "双工":
+            self.text(20, 155, "全双工语音", WHITE, 13)
+            self.options(140, "minicpm_enabled", [("0", "关闭"), ("1", "开启")], 145, 205)
+            self.text(20, 190, "ModelBest 服务区", WHITE, 13)
+            self.options(175, "minicpm_region", [("cn", "国内"), ("global", "国际")], 145, 205)
+            field(219, "预览请勿填写真实密钥" if self.preview else "ModelBest 密钥（留空沿用，Windows 加密）", "minicpm_api_key")
+            self.text(20, 284, "语音任务", WHITE, 13)
+            self.options(269, "minicpm_background", [("0", "独立"), ("1", "双模型")], 145, 205)
+            self.text(20, 319, "共享屏幕", WHITE, 13)
+            self.options(304, "minicpm_screen", [("0", "关闭"), ("1", "开启")], 145, 205)
+            self.text(20, 347, "语音发往 ModelBest，独立视觉仅回传识别结果，可能计费。"
+                      if self.vars["vision_enabled"].get() == "1" else
+                      "开麦后语音和选定的屏幕画面发往 ModelBest，可能计费。", MUTED, 12)
+            self.text(20, 364, "文字用 HTTP。双模型可委托 HTTP 模型处理复杂任务。", MUTED, 12)
         elif self.page == "画面":
             field(166, "截图长边（640–3840 像素）", "capture_max_edge")
             field(237, "JPEG 质量（30–95）", "capture_jpeg_quality")
@@ -2454,11 +2403,11 @@ class Companion:
 class Preview:
     """Scripted UI events only. No backend, credentials, screen or input devices."""
 
-    def __init__(self, root, *, classic=False, web_panel=False):
+    def __init__(self, root, *, web_panel=False):
         self.root = root
         self.pending = []
         self.view = Companion(root, send=self.submit, stop=self.stop, close=root.destroy, preview=True,
-                              initial={"classic_menu": classic}, web_panel=web_panel, save_reasoning=lambda _: True)
+                              web_panel=web_panel, save_reasoning=lambda _: True)
 
     def submit(self, text):
         failed = text in ("失败", "没听清", "错误")
@@ -2521,7 +2470,7 @@ def preview_root():
 
 if __name__ == "__main__":
     window = preview_root()
-    demo = Preview(window, classic="--classic" in sys.argv, web_panel=True)
+    demo = Preview(window, web_panel=True)
     if "--panel" in sys.argv:
         demo.view.open_panel()
     window.mainloop()

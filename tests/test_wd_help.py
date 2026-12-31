@@ -1,9 +1,11 @@
 """Goal selection and help browsing without network requests or desktop input."""
 import asyncio
+import json
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 import pytest
 from skydive_agent import agent_skills
+from skydive_agent import windows_skills as skills
 from skydive_agent.actions.local_windows import match_windows_command
 from skydive_agent.agent import research
 from skydive_agent.agent.planner import Plan, complex_request
@@ -118,3 +120,50 @@ def test_opt_in_learning_retains_strategy_only(tmp_path, monkeypatch):
     monkeypatch.setattr(research, "_search", AsyncMock(side_effect=AssertionError("local preferred")))
     ref = asyncio.run(research.lookup(rt, plan, plan.goal, "需要查阅文档"))
     assert "遮挡" in ref
+
+
+def proposal(**fields):
+    return NS(content=json.dumps(dict(steps=["完成原任务"], completed=0, **fields)))
+
+
+def test_proactive_guide_is_ephemeral_and_not_a_completed_step(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    rt = runtime("在 Excel 里给重复的单元格加条件格式")
+    rt.llm = NS(reflect_low_thinking=AsyncMock(side_effect=[
+        proposal(help_topic="Excel 条件格式"), proposal()]))
+    monkeypatch.setattr(research, "lookup", AsyncMock(return_value="EXCERPT-ONLY"))
+    asyncio.run(rt.plan.advance(rt))
+    research.lookup.assert_awaited_once_with(rt, rt.plan, rt.plan.goal, "Excel 条件格式")
+    assert "EXCERPT-ONLY" in str(rt.llm.reflect_low_thinking.await_args.args[0])
+    assert "EXCERPT-ONLY" not in rt.plan.context()
+    assert not rt.plan.completed and not rt.plan.denied
+
+
+@pytest.mark.parametrize("case", ["approve", "deny", "offline", "private", "disabled", "revoke", "secret"])
+def test_search_requires_exact_topic_approval(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    skills.toggle(next(s for s in skills.discover()[0] if s.folder.name == "playwright"))
+    rt = runtime("了解 CSV 编码再整理表格" + ("，仅限本地" if case == "offline" else ""))
+    rt.plan.private_document = case == "private"
+    rt.online_help = case != "disabled"
+    rt.policy = TaskPolicy("auto", rt.plan.goal, True)
+    rt._task_browser = NS(revision="", run=AsyncMock(return_value="公开页面"))
+    topic = "user@private.example" if case == "secret" else "CSV UTF-8"
+    rt.llm = NS(reflect_low_thinking=AsyncMock(side_effect=[
+        proposal(tool=1, query="搜索 " + topic), proposal()]))
+
+    async def approve(runtime, message):
+        assert "必应" in message and topic in message
+        if case == "revoke":
+            rt.online_help = False
+        return case != "deny"
+
+    rt.plan.confirm = AsyncMock(side_effect=approve)
+    asyncio.run(rt.plan.advance(rt))
+    assert rt.plan.confirm.await_count == int(case in ("approve", "deny", "revoke"))
+    assert rt._task_browser.run.await_count == int(case == "approve")
+    if case == "approve":
+        assert rt._task_browser.run.await_args.args[0] == "打开 https://www.bing.com/search?q=CSV+UTF-8"
+        assert rt.plan.operations == ["playwright.search"]
+    else:
+        assert rt.plan.denied

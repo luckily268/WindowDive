@@ -12,7 +12,7 @@ import unicodedata
 _LITERAL = re.compile(
     r'“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"|'
     r"(?<![a-z])'[^'\n]*'|\x60[^\x60\n]*\x60|https?://[^\s,，。；;]+|"
-    r"(?P<verb>(?:请|帮我|请帮我)?(?:打开|下载|导出|提交|生成|删除|发送|保存|覆盖|比较|对比|比对|核对|核验|检查|读取|合并))?"
+    r"(?P<verb>(?:麻烦|请)?你?(?:帮我|给我)?(?:打开|下载|导出|提交|生成|删除|发送|保存|覆盖|比较|对比|比对|核对|核验|检查|读取|合并))?"
     r"[\w.-]{1,240}\.(?:xlsx?|docx?|pptx?|csv|pdf|txt|md|png|jpe?g)(?![a-z0-9])", re.I)
 _HISTORY = re.compile(
     r"上次|之前|刚才|继续|偏好|习惯|常用|默认|记得|记住|以前|往常|照旧|平时|历史记录|"
@@ -129,6 +129,42 @@ def _self_contained(goal, text):
                                 r"\s*(?:翻译成|翻成|译成|翻译为|译为)中文[。! ]*", text))
 
 
+_VOICE_STATUS = re.compile(
+    r"(?:那|所以)?(?:你|刚才|上一个任务|任务|现在|到底|已经|都|真的|两个|这两个)*"
+    r"(?:打开|执行|处理|做|完成|弄|发送|发出|运行|找到|查到|开始|成功|搞定|结束|保存)"
+    r"(?:好了|好|了|完了|成功了|完|过)?(?:吗|么|没|没有|了吗|了没|了没有|嘛)|"
+    r"(?:现在|当前|任务|刚才的任务)?(?:进度如何|进度怎么样了?|到哪一步了|怎么样了|什么进度)")
+
+
+def voice_intent(goal):
+    """Local routing only. Never infer an action from model output or screen text."""
+    text = unicodedata.normalize("NFKC", goal).strip(" ，,。.!！?？~")
+    if _VOICE_STATUS.fullmatch(re.sub(r"[,，\s]", "", text)):
+        return "status"
+    text = _LITERAL.sub(r"\g<verb> … ", text)
+    if re.search(r"不要|不必|不用|先别|别再|禁止|暂时不|取消|算了|不许|不准|无需|别打开|"
+                 r"怎么|如何|能不能|能否|为什么|是不是|可不可以|教我|假如|如果|假设|"
+                 r"没打开|打不开|已经打开|(?:吗|么|嘛|呢)$|\b(?:don't|never|not|how|why|if)\b", text, re.I):
+        return "conversation"
+    if re.search(r"^(?:嗯|好[的吧]?|那|现在|请|麻烦|你|帮我|给我|先|再|去|一下|直接|赶紧|"
+                 r"重新|可以|能|把|将|[ ,，])*(?:打开|启动|切换到|滚动|翻页|搜索|搜一下|查找|"
+                 r"查一下|找一下|找一篇|找出|查阅|对比|比较|汇总|统计|截图|截屏|标注|圈出|框出|"
+                 r"整理|新建|创建|运行浏览器|(?:向|往)[上下](?:翻|滑|滚)|"
+                 r"(?:open|launch|search|scroll|find|compare)\b)", text, re.I):
+        return "action"
+    if (re.search(r"^(?:请|你|帮我|麻烦|把|将|在|桌面|电脑|浏览器|文件夹|这|我有|我的|我桌面)", text)
+            and re.search(r"把.{1,80}(?:打开|调出|切换到|圈出|框出|整理|汇总)|"
+                          r"(?:桌面|网页|浏览器|电脑|文件夹).{0,60}(?:打开|搜索|查找|筛选|整理|翻译)", text)
+            and not re.search(r"讲解|解释|描述|意思|说过|原文|朗读|读出|复述|提示词|[?？]", goal)):
+        return "action"
+    return "conversation"
+
+
+def multiple_documents(goal):
+    return bool(re.search(r"(?:打开|调出)", goal) and re.search(
+        r"(?:[两二三四五六七八九十2-9]|[1-9]\d+)\s*[个份张本]?\s*(?:word|excel|表格|文件|文档|工作簿|pdf)", goal, re.I))
+
+
 def classify(goal):
     text = _LITERAL.sub(r"\g<verb> … ", unicodedata.normalize("NFKC", goal)).strip()
     archive = bool(_ARCHIVE.search(text))
@@ -160,7 +196,7 @@ def classify(goal):
             return Route("L2", preflight=True, **memory)
     commit = bool(_SENSITIVE.search(text))
     capture = bool(re.search(r"截图|截屏|screenshot", text, re.I))
-    if (_BATCH.search(text) or _MULTIPLE_EFFECTS.search(text)
+    if (_BATCH.search(text) or _MULTIPLE_EFFECTS.search(text) or multiple_documents(text)
             or (text.count("…") >= 2 and re.search(r"核验|核对|检查|比对|/checkxlsx\b", text, re.I))
             or (_SCOPE.search(text) and (derived or output or acquire or commit or capture))
             or (acquire and (output or capture or (commit and re.search(r"结果|内容|数据|价格|发给", text))))

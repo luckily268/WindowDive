@@ -369,9 +369,11 @@
    if(!current)return
    const c=current.config
    const provider=c.dialect==='deepseek'?(/^https:\/\/api\.deepseek\.com(\/|$)/i.test(c.url)?'DeepSeek':'视觉 HTTP'):c.dialect==='gemini_live'?'Gemini':'OpenAI'
-   $('#provider').replaceChildren(provider,svg('down'))
+   const mini=c.minicpm_enabled==='1'
+   const voice=mini?(c.minicpm_background==='1'?'双模型':'MiniCPM-o'):provider
+   $('#provider').replaceChildren(voice,svg('down'))
    const summaries=all('.pref small')
-   summaries[0].textContent=c.model
+   summaries[0].textContent=mini?'MiniCPM-o 5.5'+(c.minicpm_background==='1'?' + '+provider:''):c.model
    summaries[4].textContent=current.preview?'模拟开关':current.skills.length?current.skills.filter(s=>s.enabled).length+' 项已启用':'管理技能'
    summaries[5].textContent='历史与恢复'
    summaries[8].textContent=current.preview?'离线预览':current.version||'本地开发版'
@@ -382,8 +384,8 @@
    $('#heading small').textContent=current.preview?'仅本次预览有效':current.saving?'正在保存…':''
    if(i===4&&!current.preview)post('skills')
  }
- function password(label){
-   const n=field(current.preview?'预览请勿填写真实密钥':label+' · 留空沿用，本机明文保存','')
+ function password(label,storage='本机明文保存'){
+   const n=field(current.preview?'预览请勿填写真实密钥':label+' · 留空沿用，'+storage,'')
    n.type='password';n.readOnly=current.preview;n.autocomplete='new-password'
    return n
  }
@@ -395,24 +397,80 @@
    },'row primary'))
  }
  screens[0]=()=>{
-   const c=current.config,draft={dialect:voices.indexOf(c.dialect),think:['auto','on','off'].indexOf(c.thinking_mode)}
+   const c=current.config
+   const draft={voice:c.minicpm_enabled==='1'?1:c.dialect==='openai_realtime'?2:c.dialect==='gemini_live'?3:0,
+     background:c.minicpm_background==='1', think:['auto','on','off'].indexOf(c.thinking_mode),
+     region:+(c.minicpm_region==='global'),screen:c.minicpm_screen==='1',vision:+(c.vision_enabled==='1')}
    const defaults=[['https://api.deepseek.com','deepseek-flash'],
      ['wss://api.openai.com/v1/realtime','gpt-4o-realtime-preview'],
      ['wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent','gemini-2.0-flash-live-001']]
-   segment('接口协议',['视觉 HTTP','OpenAI 实时','Gemini 实时'],draft,'dialect',()=>{
-     ;[url.value,model.value]=defaults[draft.dialect]
-     key.value=''
-     think.hidden=thinkTitle.hidden=!!draft.dialect
+   let dialect=Math.max(0,voices.indexOf(c.dialect))
+   segment('语音 · 对话方式',['本地识别','MiniCPM-o','OpenAI','Gemini'],draft,'voice',()=>{
+     const next=Math.max(0,draft.voice-1)
+     if(next!==dialect){
+       dialect=next
+       ;[url.value,model.value]=voices[next]===c.dialect?[c.url,c.model]:defaults[next]
+       key.value=''
+     }
+     update()
    })
+   const info=el('p')
+   detail.append(info)
+   segment('ModelBest 服务区',['国内','国际'],draft,'region',()=>{miniKey.value=''})
+   const miniKey=password('MiniCPM-o 5.5 密钥','Windows 加密保存')
+   const speaker={on:current.miniSpeaker!==false}
+   toggle('MiniCPM-o 语音播报',speaker,'on',()=>post('miniSpeaker',speaker.on))
+   detail.append(el('p','','立即生效。关闭后仍可说话、看字幕和执行任务。'))
+   toggle('语音会话允许看屏',draft,'screen',update)
+   const miniNodes=[...detail.children].slice([...detail.children].indexOf(info)+1)
+   segment('视觉 · 画面理解',['共用模型','独立 API'],draft,'vision',update)
+   const visionSwitch=detail.lastChild
+   const note=el('p')
+   detail.append(note)
+   const visualUrl=field('视觉地址 · OpenAI 兼容',c.vision_url||'')
+   visualUrl.placeholder='https://example.com/v1'
+   const visualModel=field('视觉模型 ID',c.vision_model||'')
+   const visualKey=password('视觉密钥','Windows 加密保存')
+   const http=el('h2')
+   detail.append(http)
+   toggle('复杂语音任务交给推理模型',draft,'background',update)
+   const delegate=detail.lastChild
+   const desc=el('p')
+   detail.append(desc)
    const url=field('接口地址',c.url), model=field('模型名称 / ID',c.model),key=password('API Key')
+   model.id='task-model'
+   visualModel.id='vision-model'
+   visualUrl.id='vision-url'
    segment('思考模式',['自动','开启','关闭'],draft,'think')
-   const think=detail.lastChild,thinkTitle=think.previousSibling
-   think.hidden=thinkTitle.hidden=!!draft.dialect
+   const think=detail.lastChild
+   function update(){
+     const mini=draft.voice===1, realtime=dialect>0, independent=draft.vision&&!realtime
+     miniNodes.forEach(n=>n.hidden=!mini)
+     info.textContent=mini?'开麦或唤醒后，语音发送至 ModelBest。云端可能计费。':
+       realtime?'实时会话共用同一服务处理语音和画面。':'保留现有语音识别设置，支持本地唤醒和常用指令。'
+     visionSwitch.hidden=visionSwitch.previousSibling.hidden=note.hidden=realtime
+     note.textContent=independent?'含图请求及其上下文交给独立视觉服务。'+(mini&&draft.screen?'语音按需发送主屏画面，识别结果回传 ModelBest。':''):
+       (mini&&draft.screen?'开麦时每秒向 ModelBest 发送一帧主屏画面，可能包含敏感内容。':'')+'文字和后台任务中的图片由推理模型处理。'
+     for(const n of [visualUrl,visualModel,visualKey])n.parentNode.hidden=!independent
+     delegate.hidden=!mini
+     http.textContent=realtime?'实时服务':'推理 · 文字与任务'
+     desc.hidden=!mini
+     desc.textContent=draft.background?'请单独配置推理接口，用于规划和执行复杂任务。':'语音由 MiniCPM-o 独立处理，无需推理密钥。下方接口仅用于文字任务。'
+     think.hidden=think.previousSibling.hidden=realtime
+   }
+   update()
    saveButton(()=>{
+     const mini=draft.voice===1,independent=!dialect&&!!draft.vision
+     if(mini&&(c.device_target!=='windows'||c.asr_mode!=='local'))return notify('请先在语音与控制中选择 Windows 和本地识别')
      if(!url.value.trim()||!model.value.trim())return notify('请填写接口地址和模型名称')
+     if(independent&&(!visualUrl.value.trim()||!visualModel.value.trim()))return notify('请填写视觉地址和模型名称')
      if(url.value.trim()!==c.url&&!key.value.trim()&&!current.preview)return notify('更换接口地址时请同时填写对应的新密钥')
-     const data={dialect:voices[draft.dialect],model:model.value.trim(),url:url.value.trim(),token:key.value,thinking_mode:['auto','on','off'][draft.think]}
-     key.value='';return data
+     const data={dialect:voices[dialect],model:model.value.trim(),url:url.value.trim(),token:key.value,thinking_mode:['auto','on','off'][draft.think],
+       minicpm_enabled:String(+mini),minicpm_background:String(+(mini&&draft.background)),
+       minicpm_screen:String(+(mini&&draft.screen)),minicpm_region:draft.region?'global':'cn',
+       vision_enabled:String(+independent),vision_url:visualUrl.value.trim(),vision_model:visualModel.value.trim(),
+       vision_api_key:independent?visualKey.value:'',minicpm_api_key:mini?miniKey.value:''}
+     key.value=miniKey.value=visualKey.value='';return data
    })
    detail.append(btn('账户用量',()=>{post('usage');usage()},'row'))
  }
@@ -506,6 +564,7 @@
    toggle('虚拟光标',d,'cursor')
    if(!current.preview)detail.append(btn('个人词典 · 应用和文件简称',()=>post('dictionary',{op:'list'}),'row'))
    saveButton(()=>{
+     if(current.config.minicpm_enabled==='1'&&(d.target||d.asr))return notify('切换识别或控制目标前，请先在模型配置中关闭 MiniCPM-o')
      const data={asr_mode:d.asr?'http':'local',asr_api_key:key.value,wake_word:+d.wake+'',device_target:d.target?'android':'windows',virtual_cursor:+d.cursor+''}
      key.value='';return data
    })
@@ -522,13 +581,14 @@
      detail.append(el('small','','仅模拟开关，不安装或调用技能。'));return
    }
    detail.append(row(btn('模板',()=>post('directory','examples')),btn('技能目录',()=>post('directory')),btn('刷新',()=>post('skills'))))
+   detail.append(el('p','','启用后可自动调用，首次使用可能下载组件。技能可使用当前用户的文件、网络和设备权限，请只启用可信来源。'))
    if(current.installing)detail.append(el('p','mint','正在安装 · '+current.installing))
    for(const guide of [true,false]){
      const items=current.skills.filter(s=>s.id.startsWith('guide:')===guide)
      detail.append(el('h2','',guide?'规划技能':'MCP 工具'))
      if(!guide)detail.append(btn('＋ 添加 MCP 服务',()=>{
        const add=popup('添加本地 MCP 服务')
-       add(el('p','','通过对话安装 PyPI 的同名 stdio 服务。填写包名和固定版本，确认后才会下载并运行。'))
+       add(el('p','','发送安装指令后将直接从 PyPI 下载并运行指定版本和依赖，请核对包名和来源。'))
        const pkg=el('input')
        pkg.placeholder='包名==版本号'
        add(pkg)
@@ -577,7 +637,6 @@
    range('面板不透明度',state,'opacity',48,100,'%',applyStyle)
    $('#detail input[type=range]').onchange=()=>post('style',{tint:state.tint,opacity:state.opacity})
    toggle('流体动效',state,'motion',()=>post('motion',state.motion))
-   detail.append(btn('切换到经典菜单',()=>post('classic'),'row'))
  }
  function applyStyle(){
    document.documentElement.style.setProperty('--mint',['#96ffe5','#9cdcff','#d5b8ff'][state.tint])
@@ -599,7 +658,7 @@
    detail.append(el('p','','按需核验会把低风险操作留到空闲时确认。严格核验会在前台等待结果。下个任务生效。'))
    const help={on:current.onlineHelp}
    toggle('遇到困难时查阅官方帮助',help,'on',()=>post('onlineHelp',help.on))
-   detail.append(el('p','','优先使用本地指南。开启后可用预设的软件名和功能词查询官方支持网站，不提交你的文件名和对话。'))
+   detail.append(el('p','','优先查本机指南，再用预设的软件名和功能词查官方帮助。启用独立浏览器后，还可通过必应查找公开资料。'))
  }
  screens[7]=()=>{
    toggle('完成提示音',state,'sound',()=>setConfig({sound:state.sound}))

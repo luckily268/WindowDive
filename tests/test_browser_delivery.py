@@ -396,6 +396,15 @@ def test_long_page_target_capture(tmp_path):
     site.mkdir()
     (site / "index.html").write_text('<meta charset="utf-8">' + ''.join(
         f'<h2>Item {i} &yen;{4000+i}</h2>' for i in range(45)), encoding="utf8")
+    (site / "lazy.html").write_text("""
+        <style>body {margin:0} section {height:68vh}</style>
+        <section>First</section><section>Middle</section>
+        <script>
+          window.addEventListener('scroll', () => setTimeout(() => {
+            document.body.insertAdjacentHTML('beforeend', '<section><h2>Lazy result 42</h2></section>');
+          }, 80), {once: true});
+        </script>
+    """, encoding="utf8")
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
     Thread(target=server.serve_forever, daemon=True).start()
 
@@ -425,6 +434,13 @@ def test_long_page_target_capture(tmp_path):
             with Image.open(tmp_path / evidence[0]["file"]) as element, Image.open(
                     tmp_path / evidence[2]["file"]) as full:
                 assert full.height > element.height * 40
+            view = await browser.run(f"打开 http://127.0.0.1:{server.server_port}/lazy.html", evidence)
+            assert "向下滚动" in view and "Lazy result" not in view
+            view = await browser.run("向下滚动", evidence)
+            assert "Lazy result 42" in view and "下方还有内容" in view
+            last = await browser.run("向下滚动", evidence)
+            assert "已到当前页底" in last
+            assert "Lazy result" not in await browser.run("向上滚动", evidence)
 
     try:
         asyncio.run(collect())
@@ -483,6 +499,83 @@ def test_snapshot_exposes_only_current_click_token(tmp_path):
         with pytest.raises(SkillError):
             asyncio.run(browser.run("点击 " + stale, []))
     assert browser.call.await_count == 2
+
+
+def test_snapshot_shows_product_data_and_defers_sidebar(tmp_path):
+    browser = Browser(None, tmp_path)
+    raw = ('- Page URL: https://example.org/\n- complementary [ref=e1]:\n'
+           + ''.join(f'  - link "Category {i}" [ref=e{i + 10}]\n' for i in range(50))
+           + '''- main [ref=f1e1] [box=0,0,900,400]:
+  - link "Mountain" [ref=f1e2] [cursor=pointer] [box=1,2,3,4]:
+    - /url: /book
+  - paragraph [ref=f1e3] [box=0,0,90,22]: £23.21
+  - paragraph [ref=f1e4]:
+    - generic [ref=f1e5]: \uf00c
+    - text: In stock (3 available)
+  - textbox "Private" [ref=f1e6]:
+    - text: secret-value
+  - combobox [ref=f1e7]: other-secret
+  - text: Password hidden
+''')
+    browser.call = AsyncMock(return_value=raw)
+    view = asyncio.run(browser.run("快照", []))
+    assert view.index("Mountain") < view.index("£23.21") < view.index("In stock") < view.index("Category")
+    assert all(value not in view for value in ("secret", "Private", "Password", "/url", "\uf00c", "[box="))
+    assert "快照 2" in view and len(browser.refs) <= 24
+    price = asyncio.run(browser.run("查找 £", []))
+    assert "£23.21" in price and list(browser.refs.values()) == ["f1e3"]
+    assert "3 available" in asyncio.run(browser.run("查找 IN STOCK", []))
+    assert not browser.refs
+    assert "Category 49" in asyncio.run(browser.run("查找 Category 49", []))
+
+
+def test_scroll_only_uses_fixed_operations_and_visible_content(tmp_path):
+    browser = Browser(None, tmp_path)
+    browser.source = "https://example.org/"
+    browser.refs = {"deadbeef:e11": "e11"}
+    browser.call = AsyncMock(side_effect=["### Result\n[640,800,1440]\n### Ran Playwright code",
+        '''- Page URL: https://example.org/
+- paragraph [ref=e11] [box=0,-60,20,50]:
+  - text: old
+- paragraph [ref=e12] [box=0,-10,20,30]: overlap
+- paragraph [ref=e13] [box=0,799,20,30]: visible
+- paragraph [ref=e14] [box=0,801,20,30]: later'''])
+    view = asyncio.run(browser.run("向下滚动", []))
+    assert "old" not in view and "later" not in view and "overlap" in view and "visible" in view
+    assert "已到当前页底" in view
+    for query in ("点击 deadbeef:e11", "向下滚动 9000", "向上滚动 alert()"):
+        with pytest.raises(SkillError):
+            asyncio.run(browser.run(query, []))
+    assert browser.call.await_count == 2
+    assert "window.scrollBy" in browser.call.await_args_list[0].args[1]["function"]
+
+
+def test_long_article_preserves_paragraph_and_search_context(tmp_path):
+    browser = Browser(None, tmp_path)
+    text = "正文" * 2500 + "结论：已通过"
+    browser.call = AsyncMock(return_value=f'- Page URL: https://example.org/\n- paragraph [ref=e1]: {text}')
+    first = asyncio.run(browser.run("快照", []))
+    assert "快照 2" in first and len(browser.refs) == 1
+    assert "结论：已通过" in asyncio.run(browser.run("快照 2", []))
+    assert not browser.refs
+    assert "结论：已通过" in asyncio.run(browser.run("查找 已通过", []))
+    assert browser.labels["e1"].endswith(text)
+
+
+def test_snapshot_paging_is_read_only_and_expires_previous_tokens(tmp_path):
+    browser = Browser(None, tmp_path)
+    browser.call = AsyncMock(return_value='- Page URL: https://example.org/\n' + ''.join(
+        f'- heading "Result {i}" [ref=e{i}]\n' for i in range(25)))
+    first = asyncio.run(browser.run("快照", []))
+    old = next(iter(browser.refs))
+    second = asyncio.run(browser.run("快照 2", []))
+    assert "Result 24" not in first and "Result 24" in second and len(browser.refs) == 1
+    assert "快照 3" not in second
+    for query in ("点击 " + old, "快照 0", "快照 -1", "快照 2 点击 e1", "快照 10000"):
+        with pytest.raises(SkillError):
+            asyncio.run(browser.run(query, []))
+    assert browser.call.await_count == 2
+    assert all(call.args[0] == "browser_snapshot" for call in browser.call.await_args_list)
 
 
 def collect_product_pages(tmp_path):

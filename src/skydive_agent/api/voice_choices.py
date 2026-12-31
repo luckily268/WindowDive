@@ -1,8 +1,40 @@
 """Windows companion only. Keep candidate lists, file identities and the dictionary local."""
 import asyncio
+import os
 import sqlite3
 from ..actions.voice_targets import VoiceTargets, TargetResult, CHOICE_TTL
 from ..windows_skills import home
+
+
+def _document_windows(filename, *, scan):
+    """Keep only matching window handles, never titles, screenshots or contents."""
+    if os.name != "nt" or not filename:
+        return set(), None
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    user = ct.WinDLL("user32")
+    user.GetForegroundWindow.restype = wt.HWND
+    active = user.GetForegroundWindow()
+    matched = set()
+    buf = ct.create_unicode_buffer(1024)
+    name = filename.casefold()
+
+    @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def observe(hwnd, _):
+        h = wt.HWND(hwnd)
+        if not user.IsWindowVisible(h) or user.IsIconic(h) or not user.GetWindowTextW(h, buf, len(buf)):
+            return True
+        title = buf.value.casefold()
+        if title == name or title.startswith((name + " - ", name + " — ", name + " – ")):
+            matched.add(hwnd)
+        return True
+
+    if scan:
+        if not user.EnumWindows(observe, 0):
+            return None, None
+    elif active:
+        observe(active, 0)
+    return matched, active if active in matched else None
 
 
 class VoiceChoices:
@@ -144,11 +176,24 @@ class VoiceChoices:
                 rows = [f"{i}. {item}" for i, item in enumerate(result.choices, 1)]
                 answer = "\n".join([answer, *rows])
             elif result.kind == "open":
+                status = "cancelled"
                 if generation != self._speech_cancel_gen or not self._names_allowed():
                     return False
                 try:
+                    before, focused = await asyncio.to_thread(_document_windows, result.filename, scan=True)
                     answer = await self._open_target(result, generation)
                     status = "executed"
+                    # A successful shell dispatch can still leave an app chooser
+                    # or another file in front. Never launch twice to verify it.
+                    for delay, scan in ((0, False), (.08, False), (.16, True), (.32, False), (.55, True)):
+                        await asyncio.sleep(delay)
+                        if generation != self._speech_cancel_gen or not self._names_allowed():
+                            break
+                        visible, active = await asyncio.to_thread(_document_windows, result.filename, scan=scan)
+                        if before is not None and visible and (visible - before or (active and active != focused)):
+                            answer = f"已打开 {result.filename}。"
+                            status = "completed"
+                            break
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     answer = str(exc) if isinstance(exc, ValueError) else "未能打开文档，请检查文件和默认应用。"
                     status = "error"

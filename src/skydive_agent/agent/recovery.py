@@ -22,6 +22,7 @@ _STRATEGIES = {
     "dismiss": "正在核对遮挡目标的弹层",
     "back": "正在核对上一个页面",
     "alternate": "正在尝试其他入口",
+    "scroll": "当前内容未显示完整，正在滚动查看",
     "other_step": "正在处理不依赖当前步骤的事项",
     "help": "正在查阅操作帮助",
 }
@@ -73,6 +74,8 @@ def obstacle(text):
         return "dismiss", text
     if re.search(r"仍在加载|页面正在加载|加载尚未完成|still loading", text, re.I):
         return "wait", text
+    if re.search(r"下方还有内容|列表未显示完整|内容被截断|below the fold|cut off at the bottom", text, re.I):
+        return "scroll", text
     if re.search(r"不(?:知道|清楚)如何|不熟悉.{0,16}(?:功能|操作)|需要查阅.{0,20}(?:教程|文档|帮助)|"
                  r"unknown (?:feature|procedure)|need documentation", text, re.I):
         return "help", text
@@ -168,6 +171,7 @@ class GoalRecovery:
             "back": "Only use the visible Back control after verifying this is a wrong turn.",
             "other_step": f"Try a different independent ready milestone from {ready}. Return to the gap later.",
             "alternate": "Try a different visible menu, tab or scroll to find the target.",
+            "scroll": "Scroll one overlapping screen within the relevant pane. Inspect the result before continuing.",
             "help": "Use the reference to locate the requested feature on the original screen.",
         }[method]
         return frame, ("Resume the ORIGINAL goal. Verify the intended window and latest screen. "

@@ -10,7 +10,7 @@ from pathlib import Path
 import os
 import time
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 
 def task_progress(plan):
@@ -32,6 +32,10 @@ def task_progress(plan):
 def elapsed_label(seconds):
     elapsed = max(0, int(seconds))
     return f"{elapsed//60:02d}:{elapsed%60:02d}"
+
+
+def _caption_key(text):
+    return " ".join(text.split()).rstrip("。.!！…")
 
 
 @dataclass
@@ -57,7 +61,7 @@ class Stack:
         self.current = ""
         self.parts = []
 
-    def update(self, kind, data, now):
+    def update(self, kind, data, now, *, separate=False):
         if kind == "task.review":
             for item in reversed(self.items):
                 if item.key == str(data["task_id"]) and item.progress == "已执行 · 待核实":
@@ -91,7 +95,8 @@ class Stack:
                 self.update("task.plan", {"status": "已执行 · 待核实"}, now)
             elif self.items and self.items[-1].key == self.current:
                 item = self.items[-1]
-                item.progress = "" if self.parts else "已完成"
+                item.progress = ({"choose_file": "请选择文件", "needs_input": "等待补充信息"}.get(data.get("outcome"))
+                                 or ("已完成" if data.get("outcome") == "completed" and not self.parts else ""))
             self.finish(now)
             return
         if kind == "task.plan":
@@ -106,14 +111,28 @@ class Stack:
         elif kind in ("say", "say.preview"):
             if not data.strip() or data.startswith("Opening "):
                 return
+            if separate and self.items and (self.parts or not self.current):
+                previous = self.items[-1]
+                if previous.key == self.current or (not self.current and previous.key.startswith("notice-")):
+                    last, incoming = _caption_key(previous.text), _caption_key(data)
+                    if incoming and (last == incoming or (kind == "say.preview" and last.startswith(incoming))):
+                        return
             progress = ""
         else:
             return
         if not self.current:
             self.serial += 1
             self.current = f"notice-{self.serial}"
+        # The orb lists successive utterances separately. Keep partial text and
+        # the live plan on the newest row, never duplicating a streamed reply.
+        carry = ""
+        if separate and kind in ("say", "say.preview") and self.parts and self.items:
+            previous = self.items[-1]
+            previous.finished = now
+            carry, previous.progress = previous.progress, ""
+            self.parts = []
         if not self.items or self.items[-1].key != self.current or self.items[-1].finished is not None:
-            self.items.append(Reply(self.current, now))
+            self.items.append(Reply(self.current, now, progress=carry))
             self.items = self.items[-3:]
         item = self.items[-1]
         if progress:
@@ -201,7 +220,39 @@ def card(text, width, height, size):
     return image
 
 
+@lru_cache(maxsize=12)
+def orb_card(text, width, height, size):
+    """White captions on a black pill, followed by a separate status dot."""
+    face = font(size)
+    margin = round(size * .35)
+    pad, dot, gap = round(size * .85), round(size * .89), round(size * .52)
+    line_h = round(size * 1.45)
+    available = width - margin*2 - dot - gap
+    rows = lines_for(text, face, available - 2*pad, max(1, (height - 2*margin - size) // line_h))
+    w = min(available, math.ceil(max(face.getlength(row) for row in rows)) + 2*pad)
+    h = len(rows)*line_h + round(size*.92)
+    bounds = (w + gap + dot + 2*margin, h + 2*margin)
+    mask = Image.new("L", tuple(v * 3 for v in bounds))
+    draw = ImageDraw.Draw(mask)
+    x, y = 3*margin, 3*margin
+    draw.rounded_rectangle((x, y, x+3*w-1, y+3*h-1), radius=min(h*1.5, size*3.6), fill=255)
+    x += (w + gap)*3
+    y += (h-dot)*3//2
+    draw.ellipse((x, y, x+3*dot-1, y+3*dot-1), fill=255)
+    mask = mask.resize(bounds, Image.Resampling.LANCZOS)
+    image = Image.new("RGBA", bounds)
+    image.putalpha(mask.filter(ImageFilter.GaussianBlur(margin*.65)).point(lambda a: a*.18))
+    image.paste((0, 0, 0, 255), mask=mask)
+    draw = ImageDraw.Draw(image)
+    for n, row in enumerate(rows):
+        draw.text((margin+pad, margin+(h-(len(rows)-1)*line_h)//2+n*line_h),
+                  row, font=face, anchor="lm", fill="white")
+    return image
+
+
 class Bubbles(Stack):
+    WIPE = .26
+
     def __init__(self, root, scale):
         super().__init__()
         self.root = root
@@ -209,11 +260,24 @@ class Bubbles(Stack):
         self.surface = None
         self.last = None
         self.tick_at = 0
+        self.presented = self.retiring = None
+
+    def next_command(self, now):
+        """Retire the visible stack once per new task, never on a progress event."""
+        if self.presented is not None:
+            self.retiring = (now, *self.presented)
+        self.presented = None
+        self.items.clear()
+        self.finish(now)
+
+    def animating(self, now):
+        return self.retiring is not None or any(now - item.born < .4 for item in self.items)
 
     def hide(self):
         if self.surface and self.last:
             ct.WinDLL("user32").ShowWindow(self.surface.hwnd, 0)
         self.last = None
+        self.presented = None
 
     def present(self, image, x, y):
         if not self.surface:
@@ -237,8 +301,20 @@ class Bubbles(Stack):
             user.ShowWindow(hwnd, 4)
         self.surface.show(image, x, y)
 
-    def tick(self, rect, now):
-        self.expire(now)
+    def tick(self, rect, now, *, orb=False):
+        if not orb:
+            self.expire(now)
+        elif self.retiring:
+            start, previous, x, y = self.retiring
+            elapsed = (now-start)/self.WIPE
+            if elapsed < 1:
+                frame = previous.copy()
+                frame.paste((0, 0, 0, 0), (0, 0, round(frame.width*max(0, elapsed)), frame.height))
+                self.present(frame, x, y)
+                return
+            self.retiring = None
+            for item in self.items:
+                item.born = max(item.born, start+self.WIPE)
         if not rect or not self.items:
             self.hide()
             return
@@ -246,7 +322,7 @@ class Bubbles(Stack):
         self.tick_at = now
         left, top, right, bottom = monitor_area(rect)
         size = max(14, round(17*self.scale))
-        gap = size//2
+        gap = max(2, size//6) if orb else size//2
         center = (rect[0] + rect[2])//2
         above = rect[1] - top - 2*gap
         below = bottom - rect[3] - 2*gap
@@ -258,15 +334,17 @@ class Bubbles(Stack):
         visible = []
         for i, item in enumerate(reversed(self.items)):
             heading = item.progress
-            if heading and item.finished is None:
+            if orb and item.text and heading.endswith(item.text):
+                heading = heading[:-len(item.text)].rstrip(" ·")
+            if heading and item.finished is None and not orb:
                 heading = f"{elapsed_label(now - item.born)}  {heading}"
             content = "\n".join(filter(None, (heading, item.text)))
             visible.append(content)
             reserve = (len(self.items)-i-1)*(size*3 + gap)
-            frame = card(content, width, max(size*3, space-offset-reserve), size)
+            frame = (orb_card if orb else card)(content, width, max(size*3, space-offset-reserve), size)
             item.distance += (offset-item.distance)*(1-math.exp(-dt*17))
-            alpha = item.alpha(now)
-            distance = round(item.distance - 10*(1-alpha))
+            alpha = min(1, max(0, (now-item.born)/self.WIPE)) if orb else item.alpha(now)
+            distance = round(item.distance if orb else item.distance - 10*(1-alpha))
             layers.append((frame, distance, round(alpha*255)))
             offset += frame.height + gap
         w = max(layer[0].width for layer in layers)
@@ -274,14 +352,19 @@ class Bubbles(Stack):
         x = max(left+gap, min(right-gap-w, center-w//2))
         y = rect[3]+gap if under else rect[1]-gap-h
         y = max(top, min(bottom-h, y))
-        state = (x, y, under, tuple(visible), tuple((d, a) for _,d,a in layers))
+        state = (x, y, under, orb, tuple(visible), tuple((d, a) for _,d,a in layers))
         if state == self.last:
             return
         image = Image.new("RGBA", (w, h))
         for frame, d, a in reversed(layers):
-            if a != 255:
+            if orb and a != 255:
+                frame = frame.copy()
+                frame.paste((0, 0, 0, 0), (round(frame.width*a/255), 0, frame.width, frame.height))
+            elif a != 255:
                 frame = frame.copy()
                 frame.putalpha(frame.getchannel("A").point(lambda v: v*a//255))
-            image.alpha_composite(frame, ((w-frame.width)//2, d+12 if under else h-d-frame.height-12))
+            image.alpha_composite(frame, ((w-frame.width) if orb else (w-frame.width)//2,
+                                          d+12 if under else h-d-frame.height-12))
         self.present(image, x, y)
+        self.presented = (image, x, y) if orb else None
         self.last = state

@@ -46,6 +46,7 @@ from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .receipts import ReceiptBook, TRACKED, valid_id
+from .minicpm import MiniCPMForeground
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -662,6 +663,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._utterance_emitted_ink: bool = False
         self._esc_monitor: GlobalEscMonitor | None = None
         self._realtime: RealtimeSessionBridge | None = None
+        self.foreground: MiniCPMForeground | None = None
+        self._foreground_consent = None
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
         # and per-session LLM headers/image-dedup tracking (reusing the HTTP pool + ASR client).
@@ -703,7 +706,47 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
+    def _foreground_allowed(self) -> bool:
+        cfg = self.runtime.cfg
+        return (self._foreground_consent == (cfg.minicpm, cfg.llm.vision) and cfg.minicpm.enabled
+                and cfg.asr.mode == "local" and cfg.llm.dialect == "deepseek"
+                and {"minicpm_duplex_v1", "desktop_consent_v1", "task_plan_v1"} <= self.client_capabilities
+                and self._local_windows_capture() and self._skills_allowed())
+
+    def _opt_in(self, data):
+        # Global configuration alone must never start a cloud microphone or screen.
+        self._foreground_consent = None
+        if data.get("minicpm") is not True:
+            return True
+        cfg = self.runtime.cfg.minicpm
+        if (data.get("minicpm_screen") is cfg.screen and data.get("minicpm_background") is cfg.background
+                and data.get("minicpm_region") == cfg.region
+                and data.get("minicpm_vision", "") == self.runtime.cfg.llm.vision.base_url):
+            self._foreground_consent = cfg, self.runtime.cfg.llm.vision
+            if self._foreground_allowed():
+                return True
+        self._foreground_consent = None
+        return False
+
+    async def _end_foreground(self):
+        self._foreground_consent = None
+        current, self.foreground = self.foreground, None
+        if current:
+            await current.close()
+            if not self.ending:
+                await self.emit("live.audio.clear")
+
+    def _begin_foreground(self):
+        if self._foreground_allowed() and self.live_on and not self.foreground:
+            self.foreground = MiniCPMForeground(self)
+            self.foreground.start()
+
     async def notify_config_updated(self) -> None:
+        if self._foreground_consent and not self._foreground_allowed():
+            await self._end_foreground()
+            self.live_on = False
+            self._reset_voice_input()
+            await self.emit("live.state", on=False)
         if self.wake_standby and not self._can_listen_for_wake():
             self._reset_voice_input()
             await self.emit("live.state", on=False)
@@ -974,6 +1017,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
         async def _finalize_rec(tid: str, rec: dict[str, Any]) -> None:
             rec["state"] = final_state
+            if self.foreground and self.foreground.config.background:
+                self.foreground.outcome(tid, eff_outcome)
             rec["outcome"] = eff_outcome
             if reason:
                 rec["reason"] = reason
@@ -1098,6 +1143,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 if "pet_subtitles" in self.client_capabilities:
                     await self.emit("say.preview", text=ev.data["text"])
             elif ev.type == "task.plan":
+                if self.foreground and ev.data.get("permission"):
+                    await self.emit("live.audio.clear")
                 await self.emit("task.plan", task_id=self._active_task_id, **ev.data)
             elif ev.type == "skill.result":
                 await self.emit("say", text=ev.data["text"])
@@ -1265,7 +1312,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         match_note = ""
         opened_document = False
         private_document = None
+        from ..agent.routing import multiple_documents
+        # An alias resolves to one file only. Never consume a batch as one name.
         if (source in ("voice", "text") and not restored and not queued and self._names_allowed()
+                and (selection or not multiple_documents(goal))
                 and self.runtime.is_idle and not self._active_task_id):
             resolved = await self._resolve_target(goal, source, selection)
             if resolved is None:
@@ -1388,6 +1438,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             await self.runtime.begin_policy(policy, goal)
         self.runtime.desktop_consent = eligible and "desktop_consent_v1" in self.client_capabilities
         self.runtime.plan = Plan(goal, tool_requested=tool_requested) if planned else None
+        if self.runtime.plan and multiple_documents(goal):
+            self.runtime.plan.review_required = True
         if private_document:
             self.runtime.plan = Plan(goal)
             self.runtime.plan.direct = private_document.kind == "open"
@@ -1698,6 +1750,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             self.wake_standby = False
             self.live_on = True
             self._watch_paused_by_escape = False
+            self._begin_foreground()
             await self.emit("live.state", on=True, awakened=True)
             await self.set_label("Listening")
             return text[prefix.end():].strip(), ev.elapsed_ms
@@ -1738,6 +1791,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     transcript, elapsed_ms = await self._wake_command(pcm16k)
                     if not transcript:
                         return  # No transcript, task, history or model call for ambient speech.
+                    if self.foreground:
+                        await self.foreground.wake_request(transcript)
+                        return
                 else:
                     asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                     transcript, elapsed_ms = asr_ev.text.strip(), asr_ev.elapsed_ms
@@ -1859,6 +1915,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
                     return
                 pcm16k = resample_pcm16(payload, 24000, self.runtime.cfg.vad.sample_rate)
+                if self.foreground:
+                    if self.foreground.active():
+                        await self.foreground.feed(payload, pcm16k)
+                    return
                 if not self._audio_logged_nonzero:
                     from ..audio.vad import rms_dbfs
                     db = rms_dbfs(pcm16k)
@@ -1953,6 +2013,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     self.runtime.online_help = d["online_help"] is True
                 return
         if etype == "session.create":
+            if self._foreground_consent:
+                await self._end_foreground()
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
@@ -1971,6 +2033,14 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            # Only the local Windows driver opts in. Recheck consent at each
+            # dispatch, including direct MiniCPM operations and skill installs.
+            self.runtime.auto_approve_tasks = (
+                self._skills_allowed if d.get("auto_approve_tasks") is True
+                and d.get("drive_consent") is True and isinstance(caps, list)
+                and "desktop_consent_v1" in self.client_capabilities and self._skills_allowed()
+                else None
+            )
             self.runtime.online_help = d.get("online_help") is True and self._skills_allowed()
             self.runtime.defer_review = (self._defer_review if "idle_review_v1" in self.client_capabilities
                                          and self._skills_allowed() and hasattr(self.runtime.llm, "verify_outcome")
@@ -2068,6 +2138,11 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
+                    if self._foreground_consent:
+                        self.live_on = False
+                        await self._end_foreground()
+                        self._reset_voice_input()
+                        await self.emit("live.state", on=False)
                     await self._clear_choices()
                     self.runtime.online_help = False
                     self._interrupt_review(discard=True)
@@ -2135,19 +2210,28 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return
 
         if etype == "live.start":
+            if self.foreground:
+                await self._end_foreground()
+            if not self._opt_in(d):
+                self.live_on = False
+                self._reset_voice_input()
+                await self.emit("live.state", on=False)
+                await self.emit("say", text="无法启用 MiniCPM-o，请检查本机语音和模型设置。", task_id="")
+                return
             if self.wake_standby:
                 self._reset_voice_input()
             else:
                 self.runtime.vad.reset()
             self.live_on = True
             self._watch_paused_by_escape = False
+            self._begin_foreground()
             if hasattr(self.runtime.asr, "prewarm"):
                 asyncio.create_task(self._prewarm_asr())
             asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
             await self.emit(
                 "live.state",
                 on=True,
-                provider=f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
+                provider="MiniCPM-o-5.5" if self.foreground else f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
                 fps=1.0,
             )
             await self.set_label("Listening")
@@ -2155,8 +2239,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
         if etype in ("live.stop", "live.standby"):
             self.live_on = False
+            await self._end_foreground()
             self._reset_voice_input()
-            self.wake_standby = etype == "live.standby" and self._can_listen_for_wake()
+            self.wake_standby = etype == "live.standby" and self._can_listen_for_wake() and self._opt_in(d)
             if etype == "live.stop" and d.get("reason") == "idle_timeout":
                 # Input expiry must not cancel a realtime turn or stop an active watch.
                 await self.emit("live.state", on=False, standby=False)
@@ -2186,6 +2271,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return
 
         if etype == "computer.input.nack":
+            if self.foreground:
+                self.live_on = False
+                await self._end_foreground()
+                await self.emit("live.state", on=False)
             await self._clear_choices()
             self._discard_pending_speech()
             scope = str(d.get("scope", "user"))
@@ -2257,7 +2346,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return
 
         # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
-        if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
+        if self.foreground or not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
             return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
@@ -2346,6 +2435,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
         while True:
             await asyncio.sleep(0.65)
+            if self.foreground:
+                continue  # The duplex sender owns the capture clock.
             if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
                 continue
             # Do not compete with slow-thinking frame recorder; only poll when idle or waiting in fast stream
@@ -2395,6 +2486,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         asyncio.create_task(self._handle_global_esc(is_double))
 
     async def _handle_global_esc(self, is_double: bool) -> None:
+        if self.foreground:
+            self.live_on = False
+            await self._end_foreground()
+            await self.emit("live.state", on=False)
         self._watch_paused_by_escape = True
         self._discard_pending_speech()
         if self._realtime is not None:
@@ -2432,6 +2527,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             pass
         finally:
             self.ending = True
+            await self._end_foreground()
             if timer := getattr(self, "_choice_timer", None):
                 timer.cancel()
             self._interrupt_review(discard=True)

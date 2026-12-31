@@ -30,7 +30,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig, sanitize_ascii_field
+from ..config import AppConfig, MiniCPMConfig, VisionConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
@@ -196,6 +196,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "model": rt.cfg.llm.model,
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
+                "minicpm": rt.cfg.minicpm.public(),
+                "vision": {"enabled": rt.cfg.llm.vision.enabled, "base_url": rt.cfg.llm.vision.base_url,
+                           "model": rt.cfg.llm.vision.model, "has_api_key": bool(rt.cfg.llm.vision.api_key)},
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
@@ -221,6 +224,32 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def update_config(req: Request) -> JSONResponse:
         body = await req.json()
+        foreground = None
+        vision = None
+        if "vision" in body:
+            if not _is_loopback_request(req) or req.headers.get("origin"):
+                return JSONResponse({"error": "Windows client only"}, status_code=403)
+            try:
+                vision = VisionConfig.parse(body["vision"])
+            except ValueError:
+                return JSONResponse({"error": "Invalid vision settings"}, status_code=400)
+        if "minicpm" in body:
+            if not _is_loopback_request(req) or req.headers.get("origin"):
+                return JSONResponse({"error": "Windows client only"}, status_code=403)
+            incoming = body["minicpm"]
+            if (not isinstance(incoming, dict)
+                    or any(type(incoming.get(k, False)) is not bool for k in ("enabled", "screen", "background"))
+                    or incoming.get("region", "cn") not in ("cn", "global")
+                    or not isinstance(incoming.get("api_key", ""), str)):
+                return JSONResponse({"error": "Invalid MiniCPM settings"}, status_code=400)
+            enabled = incoming.get("enabled", False)
+            key = incoming.get("api_key", "").strip() if enabled else ""
+            if enabled and (not key or len(key) > 4096 or not key.isascii()
+                            or not key.isprintable() or " " in key):
+                return JSONResponse({"error": "Invalid ModelBest API key"}, status_code=400)
+            foreground = MiniCPMConfig(enabled=enabled, api_key=key, region=incoming.get("region", "cn"),
+                                       screen=enabled and incoming.get("screen", False),
+                                       background=enabled and incoming.get("background", False))
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}
         thinking_mode = llm_in.get("thinking_mode", body.get("thinking_mode", rt.cfg.llm.thinking_mode))
         if thinking_mode not in ("auto", "on", "off"):
@@ -270,6 +299,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            if foreground is not None:
+                r.cfg.minicpm = foreground
+            if vision is not None:
+                r.cfg.llm.vision = vision
             r.cfg.llm.thinking_mode = thinking_mode
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
@@ -531,6 +564,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             sess.runtime.cfg.agent.device_target = rt.cfg.agent.device_target
             sess.runtime.cfg.agent.adb_serial = rt.cfg.agent.adb_serial
             sess.runtime.sync_target_prompt()
+            if sess.foreground or sess._foreground_consent:
+                await sess.notify_config_updated()
             sess._local_watch_prev_gray = None
             if rt._resolved_target() == "android":
                 sess.latest_app_frame = None

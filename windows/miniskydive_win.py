@@ -45,9 +45,11 @@ from skydive_agent.actions.windows_executor import (
 )
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.api.receipts import PendingInputs
-from skydive_agent.audio.voiceprint import Profile, VoiceGate
+from skydive_agent.audio.playback import RealtimePlayback
+from skydive_agent.audio.voiceprint import Profile, VoiceGate, _protect
 from skydive_agent.types import ScreenFrame
 from skydive_agent import __version__
+from skydive_agent.config import VisionConfig
 from skydive_agent.windows_updates import check_release, download_setup, verified
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -153,12 +155,70 @@ def _save_win_settings(data: dict[str, Any]) -> bool:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         existing = _load_saved_win_settings()
+        existing.pop("classic_menu", None)
         existing.update({k: v for k, v in data.items() if v is not None})
         p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
         return True
     except Exception as exc:
         print(f"[WIN-SETTINGS] Persist warning: {exc}", flush=True)
         return False
+
+
+def _local_runtime(ws_url: str) -> bool:
+    return urlsplit(ws_url).hostname in ("127.0.0.1", "::1", "localhost")
+
+
+def _minicpm_config(data: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+    """Separate ModelBest's runtime key from the settings written to disk."""
+    token = data.pop("minicpm_api_key", "").strip()
+    region = "global" if data.get("minicpm_region") == "global" else "cn"
+    enabled = (data.get("minicpm_enabled") is True and data.get("dialect") == "deepseek"
+               and data.get("asr_mode") == "local" and data.get("device_target") == "windows")
+    background = enabled and data.get("minicpm_background") is True
+    screen = enabled and data.get("minicpm_screen") is True
+    data.update(minicpm_enabled=enabled, minicpm_region=region,
+                minicpm_background=background, minicpm_screen=screen)
+    if region != previous.get("minicpm_region", "cn"):
+        # Never reuse a credential at a different endpoint.
+        data["minicpm_key_dpapi"] = ""
+    if enabled:
+        if token:
+            if not token.isascii() or not all(32 < ord(c) < 127 for c in token):
+                raise ValueError("请检查 ModelBest 密钥格式")
+            data["minicpm_key_dpapi"] = _protect(token.encode("ascii")).hex()
+        else:
+            ciphertext = data.get("minicpm_key_dpapi", previous.get("minicpm_key_dpapi"))
+            if not ciphertext:
+                raise ValueError("请填写对应地区的 ModelBest 密钥")
+            token = _protect(bytes.fromhex(ciphertext), decrypt=True).decode("ascii")
+    return dict(enabled=enabled, region=region, background=background, screen=screen,
+                api_key=token if enabled else "")
+
+
+def _vision_config(data, previous):
+    key = data.pop("vision_api_key", "").strip()
+    url = data.get("vision_url", "").strip().rstrip("/")
+    if url != previous.get("vision_url", "").rstrip("/"):
+        data["vision_key_dpapi"] = ""
+    if data.get("vision_enabled") is not True or data.get("dialect") != "deepseek":
+        data["vision_enabled"] = False
+        return {"enabled": False}
+    if key:
+        data["vision_key_dpapi"] = _protect(key.encode("ascii")).hex()
+    elif encrypted := data.get("vision_key_dpapi", previous.get("vision_key_dpapi")):
+        key = _protect(bytes.fromhex(encrypted), decrypt=True).decode("ascii")
+    config = dict(enabled=True, base_url=url, model=data.get("vision_model"), api_key=key)
+    VisionConfig.parse(config)
+    return config
+
+
+def _minicpm_consent(config: dict[str, Any], vision=None) -> dict[str, Any]:
+    """Each live request carries the local user's consent, never a global runtime key."""
+    if not config["enabled"]:
+        return {}
+    return {**({"minicpm_vision": vision["base_url"]} if vision and vision["enabled"] else {}),
+            "minicpm": True, "minicpm_region": config["region"],
+            "minicpm_screen": config["screen"], "minicpm_background": config["background"]}
 
 
 def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) -> float:
@@ -681,10 +741,11 @@ class MiniSkydiveWindowsClient:
             self.stop_btn.pack_forget()
 
     _mic_generation = 0
+    _duplex_consent: dict[str, Any] | None = None
 
     def _can_standby(self) -> bool:
         # Standby audio must never be sent to a remote WebSocket server.
-        return bool(self.panel and self.wake_word and urlsplit(self.ws_url).hostname in ("127.0.0.1", "::1", "localhost"))
+        return bool(self.panel and self.wake_word and _local_runtime(self.ws_url))
 
     @property
     def _mic_enabled(self) -> bool:
@@ -730,7 +791,7 @@ class MiniSkydiveWindowsClient:
             self._mute_mic(standby=self._can_standby())
         else:
             self._want_standby = False
-            self._post_net("json", {"type": "live.start", "data": {}})
+            self._post_net("json", {"type": "live.start", "data": self._duplex_consent or {}})
             self._reset_mic_deadline()
             self._apply_live_state(True, status_hint="Listening")
 
@@ -738,7 +799,7 @@ class MiniSkydiveWindowsClient:
         self._mic_generation += 1
         self._want_standby = standby and self._can_standby()
         self._apply_live_state(False, status_hint="Paused")
-        data = {"reason": "idle_timeout"} if idle else {}
+        data = {"reason": "idle_timeout"} if idle else (self._duplex_consent or {}) if self._want_standby else {}
         self._post_net("json", {"type": "live.standby" if self._want_standby else "live.stop", "data": data})
 
     def _receive_live_state(self, data: dict[str, Any]) -> None:
@@ -982,6 +1043,42 @@ class MiniSkydiveWindowsClient:
             pass  # Leave the locally saved values intact when the backend isn't ready.
 
     def _save_panel_settings(self, data: dict[str, Any]) -> None:
+        mini = None
+        vision = None
+        previous = _load_saved_win_settings()
+        if "vision_enabled" in data:
+            if data["vision_enabled"] and not _local_runtime(self.ws_url):
+                self.ui_queue.put(("saved", "独立视觉配置仅支持本机服务"))
+                return
+            try:
+                vision = _vision_config(data, previous) if _local_runtime(self.ws_url) else None
+            except (OSError, AttributeError, TypeError, ValueError):
+                self.ui_queue.put(("saved", "请检查视觉服务地址、模型名称和对应密钥"))
+                return
+        data.pop("vision_api_key", None)
+        consent = {}
+        restart_standby = paused = False
+        if "minicpm_enabled" in data:
+            local = _local_runtime(self.ws_url)
+            if data["minicpm_enabled"] and not local:
+                self.ui_queue.put(("saved", "MiniCPM 仅支持本机服务"))
+                return
+            new_key = bool(data.get("minicpm_api_key", "").strip() or data.get("vision_key_dpapi")
+                           or (vision and vision["enabled"] and previous.get("vision_model") != vision["model"]))
+            try:
+                mini = _minicpm_config(data, _load_saved_win_settings()) if local else None
+            except (OSError, AttributeError, TypeError, ValueError):
+                self.ui_queue.put(("saved", "保存失败，请重新填写对应地区的 ModelBest 密钥"))
+                return
+            data.pop("minicpm_api_key", None)
+            consent = _minicpm_consent(mini, vision) if mini else {}
+            if (self._duplex_consent or {}) != consent or new_key:
+                self._duplex_consent = None
+                restart_standby = self._want_standby and data.get("wake_word", False)
+                paused = self.live_on
+                if paused or self._want_standby:
+                    self._mute_mic()
+        generation = self._mic_generation
         if "wake_word" in data and not data["wake_word"] and self._want_standby:
             self._mute_mic()
         if "auto_update_check" in data:
@@ -997,7 +1094,11 @@ class MiniSkydiveWindowsClient:
 
         def save() -> None:
             persisted = _save_win_settings(data)
-            payload = dict(data)
+            payload = {k: v for k, v in data.items() if not k.startswith(("minicpm_", "vision_"))}
+            if vision is not None:
+                payload["vision"] = vision
+            if mini is not None:
+                payload["minicpm"] = mini
             if "capture_max_edge" in data and "capture_jpeg_quality" in data:
                 payload["capture"] = {
                     "max_edge": payload.pop("capture_max_edge"),
@@ -1006,12 +1107,14 @@ class MiniSkydiveWindowsClient:
                 self.max_edge = data["capture_max_edge"]
                 self.jpeg_quality = data["capture_jpeg_quality"]
             ok, _ = self._push_settings_to_backend(payload, data["device_target"])
+            if mini is not None and ok:
+                self.ui_queue.put(("minicpm_setting", (consent, restart_standby, generation)))
             if "wake_word" in data and (ok or persisted):
                 self.ui_queue.put(("wake_setting", data["wake_word"]))
             if not persisted:
                 msg = "已应用，但本机保存失败" if ok else "保存失败，请检查权限和连接"
             else:
-                msg = "已保存并应用" if ok else "已保存，本机服务未应用"
+                msg = ("已应用，请重新开麦" if paused else "已保存并应用") if ok else "已保存，本机服务未应用"
             self.ui_queue.put(("saved", msg))
 
         threading.Thread(target=save, daemon=True).start()
@@ -1554,13 +1657,17 @@ class MiniSkydiveWindowsClient:
             elif kind == "voice_failed":
                 self._mute_mic()
                 self._show_caption("声纹验证不可用，已关麦。请在语音与控制中重新录入。")
+            elif kind == "minicpm_setting":
+                self._duplex_consent, standby, generation = payload
+                if standby and generation == self._mic_generation and not self.live_on:
+                    self._mute_mic(standby=True)
             elif kind == "wake_setting":
                 changed = self.wake_word != payload
                 self.wake_word = bool(payload)
                 if changed and not self.live_on and not getattr(self.panel, "voice_setup", None):
                     self._mute_mic(standby=self.wake_word)
             elif self.panel and kind in ("connected", "say.preview", "task.shelf", "task.plan", "task.voice_update", "task.updated", "task.outcome", "task.review", "error", "action", "hearing",
-                                         "pet_action", "pet_action_end", "pet.transcript", "target.choices", "target.dictionary",
+                                         "pet_action", "pet_action_end", "pet.transcript", "orb.turn", "target.choices", "target.dictionary",
                                          "saved", "config", "level", "update_result", "update_progress", "update_download"):
                 previous = self.panel.new_version
                 self.panel.receive(kind, payload)
@@ -1648,17 +1755,33 @@ class MiniSkydiveWindowsClient:
             self.ui_queue.put(("hearing", active))
             if kind == "live.transcript" and getattr(self.panel, "native", None):
                 self.ui_queue.put(("pet.transcript", ((data.get("text") or "").strip(), not active)))
+            elif (kind == "live.transcript" and not active and self._duplex_consent
+                  and (data.get("text") or "").strip()):
+                self.ui_queue.put(("orb.turn", None))
             if kind == "live.transcript" and not active and not (data.get("text") or "").strip():
                 self.ui_queue.put(("error", "audio"))
         elif self.live_on:
             self.ui_queue.put(("status", "Hearing" if active else "Listening"))
 
     def _hydrate_saved_settings_to_backend(self) -> None:
+        self._duplex_consent = None
         saved = _load_saved_win_settings()
         if not saved:
             return
         http_base = self._http_base()
         cfg_payload: dict[str, Any] = {}
+        if _local_runtime(self.ws_url) and "vision_enabled" in saved:
+            try:
+                cfg_payload["vision"] = _vision_config(dict(saved), saved)
+            except (OSError, AttributeError, TypeError, ValueError):
+                self.ui_queue.put(("saved", "无法加载独立视觉密钥，请重新保存模型配置"))
+                return
+        if _local_runtime(self.ws_url) and "minicpm_enabled" in saved:
+            try:
+                cfg_payload["minicpm"] = _minicpm_config(dict(saved), saved)
+            except (OSError, AttributeError, TypeError, ValueError):
+                self.ui_queue.put(("say", "无法读取 ModelBest 密钥，请在模型配置中重新填写。"))
+                cfg_payload["minicpm"] = _minicpm_config({}, {})
         if saved.get("dialect"):
             cfg_payload["dialect"] = str(saved["dialect"])
         if saved.get("thinking_mode") in ("auto", "on", "off"):
@@ -1702,6 +1825,8 @@ class MiniSkydiveWindowsClient:
                     method="POST",
                 )
                 _NO_PROXY_OPENER.open(req2, timeout=3.0).read()
+            if "minicpm" in cfg_payload:
+                self._duplex_consent = _minicpm_consent(cfg_payload["minicpm"], cfg_payload.get("vision"))
         except Exception as exc:
             print(f"[WIN-SETTINGS] Startup hydrate warning: {exc}", flush=True)
 
@@ -1758,8 +1883,10 @@ class MiniSkydiveWindowsClient:
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
+                            "auto_approve_tasks": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1", "desktop_consent_v1", "input_receipts_v1", "voice_targets_v1"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "empty_transcript", "windows_skills_v1", "task_plan_v1", "task_shelf_v1", "pet_subtitles", "idle_review_v1", "desktop_consent_v1", "input_receipts_v1", "voice_targets_v1",
+                                             *(["minicpm_duplex_v1"] if _local_runtime(self.ws_url) else [])],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1770,10 +1897,10 @@ class MiniSkydiveWindowsClient:
                         },
                     }))
                     if self.live_on:
-                        await ws.send(json.dumps({"type": "live.start", "id": "win_live", "ts": 0.0, "data": {}}))
+                        await ws.send(json.dumps({"type": "live.start", "id": "win_live", "ts": 0.0, "data": self._duplex_consent or {}}))
                     elif getattr(self, "_want_standby", False):
                         # Do not open the device until the backend confirms local-only standby.
-                        await ws.send(json.dumps({"type": "live.standby", "data": {}}))
+                        await ws.send(json.dumps({"type": "live.standby", "data": self._duplex_consent or {}}))
                     else:
                         await ws.send(json.dumps({"type": "live.stop", "id": "win_live_stop", "ts": 0.0, "data": {}}))
                     # Keep pending input scoped to this socket.
@@ -1781,6 +1908,13 @@ class MiniSkydiveWindowsClient:
                     self.out_queue = out_queue
 
                     frames = _FramePublisher(ws, t0)
+                    playback = RealtimePlayback(
+                        active=lambda: self.live_on and bool(self._duplex_consent) and not self.stop_flag.is_set()
+                                       and getattr(self.panel, "minicpm_speaker", True),
+                        on_error=lambda: self.ui_queue.put(("say", "无法播放实时语音，请检查系统输出设备。仍可查看文字回复。")),
+                    )
+                    if self.panel:
+                        self.panel.clear_voice_output = playback.clear
                     speech_active = False
                     task_running = False
                     local_capture = False
@@ -1789,6 +1923,8 @@ class MiniSkydiveWindowsClient:
                         while not self.stop_flag.is_set():
                             kind, payload = await out_queue.get()
                             if kind == "json":
+                                if payload.get("type") in ("live.stop", "live.standby", "computer.input.nack"):
+                                    playback.clear()
                                 async with asyncio.timeout(10):
                                     await ws.send(json.dumps(payload))
                             elif kind == "bytes":
@@ -1904,6 +2040,7 @@ class MiniSkydiveWindowsClient:
                                                 self.ui_queue.put(("level", _mic_rms(pcm)))
                                             if rate_try != 24000:
                                                 pcm = resample_pcm16(pcm, rate_try, 24000)
+                                            pcm = playback.filter_mic(pcm)
                                             try:
                                                 pcm = await gate.feed(pcm)
                                             except Exception as exc:
@@ -1960,7 +2097,12 @@ class MiniSkydiveWindowsClient:
                             elif etype == "live.state":
                                 self._receive_live_state(d)
                                 if not self.live_on:
+                                    playback.clear()
                                     speech_active = False
+                            elif etype == "live.audio":
+                                playback.submit(d)
+                            elif etype == "live.audio.clear":
+                                playback.clear()
                             elif etype == "computer.label.updated":
                                 lbl = d.get("detail") or d.get("label") or ("Listening" if self.live_on else "Paused")
                                 if not self.live_on and str(lbl).lower() in ("idle", "listening"):
@@ -1972,7 +2114,8 @@ class MiniSkydiveWindowsClient:
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
                             elif etype in ("say", "say.preview"):
-                                self.ui_queue.put((etype, d if d.get("task_id") and self.panel else d.get("text", "")))
+                                structured = self.panel and (d.get("task_id") or d.get("voice_reply"))
+                                self.ui_queue.put((etype, d if structured else d.get("text", "")))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")
@@ -2068,6 +2211,9 @@ class MiniSkydiveWindowsClient:
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        playback.clear(close=True)
+                        if self.panel:
+                            self.panel.clear_voice_output = None
                         self.out_queue = None
                         for t in tasks:
                             t.cancel()

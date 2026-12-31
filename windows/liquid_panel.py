@@ -16,8 +16,10 @@ else:
 HOST = Path(__file__).parent / "liquid" / "out" / "LiquidPanel.exe"
 MODES = ("auto", "speed", "standard", "deep", "autonomous")
 TABS = ("对话", "任务", "设置")
-FIELDS = {"model", "url", "dialect", "thinking_mode", "asr_mode", "wake_word", "device_target",
+FIELDS = {"vision_enabled", "vision_url", "vision_model", "model", "url", "dialect", "thinking_mode", "asr_mode", "wake_word", "device_target",
+          "minicpm_enabled", "minicpm_region", "minicpm_screen", "minicpm_background",
           "virtual_cursor", "capture_max_edge", "capture_jpeg_quality", "auto_update_check"}
+SECRETS = {"vision_api_key", "token", "asr_api_key", "minicpm_api_key"}
 ENV = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
        "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
        "PROCESSOR_ARCHITECTURE", "COMSPEC", "USERNAME"}
@@ -50,7 +52,8 @@ def snapshot(v):
     if v.chat.active and len(code) == 3 and code.isdecimal():
         plan["voice"] = "语音说「授权 " + " ".join(code) + "」或「拒绝」"
     return dict(preview=v.preview, ready=v.ready, busy=bool(v.chat.active),
-                onlineHelp=getattr(v, "online_help", False), candidates=getattr(v, "target_choices", {}),
+                onlineHelp=getattr(v, "online_help", False), miniSpeaker=getattr(v, "minicpm_speaker", True),
+                candidates=getattr(v, "target_choices", {}),
                 voiceprintBound=v.voice_profile.path.exists() if v.voice_profile and v.mute and not v.preview else None,
                 enrollment=v.voice_setup.panel_state() if v.voice_setup else None,
                 live=v.live, standby=v.standby, hearing=v.hearing, notice=v.chat.notice,
@@ -308,6 +311,13 @@ class LiquidPanel:
             v.choose_reasoning(val)
         elif a == "review":
             v.choose_review(val)
+        elif a == "miniSpeaker" and type(val) is bool:
+            if v.preview or (v.save_menu and v.save_menu({"minicpm_speaker": val})):
+                v.minicpm_speaker = val
+                if not val and v.clear_voice_output:
+                    v.clear_voice_output()
+            else:
+                self.send(message="保存失败，请检查本地设置目录")
         elif a == "onlineHelp" and type(val) is bool:
             if v.preview or (v.save_menu and v.save_menu({"online_help": val})):
                 v.online_help = val
@@ -369,12 +379,12 @@ class LiquidPanel:
                     self.send(message="更换接口地址时请同时填写对应的新密钥")
                     return
             for key, text in val.items():
-                if key in FIELDS | {"token", "asr_api_key"} and isinstance(text, str):
+                if key in FIELDS | SECRETS and isinstance(text, str):
                     v.vars[key].set(text)
             if type(val.get("sound")) is bool:
                 v.chat.sound = val["sound"]
             v.save()
-            for key in ("token", "asr_api_key"):
+            for key in SECRETS:
                 v.vars[key].set("")
             self.send(message=v.tip)
         elif a == "style" and isinstance(val, dict):
@@ -384,8 +394,6 @@ class LiquidPanel:
                     v.glass_tint, v.glass_opacity = tint, opacity
         elif a == "motion" and type(val) is bool:
             v.menu_option("menu_motion", val)
-        elif a == "classic":
-            v.menu_option("classic_menu", True)
         elif a == "exit":
             self.close()
             v.close()

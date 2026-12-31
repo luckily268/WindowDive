@@ -20,7 +20,9 @@ _WINDOWS_RUN_BASH_HINT = (
 RECOVERY_ACTION = (
     "\nKeep working toward the entire request. Infer routine navigation and prerequisites. "
     "Do not wait for the user to specify clicks or how an app feature works. Escalate an unknown "
-    "procedure for help. Ask only about missing user choices or restricted actions. "
+    "procedure for help. If a public fact is missing, prefer relevant official sources when online "
+    "research is allowed. Never search for private text. Resume the original task and verify the outcome. "
+    "Ask only about missing user choices or restricted actions. "
     "If a blocking ad, promo, tour or tip has an explicit safe close control, emit a first line "
     "'# state: dismiss ad|关闭广告' (replace ad with ad/promo/tour/tip and use the exact visible label), "
     "then only one left click. This replaces the progress tag. Leave unrelated notices alone. "
@@ -33,7 +35,7 @@ RECOVERY_REFLECTION = (
     "the user did not describe the next click. For a recoverable navigation block, set "
     "task_completed=false, should_continue=false and start next_action_plan with one tag followed by "
     "a short Chinese observation: [recover:wait] still loading, [recover:dismiss] harmless ad or tip, "
-    "[recover:back] wrong page, [recover:alternate] missing menu, [recover:other_step] independent "
+    "[recover:scroll] more content below, [recover:back] wrong page, [recover:alternate] missing menu, [recover:other_step] independent "
     "ready work, [recover:help] ONLY for an unknown software procedure (public app and feature only). "
     "For missing user choices, sign-in, consent, permissions, irreversible actions or uncertain "
     "effects, stop with a clear reason and no tag. Never include a URL, command, filename or private data."
@@ -135,6 +137,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      done "brief summary"
    - __PLATFORM_TIPS__
    - Ground actions in what is visible on screen or discovered via search and navigation — do not guess unverified URLs, IDs, or paths from memory.
+   - When reading a page, use the visible portion first. If information is missing or cut off, scroll inside the relevant pane by about 3/4 of a screen, then inspect the new view. Keep findings across screens and avoid counting overlap twice. For exhaustive comparisons check the end and pagination. Stop when evidence suffices. If scrolling reveals nothing new, check for loading, a different scroll pane or a next-page link instead of repeating blindly.
    - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.
    - **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting a local code project/repo/directory, reading files, checking git history, searching logs, running shell/Python scripts, or querying earlier archived session memory (`history.txt` / past screenshots): do **NOT** guess from memory and do **NOT** click around blindly! Emit `escalate "what to inspect via bash or memory"` immediately (optionally preceded by a brief `say "Checking..."`) so the Slow Planner takes over right away with `run_bash` and `recall_history`!
    - For desktop UI navigation/clicking: operate in a **1-action-per-step** fast closed loop — emit **EXACTLY ONE** executable action line (e.g. one `click`, one `type`, one `press`, one `scroll`, or one `open_url`), then stop to receive the updated screenshot. Do NOT chain blind UI clicks. Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`). Only when the runtime explicitly enables short edits or a provisional end marker may you use those exceptions.

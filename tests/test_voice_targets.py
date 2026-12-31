@@ -53,6 +53,40 @@ def test_non_targets_never_open_or_rewrite(tmp_path, text):
     assert result.kind == "pass" and result.text == text
 
 
+@pytest.mark.parametrize("goal", [
+    "打开我桌面上的一篇年末来信。", "你帮我打开我的桌面上面那篇年末来信",
+    "帮我把我桌面上的年末来信打开一下", "打开桌面上的那篇叫做《年末来信》的文档",
+    "我桌面上有一篇年末来信，你帮我打开", "请你打开桌面上的2026年末来信_AI回复.md",
+])
+def test_spoken_location_and_title_are_independent(tmp_path, monkeypatch, opened, goal):
+    from skydive_agent.agent.routing import voice_intent
+    monkeypatch.setattr(vt, "_needs_editor", lambda ext: False)
+    desktop, docs = tmp_path / "Desktop", tmp_path / "Documents"
+    doc = document(desktop, "2026年末来信_AI回复.md")
+    other = document(docs, "年末来信.md")
+    targets = VoiceTargets(roots=[desktop, docs])
+    targets.set_alias("年末来信", other)
+    assert voice_intent(goal) == "action"
+    r = targets.resolve(goal, voice=True)
+    assert r.kind == "open"
+    targets.open_document(r.token)
+    assert opened == [(doc, "open")]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows text editor fallback")
+def test_markdown_chooser_uses_system_editor_only_for_plain_text(tmp_path, monkeypatch, opened):
+    calls = []
+    monkeypatch.setattr(os, "startfile", lambda *args: calls.append(args))
+    monkeypatch.setattr(vt, "_needs_editor", lambda ext: True)
+    md = document(tmp_path, "一封 年末来信.md")
+    vt._launch_document(md)
+    editor, op, arg = calls.pop()
+    assert Path(editor).is_absolute() and Path(editor).name == "notepad.exe"
+    assert op == "open" and arg == f'"{md}"'
+    vt._launch_document(tmp_path / "example.docx")
+    assert calls == [(str(tmp_path / "example.docx"), "open")]
+
+
 def test_private_alias_survives_compound_rewrite_and_does_not_create_recent_entry(tmp_path):
     ordinary = document(tmp_path, "业务清单.xlsx")
     targets = VoiceTargets(tmp_path / "state", roots=[tmp_path])

@@ -1,4 +1,4 @@
-"""Bottom voice strip and the reversible orb-to-wave transition. Tk thread only."""
+"""Orb-anchored voice strip. Tk thread only."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class Envelope:
 
 
 class VoiceWave:
-    DURATION = 0.68
+    DURATION = 0.28
 
     def __init__(self, root, scale, on_close, on_menu, on_stop, on_hidden, preview=False):
         import tkinter as tk
@@ -106,15 +106,32 @@ class VoiceWave:
             self.envelope = Envelope()
         self.summary.withdraw()
         self.moving = True
-        self.origin = origin
-        left, _, right, bottom = work_area(self.win)
-        self.width = min(self.p(560), round((right - left) * 0.56))
-        self.height = self.p(76)
-        self.cx = (right + left) // 2
-        self.mid = self.height // 2
-        self.cy = bottom - self.mid - self.p(4)
+        self.follow(origin)
         self.start = time.monotonic() - offset
         self.tick()
+
+    def follow(self, origin):
+        self.origin = origin
+        x, y = origin
+        if sys.platform == "win32":
+            if __package__:
+                from .pet_bubbles import monitor_area
+            else:
+                from pet_bubbles import monitor_area
+            left, top, right, bottom = monitor_area((x, y, x+1, y+1))
+        else:
+            left, top, right, bottom = work_area(self.win)
+        self.width = min(self.p(248), right-left)
+        self.height = self.p(54)
+        self.mid = self.height // 2
+        self.cx = max(left+self.width//2, min(right-(self.width+1)//2, x))
+        self.above = y - self.p(31) - self.height >= top
+        self.cy = y + (-1 if self.above else 1) * (self.p(31) + self.mid)
+        self.cy = max(top+self.mid, min(bottom-self.mid, self.cy))
+        self.sync_geometry = True
+        if self.active and not self.moving:
+            self._position_summary()
+            self.render(time.monotonic())
 
     def present(self, frame, x, y):
         self.frame = frame
@@ -162,22 +179,21 @@ class VoiceWave:
         return [self.envelope.sample(i / 72) for i in range(73)]
 
     def burst(self, t, now):
-        # Move along an arc, then let the two ends of the ribbon unspool.
+        # Expand just above the orb without crossing the desktop.
         t = t * t * (3 - 2 * t)
         spread = t * t * (2 - t)
         ball = self.p(58)
         width = round(ball + (self.width - ball) * spread)
         x, y = self.origin
-        lift = math.sin(math.pi * t)
         cx = x + (self.cx - x) * t
-        cy = y + (self.cy - y) * t - self.p(56) * lift
+        cy = y + (self.cy - y) * t
         direction = 1 if x > self.cx else -1
         factor = min(1, 82 / self.height)
         size = (round(width * factor), round(self.height * factor))
         img = unfold(size, t, now, self.levels(), round(ball * factor), direction)
         if factor < 1:
             img = img.resize((width, self.height), Image.Resampling.BILINEAR)
-        self.present(img, max(0, cx - width / 2), max(0, cy - self.mid))
+        self.present(img, cx - width / 2, cy - self.mid)
 
     def settle(self):
         self.moving = False
@@ -186,10 +202,12 @@ class VoiceWave:
             self.on_hidden()
             return
         self.sync_geometry = True
-        self.summary.geometry(
-            f"{self.width}x{self.p(32)}+{self.cx - self.width // 2}+{self.cy - self.mid - self.p(32)}"
-        )
+        self._position_summary()
         self.draw_notice()
+
+    def _position_summary(self):
+        y = self.cy - self.mid - self.p(32) if self.above else self.cy + self.mid
+        self.summary.geometry(f"{self.width}x{self.p(32)}+{self.cx - self.width // 2}+{y}")
 
     def message(self, text, busy=False):
         if self.notice != (text, busy):

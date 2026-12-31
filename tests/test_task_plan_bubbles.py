@@ -82,6 +82,74 @@ def test_subtitles_fit_negative_monitor(monkeypatch):
     assert b.present.call_args.args[2] > 160
 
 
+def test_orb_lists_distinct_utterances_without_splitting_streams():
+    b = pet_bubbles.Bubbles(None, 1)
+    b.update("task.updated", dict(state="active", task_id="1"), 0)
+    b.update("task.plan", dict(status="核对中"), 1)
+    b.update("say", "开始查找", 2, separate=True)
+    b.update("say", "开始查找", 3, separate=True)
+    b.update("say.preview", "开始", 3.1, separate=True)
+    b.update("say", "开始查找。", 3.2, separate=True)
+    assert len(b.items) == 1
+    b.update("say.preview", "找到", 4, separate=True)
+    b.update("say.preview", "找到两份", 5, separate=True)
+    b.update("say", "找到两份文档", 6, separate=True)
+    assert [(i.text, i.progress) for i in b.items] == [("开始查找", ""), ("找到两份文档", "核对中")]
+    b.update("say", "第一份是去年写的", 7, separate=True)
+    b.update("say", "第二份是今年写的", 8, separate=True)
+    b.update("task.outcome", dict(task_id="1", outcome="completed"), 9)
+    assert [i.text for i in b.items] == ["找到两份文档", "第一份是去年写的", "第二份是今年写的"]
+    assert not any(i.progress for i in b.items)
+
+
+def test_orb_duplicate_voice_stream_is_scoped_to_one_command():
+    b = pet_bubbles.Bubbles(None, 1)
+    b.update("say", "找到了。", 1, separate=True)
+    b.update("say.preview", "找到", 2, separate=True)
+    b.update("say", "找到了！", 3, separate=True)
+    assert [i.text for i in b.items] == ["找到了。"]
+    b.next_command(4)
+    b.update("say", "找到了。", 5, separate=True)
+    assert b.items[0].born == 5
+
+
+def test_orb_pills_are_separate_and_right_aligned(monkeypatch):
+    b = pet_bubbles.Bubbles(None, 1)
+    monkeypatch.setattr(pet_bubbles, "monitor_area", lambda _: (0, 0, 1200, 900))
+    b.present = Mock()
+    for n, line in enumerate(["你好，有什么可以帮你？", "收到", "我会继续查找。"]):
+        b.update("say", line, n)
+    for i in range(15):
+        b.tick((400, 620, 460, 680), 3+i*.06, orb=True)
+    img, x, y = b.present.call_args.args
+    assert 0 < y < y + img.height <= 620
+    dots = [img.getpixel((img.width-14, y))[3] > 220 for y in range(img.height)]
+    assert sum(on and not prev for on, prev in zip(dots[1:], dots)) == 3
+    assert pet_bubbles.orb_card("字幕", 430, 200, 17).getpixel((14, 24))[:3] == (0,0,0)
+
+
+def test_orb_wipes_on_next_command_instead_of_expiring(monkeypatch):
+    b = pet_bubbles.Bubbles(None, 1)
+    monkeypatch.setattr(pet_bubbles, "monitor_area", lambda _: (0, 0, 1200, 900))
+    b.present = Mock()
+    rect = (400, 620, 460, 680)
+    b.update("say", "这条字幕应该一直显示", 1)
+    b.tick(rect, 1.13, orb=True)
+    entering = b.present.call_args.args[0]
+    assert 0 < entering.getbbox()[2] <= entering.width//2+1
+    b.tick(rect, 65, orb=True)
+    full = b.present.call_args.args[0]
+    assert full.getbbox()[2] > full.width*.9
+    b.next_command(66)
+    b.update("task.updated", {"task_id":"new", "state":"active"}, 66)
+    b.update("say.preview", "第二条", 66.1)
+    b.tick(rect, 66.13, orb=True)
+    exiting = b.present.call_args.args[0]
+    assert exiting.getbbox()[0] >= exiting.width//2-1
+    b.tick(rect, 67, orb=True)
+    assert not b.retiring and len(b.items)==1 and b.items[0].text=="第二条"
+
+
 def test_update_deferred_and_periodic():
     client = object.__new__(MiniSkydiveWindowsClient)
     client.auto_update_check = True

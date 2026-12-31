@@ -14,6 +14,7 @@ from skydive_agent.agent.policy import TaskPolicy
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
+from skydive_agent.config import MiniCPMConfig
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame
 
@@ -82,6 +83,25 @@ async def execute(rt):
         await rt.aclose()
 
 
+@pytest.mark.parametrize("response", ['say "好的，我这就帮你打开。"\ndone "完成"',
+                                      'say "刚才调用出错了，重新尝试。"\ndone "完成"',
+                                      'done "打开成功"'])
+def test_dual_model_acknowledgement_without_action_cannot_complete(tmp_path, monkeypatch, response):
+    async def run():
+        script = Script([response])
+        rt = desktop(tmp_path, monkeypatch, script)
+        rt.cfg.minicpm = MiniCPMConfig(enabled=True, background=True)
+        rt.plan.goal = "请打开桌面上的报价文档"
+        events = []
+        rt.on_event(lambda e: events.append(e))
+        result = await execute(rt)
+        assert result["status"] == "paused", result
+        outcome = next(e.data for e in events if e.type == "task.completed")
+        assert "实际操作" in outcome["detail"]
+        assert not result["last_reflection"]["task_completed"]
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("text", [
     "[recover:help] 必须先登录", "[recover:dismiss] 你要保存吗", "需要用户选择",
     "广告弹窗要求同意条款", "[recover:alternate] 未确认发送状态", "invalid reflection JSON: ValueError",
@@ -123,6 +143,19 @@ def test_help_then_resume_original_goal_and_discard_excerpt(tmp_path, monkeypatc
         assert plan.goal in script.requests[1]
         assert plan.recovery_methods == ["help"]
         assert plan.advance.await_count == 1
+    asyncio.run(run())
+
+
+def test_incomplete_view_resumes_with_a_scroll_without_research(tmp_path, monkeypatch):
+    async def run():
+        script = Script(['escalate "列表未显示完整"', 'scroll 50 50 0 75', 'done "找到"'],
+                        ["[recover:scroll] 列表未显示完整"])
+        rt = desktop(tmp_path, monkeypatch, script)
+        result = await execute(rt)
+        assert result["status"] == "completed", result
+        assert "recover_scroll" in result["timing"]["routes"]
+        assert rt.plan.recovery_methods == ["scroll"]
+        research.lookup.assert_not_awaited()
     asyncio.run(run())
 
 

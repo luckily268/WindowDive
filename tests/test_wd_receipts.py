@@ -55,6 +55,47 @@ async def connect(base):
     return session
 
 
+def test_windows_auto_approval_scoped_to_current_session_and_plan(tmp_path, monkeypatch):
+    import os
+    from skydive_agent.actions.voice_targets import VoiceTargets
+    from skydive_agent.agent.planner import Plan
+
+    opened = []
+    monkeypatch.setattr(os, "startfile", lambda path, op: opened.append(path), raising=False)
+    doc = tmp_path / "机密周报.xlsx"
+    doc.touch()
+
+    async def run():
+        base = base_runtime(tmp_path)
+        s = await connect(base)
+        rt = s.runtime
+        caps = ["windows_skills_v1", "task_plan_v1", "desktop_consent_v1", "voice_targets_v1"]
+        try:
+            assert rt.auto_approve_tasks is None
+            await send(s, "session.create", mode="drive", capabilities=caps,
+                       drive_consent=True, auto_approve_tasks=True)
+            s._voice_targets = VoiceTargets(roots=[tmp_path])
+            await send(s, "input.text.append", text="打开机密周报.xlsx")
+            await asyncio.wait_for(rt._active_task, 2)
+            assert opened == [str(doc)]
+            assert not any(p.get("code") for p in events(s, "task.plan"))
+            gate = rt.plan = Plan("当前操作")
+            assert await gate.confirm(rt, "自动执行") and gate.pending is None
+            assert not await Plan("过期操作").confirm(rt, "已过期")
+            await send(s, "client.state", drive_consent=False)
+            assert not await gate.confirm(rt, "已撤销")
+            await send(s, "session.create", mode="drive", capabilities=caps, drive_consent=True)
+            assert rt.auto_approve_tasks is None
+            s.ws.headers = {"origin": "https://example.invalid"}
+            await send(s, "session.create", mode="drive", capabilities=caps,
+                       drive_consent=True, auto_approve_tasks=True)
+            assert rt.auto_approve_tasks is None
+        finally:
+            await rt.aclose()
+            await base.aclose()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reply", ["voice", "click", "cancel", "revoke", "duplicate", "expired"])
 def test_local_name_choices_in_session(tmp_path, monkeypatch, reply):
     from skydive_agent.actions.voice_targets import VoiceTargets

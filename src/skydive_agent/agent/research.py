@@ -55,6 +55,21 @@ def product(goal):
     return next((name for name, (pattern, _) in _PRODUCTS.items() if re.search(pattern, goal, re.I)), "")
 
 
+def public_lookup_allowed(runtime, plan):
+    request = "\n".join([plan.goal, *plan.updates])
+    return (getattr(runtime, "online_help", False) is True and not plan.private_document
+            and not (plan.denied or plan.uncertain_effect or plan.pending_recheck or plan.pending)
+            and not private_request(request) and not _OFFLINE.search(request))
+
+
+def public_topic(text):
+    """Screen a proposed topic before showing the exact external query for approval."""
+    return bool(re.fullmatch(r"[a-zA-Z0-9\u4e00-\u9fff +#-]{2,72}", text)
+                and not private_request(text) and not _UNSAFE.search(text)
+                and not re.search(r"\d{6}|[a-zA-Z0-9]{24}|客户|机密|保密|私密|聊天|手机号|身份证|"
+                                  r"联系人|账号|账户|邮箱|地址|银行卡|密文|验证码|凭据|credential", text, re.I))
+
+
 class _Page(HTMLParser):
     """No script execution, embedded resources, form inputs or navigation outside the product."""
     def __init__(self):
