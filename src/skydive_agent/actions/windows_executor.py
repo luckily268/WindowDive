@@ -1140,7 +1140,7 @@ class WindowsExecutor:
                     time.sleep(0.035)
                 try:
                     self._check_landing(px, py)
-                    check_dispatch()
+                    check_dispatch(pointer_started=bool(index))
                     self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
                 except RuntimeError as exc:
                     if index:
@@ -1153,6 +1153,7 @@ class WindowsExecutor:
             _guard_uipi(px, py)
             self._move_abs(px, py)
             self._check_landing(px, py)
+            check_dispatch()
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
@@ -1170,10 +1171,12 @@ class WindowsExecutor:
             self._move_abs(x1, y1)
             time.sleep(0.015)
             self._check_landing(x1, y1)
+            check_dispatch()
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             try:
                 steps = 14
                 for i in range(1, steps + 1):
+                    check_dispatch(pointer_started=True)
                     t = i / float(steps)
                     ix = int(round(x1 + (x2 - x1) * t))
                     iy = int(round(y1 + (y2 - y1) * t))
@@ -1216,12 +1219,16 @@ class WindowsExecutor:
                 _guard_uipi(int(round(pts[0][0])), int(round(pts[0][1])))
                 self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])))
                 time.sleep(0.015)
+                check_dispatch()
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
                 try:
                     for fx, fy in pts[1:]:
+                        check_dispatch()
                         ax, ay = normalize_to_win32_absolute(int(round(fx)), int(round(fy)), vbounds)
                         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                         time.sleep(0.006)
+                except RuntimeError as exc:
+                    raise RuntimeError("partial_input") from exc
                 finally:
                     self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
@@ -1244,6 +1251,7 @@ class WindowsExecutor:
                 events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
                 self._check_landing(px, py)
+                check_dispatch()
                 self._send_inputs(events)
             return
 
@@ -1410,9 +1418,12 @@ class WindowsExecutor:
                     await self._open_app(text, local=local)
                 else:
                     await self._open_url(text)
+                settle_started = None
                 if not local and self.app_open_wait_ms > 0:
+                    settle_started = time.monotonic()
                     await asyncio.sleep(self.app_open_wait_ms / 1000.0)
-                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                                    settle_started=settle_started)
             await asyncio.to_thread(self._exec_win32_sync, cmd, frame, edit_guard=edit_guard)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:

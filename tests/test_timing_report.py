@@ -4,6 +4,21 @@ from skydive_agent.timing import TaskTiming, route
 from skydive_agent.timing_report import summarize
 
 
+def test_voice_endpoint_to_feedback_includes_asr_once(tmp_path):
+    trace = TaskTiming("direct")
+    trace.phase("asr", .080)
+    trace.phase("voice_dispatch", .130)
+    assert trace.report()["voice_to_response_ms"] is None
+    trace.first_response_ms = 200
+    record = dict(trace.report(), kind="task_timing", source="voice", level="L1", review="smart",
+                  task_id="v", status="completed", elapsed_ms=250)
+    assert record["voice_to_response_ms"] == 330
+    (tmp_path / "events.jsonl").write_text(json.dumps(record), "utf8")
+    stats = summarize(tmp_path)["voice/L1/smart"]
+    assert stats["voice_to_response_ms"]["p50"] == 330
+    assert stats["first_response_ms"]["p50"] == 200
+
+
 def test_costs_separate_foreground_from_actual_completion(tmp_path):
     trace = TaskTiming("preflight")
     with trace.bind():

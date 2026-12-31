@@ -283,6 +283,64 @@ def test_idle_review_boundary(tmp_path, monkeypatch, case, command):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("case,command", [
+    ("changed_focus", 'type "old draft"'),
+    ("late_switch", "press enter"),
+    ("late_switch", "click 20 25"),
+    ("late_switch", "scroll 20 25 0 40"),
+    ("late_switch", "drag 20 25 65 70"),
+])
+def test_keyboard_focus_boundary(tmp_path, monkeypatch, case, command):
+    from types import SimpleNamespace
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    live = {"window": "App #1", "size": [1920, 1080]}
+    monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: live)
+
+    async def run():
+        model = Fake()
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        s.emit = AsyncMock()
+        rt = s.runtime
+        dispatch = AsyncMock(wraps=rt.executor.execute)
+        rt.executor = SimpleNamespace(execute=dispatch)
+
+        async def capture(seq):
+            frame = ScreenFrame(str(seq).encode(), 100, 100, seq)
+            rt.layers.see(frame, live.copy())
+            return frame
+
+        async def actions(messages):
+            model.prompts.append(str(messages[-1]))
+            if len(model.prompts) > 1:
+                yield 'done "ok"\n'
+                return
+            if case == "changed_focus":
+                live["window"] = "Other #2"
+            yield command + "\n"
+
+        async def switch(event):
+            # Change windows only after the initial target check, before input dispatch.
+            if case == "late_switch" and event.type == "action.emit" and event.data["raw"] == command:
+                live["window"] = "Other #2"
+
+        rt.on_event(switch)
+        rt._fresh_frame_provider = capture
+        model.stream_fast_action = actions
+        try:
+            await s._start_task("在当前输入框里编辑文字", source="voice")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            routes = result["timing"]["routes"]
+            assert live["window"] == "Other #2"
+            assert [c.args[0].raw for c in dispatch.await_args_list if c.args[0].verb != "done"] == []
+            if case == "changed_focus":
+                assert "target_recheck" in routes
+            else:
+                assert result["status"] == "paused"
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("source", ["text", "voice"])
 def test_idle_review_yields_to_next_turn(tmp_path, monkeypatch, source):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
@@ -341,6 +399,151 @@ def test_idle_review_yields_to_next_turn(tmp_path, monkeypatch, source):
             assert "微信" not in str(model.verify_outcome.await_args_list[1])
             assert not s._reviews and not rt.shelf.available()
         finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_voice_progress_and_new_request_keep_the_active_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        model.interpret_interruption = AsyncMock(side_effect=["progress", "new", "pause", "progress", "cancel"])
+        s = await session(tmp_path, model)
+        s.emit = AsyncMock()
+        rt = s.runtime
+        try:
+            goal = "查三家酒店，按价格排序，做成表格"
+            await s._start_task(goal, source="voice")
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            worker, tid, plan = rt._active_task, s._active_task_id, rt.plan
+            plan.steps, plan.completed = ["找酒店", "排序"], 1
+            plan.results.append({"result": "untrusted content"})
+            await s._route_final_voice("到哪一步了呀")
+            assert rt._resume_event.is_set()
+            assert any("1/2" in c.kwargs.get("text", "") and "排序" in c.kwargs["text"]
+                       for c in s.emit.await_args_list if c.args[0] == "say")
+            assert model.interpret_interruption.await_args.args[0] == [goal, "到哪一步了呀"]
+            assert not rt.shelf.queue
+            await s._route_final_voice("帮我查一下明天的天气")
+            assert [q["goal"] for q in rt.shelf.queue] == ["帮我查一下明天的天气"]
+            assert rt._resume_event.is_set()
+            await s._route_final_voice("我先看一下，暂时别动")
+            await s._route_final_voice("还剩几步")
+            assert rt._voice_paused and not rt._resume_event.is_set()
+            assert worker is rt._active_task and not worker.done() and tid == s._active_task_id
+            assert plan is rt.plan and not plan.updates
+            assert not any(c.args[0] == "task.voice_update" for c in s.emit.await_args_list)
+            await s._route_final_voice("这个任务整个都不要了")
+            assert rt.is_idle and worker.cancelled()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_voice_interruption_reuses_contract_and_keeps_draft_restriction(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        model.interpret_task = AsyncMock(side_effect=AssertionError("unexpected second interpretation"))
+        model.interpret_interruption = AsyncMock(return_value=dict(
+            single_gui=True, visible=False, submission="draft", artifact=None, acceptance=["输入乙，不发送"]))
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        try:
+            await s._start_task("输入甲", source="voice")
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            model.waiting.clear()
+            tid = s._active_task_id
+            await s._route_final_voice("改成乙，先别发")
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            assert tid == s._active_task_id and rt.plan.updates == ["改成乙，先别发"]
+            assert rt.plan.active_goal == "输入乙，不发送" and rt.policy.forbid_submit
+            model.interpret_task.assert_not_awaited()
+            model.interpret_interruption.assert_awaited_once()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_voice_progress_cannot_release_next_utterance_or_delay_stop(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        started, release, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        model = Fake()
+
+        async def route(turns, verifier):
+            if turns[-1] == "进度如何":
+                started.set()
+                await release.wait()
+                return "progress"
+            second.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "new"  # Simulate an uncooperative provider's late reply.
+
+        model.interpret_interruption = route
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        rt.asr.transcribe = AsyncMock(side_effect=[
+            NS(text=t, elapsed_ms=10) for t in ("进度如何", "我改个地方", "停止")])
+        try:
+            await s._start_task("输入甲", source="voice")
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            s._spawn_asr_job(b"1")
+            await asyncio.wait_for(started.wait(), 2)
+            s._utterance_gen += 1
+            s._spawn_asr_job(b"2")
+            release.set()
+            await asyncio.wait_for(second.wait(), 2)
+            assert not rt._resume_event.is_set()
+            s._utterance_gen += 1
+            s._spawn_asr_job(b"3")
+            await asyncio.wait_for(asyncio.gather(*s._asr_tasks, return_exceptions=True), 2)
+            assert rt.is_idle and not rt.shelf.queue and not rt.shelf.available()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_voice_route_timeout_or_late_cancel_cannot_dispatch(tmp_path, monkeypatch, stale):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(turns, verifier):
+            started.set()
+            await release.wait()
+            if not stale:
+                raise TimeoutError
+            return "cancel"
+
+        model.interpret_interruption = delayed
+        s = await session(tmp_path, model)
+        rt = s.runtime
+        try:
+            await s._start_task("输入甲", source="voice")
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            pending = asyncio.create_task(s._route_final_voice("这一步先等等"))
+            await asyncio.wait_for(started.wait(), 2)
+            assert not rt._resume_event.is_set()
+            if stale:
+                await s._route_final_voice("停止")
+                await s._start_task("输入乙", source="voice")
+            worker = rt._active_task
+            release.set()
+            await pending
+            assert worker is rt._active_task and not worker.done() and not rt.shelf.queue
+            assert rt._resume_event.is_set() == stale
+            assert rt._voice_paused != stale
+        finally:
+            release.set()
             await rt.aclose()
     asyncio.run(run())
 
@@ -932,6 +1135,9 @@ def test_voice_capture_overlaps_asr_and_never_reuses_stale_frame(tmp_path, monke
             assert result["status"] == "completed"
             assert started.is_set() == (state != "disabled")
             assert ("capture_reuse" in result["timing"]["phases"]) == (state == "fresh")
+            timing = result["timing"]
+            assert timing["voice_to_response_ms"] >= timing["first_response_ms"]
+            assert timing["phases"]["asr"]["ms"] == 40
             assert rt._fresh_frame_provider.await_count == int(state != "fresh")
         finally:
             await rt.aclose()
@@ -1001,6 +1207,10 @@ def test_guard_before_dispatch(tmp_path, monkeypatch, commands, expected):
 
         async def stream_fast_action(self, messages):
             i = len(self.prompts)
+            # Routing and progress checks apply only to the active observation.
+            history = str(messages[:-1])
+            assert "Before acting, choose by outcome" not in history
+            assert "Compare the expected effect with the latest screen" not in history
             self.prompts.append(str(messages[-1]))
             if i < len(commands):
                 yield f"# state: progress field {i} visible\n" + commands[i] + "\n"
@@ -1314,6 +1524,7 @@ def test_burst_extension_requires_distinct_progress(tmp_path, monkeypatch, case,
 
 @pytest.mark.parametrize("case", ["open", "unchanged", "always", "recover", "repeat", "unsafe", "lost", "invalid", "submit"])
 def test_first_navigation_uses_foreground_evidence(tmp_path, monkeypatch, case):
+    from unittest.mock import Mock
     from skydive_agent.llm.client import UnifiedDualModeLLM
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
@@ -1352,7 +1563,11 @@ def test_first_navigation_uses_foreground_evidence(tmp_path, monkeypatch, case):
             if case == "lost" and seq > 2:
                 return None
             return ScreenFrame(b"same" if case == "unchanged" else str(seq).encode(), 30, 30, seq)
-        rt._fresh_frame_provider = capture
+        rt._fresh_frame_provider = AsyncMock(side_effect=capture)
+        if case == "recover":
+            # The regular provider can also pull the desktop. A correction
+            # should only use the explicitly fresh post-review observation.
+            rt._frame_provider = Mock(return_value=None)
         try:
             await s._start_task("打开列表然后进入目标页", source="text")
             result = await asyncio.wait_for(rt._active_task, 5)
@@ -1368,6 +1583,8 @@ def test_first_navigation_uses_foreground_evidence(tmp_path, monkeypatch, case):
                 assert efforts[-1] == "high"
             if case == "recover":
                 assert efforts[-1] == "low"
+                rt._frame_provider.assert_not_called()
+                assert rt._fresh_frame_provider.await_count == 4  # initial, first click, review, second click
             assert result["status"] == ("paused" if case in ("lost", "repeat", "unsafe") else "completed")
             assert "planner_model" not in trace["phases"] and not s._reviews
             assert [c.raw for c in rt.executor.executed if c.verb in ("click", "press")] == (

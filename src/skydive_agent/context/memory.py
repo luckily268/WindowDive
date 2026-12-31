@@ -58,6 +58,10 @@ class MemoryTurn:
     pinned: bool = False  # True for explicitly pinned initial anchor turn
     task_context: str = ""  # Host-supplied snapshot, shared across consecutive identical plans.
 
+    def action_view(self) -> bool:
+        return (not self.pinned and self.tag.startswith("fast_prompt_step_")
+                and (self.frame is not None or bool(self.extra_frames)))
+
     def all_frames(self) -> list[ScreenFrame]:
         out: list[ScreenFrame] = []
         if self.frame is not None:
@@ -190,6 +194,7 @@ class SharedKVCacheMemory32K:
         pinned: bool = False,
         ts: float | None = None,
         task_context: str = "",
+        reserve_for: str = "",
     ) -> bool:
         """Append a user message, ensuring strict user/assistant alternation.
         Returns True when image pruning or text compaction changed the prefix."""
@@ -218,7 +223,7 @@ class SharedKVCacheMemory32K:
                 task_context=task_context,
             )
         )
-        return self._maybe_block_evict()
+        return self._maybe_block_evict(estimate_text_tokens(reserve_for))
 
     def append_assistant(self, text: str, *, tag: str = "", ts: float | None = None) -> None:
         """Append an assistant reply directly after the user message it answered (pure append, no prefix mutation)."""
@@ -254,11 +259,11 @@ class SharedKVCacheMemory32K:
             ),
         ]
 
-    def _maybe_block_evict(self) -> bool:
-        total = estimate_text_tokens(self.system_prompt) + sum(self._turn_tokens(t) for t in self._turns)
+    def _maybe_block_evict(self, reserved: int = 0) -> bool:
+        total = reserved + estimate_text_tokens(self.system_prompt) + sum(self._turn_tokens(t) for t in self._turns)
         if total <= int(self.input_budget * self.cfg.evict_high_ratio):
             return False
-        return self._compact_to_target(total, keep_tail=1)
+        return self._compact_to_target(total, keep_tail=1, reserved=reserved)
 
     def should_idle_rollover(self) -> bool:
         """True if context crossed the proactive idle rollover ratio (e.g. 85% of 128K) after output stops."""
@@ -300,14 +305,14 @@ class SharedKVCacheMemory32K:
             return False
         return self._compact_to_target(total)
 
-    def _compact_to_target(self, total: int, *, keep_tail: int = 2) -> bool:
+    def _compact_to_target(self, total: int, *, keep_tail: int = 2, reserved: int = 0) -> bool:
         """Retire old images before dropping text. Keep the open prompt or latest completed pair."""
         target_limit = int(self.input_budget * self.cfg.evict_target_ratio)
         pin_end = self._pinned_prefix_end_index()
         pruned = self.prune_old_images(keep_recent_frames=4, preserve_prefix=True)
         if pruned:
             self._needs_prefill = True
-            total = estimate_text_tokens(self.system_prompt) + sum(self._turn_tokens(t) for t in self._turns)
+            total = reserved + estimate_text_tokens(self.system_prompt) + sum(self._turn_tokens(t) for t in self._turns)
             if total <= target_limit:
                 return True
 
@@ -364,11 +369,28 @@ class SharedKVCacheMemory32K:
         if changed:
             self._prefix_epoch += 1
 
-    def messages(self) -> list[dict[str, Any]]:
-        """Return the exact OpenAI/vLLM multimodal message list (100% prefix-cache aligned)."""
+    def messages(self, *, current_context: str = "", recent_action_views: int | None = None) -> list[dict[str, Any]]:
+        """Limit routine action screenshots on the wire, never the evidence kept for review."""
+        first_view = 0
+        if recent_action_views is not None:
+            # Count whole observations so a motion sequence cannot be split. Retain
+            # pinned references, recall results and explicitly supplied evidence.
+            for i in range(len(self._turns) - 1, -1, -1):
+                if self._turns[i].action_view():
+                    if recent_action_views <= 0:
+                        first_view = i + 1
+                        break
+                    recent_action_views -= 1
         out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        for turn in self._turns:
-            out.append(self._format_message(turn.role, turn.text, turn.all_frames()))
+        for i, turn in enumerate(self._turns):
+            frames = [] if i < first_view and turn.action_view() else turn.all_frames()
+            out.append(self._format_message(turn.role, turn.text, frames))
+        if current_context and out[-1]["role"] == "user":
+            content = out[-1]["content"]
+            if isinstance(content, list):
+                content.append({"type": "text", "text": current_context})
+            else:
+                out[-1]["content"] += current_context
         return out
 
     def messages_with_ephemeral_user(

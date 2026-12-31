@@ -21,6 +21,69 @@ def make_runtime(tmp_path, executor):
     return SkyDiveRuntime(cfg, executor=executor, asr=MockASR("打开记事本"), llm=object())
 
 
+def test_parallel_final_asr_preserves_order_and_preempts_only_on_stop(tmp_path):
+    async def run(second):
+        base = make_runtime(tmp_path, DryRunExecutor())
+        session = SkydiveAppSession(AsyncMock(), base)
+        session.emit = AsyncMock()
+        session._route_final_voice = AsyncMock()
+        first = asyncio.Event()
+        overlap = asyncio.Event()
+        release = asyncio.Event()
+
+        async def recognize(pcm, rate):
+            if pcm == b"a":
+                first.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    # A backend can return a stale result after cancellation.
+                    pass
+                return SimpleNamespace(text="打开第一份文档", elapsed_ms=100)
+            overlap.set()
+            return SimpleNamespace(text=second, elapsed_ms=10)
+
+        session.runtime.asr = SimpleNamespace(transcribe=recognize)
+        try:
+            session._spawn_asr_job(b"a")
+            await asyncio.wait_for(first.wait(), 1)
+            session._spawn_asr_job(b"b")
+            jobs = tuple(session._asr_tasks)
+            await asyncio.wait_for(overlap.wait(), 1)
+            if second != "停止":
+                session._route_final_voice.assert_not_awaited()
+                release.set()
+            await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), 1)
+            texts = [c.args[0] for c in session._route_final_voice.await_args_list]
+            assert texts == (["停止"] if second == "停止" else ["打开第一份文档", second])
+            assert not session._asr_tasks and not session._asr_in_flight
+        finally:
+            release.set()
+            await session.runtime.aclose()
+            await base.aclose()
+
+    for second in ("停止", "改为第二份", "输入停止"):
+        asyncio.run(run(second))
+
+
+def test_stop_does_not_wait_for_speculative_open(tmp_path):
+    async def run():
+        base = make_runtime(tmp_path, DryRunExecutor())
+        session = SkydiveAppSession(AsyncMock(), base)
+        prep = asyncio.create_task(asyncio.sleep(10))
+        session.runtime.stop_current = AsyncMock()
+        try:
+            await asyncio.wait_for(session._route_final_voice("停止", prep=prep, prepared_voice={}), .4)
+            session.runtime.stop_current.assert_awaited_once_with(reason="user_stop")
+            assert prep.cancelling()
+        finally:
+            prep.cancel()
+            await asyncio.gather(prep, return_exceptions=True)
+            await session.runtime.aclose()
+            await base.aclose()
+    asyncio.run(run())
+
+
 def test_pet_pause_is_bound_to_active_task_and_respects_speech(tmp_path):
     async def run():
         base = make_runtime(tmp_path, DryRunExecutor())

@@ -1,5 +1,5 @@
 """7x24 always-on streaming runtime with:
-a) No-CoT fast streaming model -> actions execute IMMEDIATELY line-by-line while tokens are still streaming.
+a) Stream replies immediately. Validate Windows desktop input before dispatch.
 b) Post-action low-thinking model -> strict JSON deciding `task_completed`, `should_continue`, and `next_action_plan`.
 c) Shared rolling context (immutable system prompt + append-only timestamped screenshots/actions)
    + persistent `history.txt` & `frames/` archive.
@@ -333,17 +333,32 @@ class SkyDiveRuntime:
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
-    async def _pointer_stale(self, cmd, frame):
+    def _resends_images(self):
+        url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
+        return (bool(url) and not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+                and not getattr(self.llm, "_dedup_enabled", False))
+
+    def _window_guard(self, frame):
+        """Keep the captured foreground identity even during a slow model response."""
+        sample = self.layers.desktop.sample(frame)
+        if not sample or not sample.get("window") or isinstance(self.executor, DryRunExecutor):
+            return None
+        from ..context.layers import desktop_snapshot
+
+        def unchanged():
+            live = desktop_snapshot()
+            return all(live.get(k) == sample.get(k) for k in ("window", "size"))
+
+        return unchanged
+
+    async def _pointer_stale(self, cmd, frame, *, preview=None, guard=None):
         """Use the model's image as the reference. Ordinary fresh clicks require no extra pull."""
         if frame is None:
             return bool(self._fresh_frame_provider or self._frame_provider or self.cfg.agent.auto_capture_screen)
-        sample = self.layers.desktop.sample(frame)
-        if sample and sample.get("window") and not isinstance(self.executor, DryRunExecutor):
-            from ..context.layers import desktop_snapshot
-            live = desktop_snapshot()
-            if any(live.get(k) != sample.get(k) for k in ("window", "size")):
-                return True
-        current = self._latest_frame
+        guard = guard or self._window_guard(frame)
+        if guard and not guard():
+            return True
+        current = preview or self._latest_frame
         if (self._fresh_frame_provider and (not current or time.time() - current.ts > 5)):
             current, fresh = await self._capture_post_action_frame("before_click", fresh_after=time.time() - .02)
             if not fresh or not current or time.time() - current.ts > 5:
@@ -779,18 +794,26 @@ class SkyDiveRuntime:
 
     def _voice_frame(self):
         from ..context.desktop import speech_frame
-        from ..context.layers import desktop_snapshot
         cached = speech_frame.get()
         if not cached:
             return None
         speech_frame.set(None)
+        frame = self._valid_preview(cached)
+        if not frame:
+            return None
+        self.layers.see(frame, cached[1])
+        with measure("capture_reuse"):
+            return self._store_captured_frame(frame, "initial")
+
+    def _valid_preview(self, cached):
+        from ..context.layers import desktop_snapshot
+        if not cached:
+            return None
         frame, focus, seq = cached
         if (frame is None or self._frame_seq != seq or not 0 <= time.time() - frame.ts <= .35
                 or focus != desktop_snapshot()):
             return None
-        self.layers.see(frame, focus)
-        with measure("capture_reuse"):
-            return self._store_captured_frame(frame, "initial")
+        return frame
 
     def begin_voice_utterance(self) -> None:
         # A final ASR from the previous utterance can still be in flight.
@@ -822,7 +845,7 @@ class SkyDiveRuntime:
         await self._emit("action.result", step=1, **result.to_dict())
         return True
 
-    async def revise_voice_task(self, update: str) -> bool:
+    async def revise_voice_task(self, update: str, *, contract=None) -> bool:
         """Replan the active goal with the latest user speech, preserving history.
 
         Cancel old pending actions before resuming with a fresh frame. The
@@ -843,6 +866,11 @@ class SkyDiveRuntime:
             self.plan = Plan(previous)
         if self.plan is not None:
             self.plan.supplement(update)
+            if contract is not None:
+                # Plan.resolve_contract revalidates this against the live catalog
+                # and reinterprets if the enabled verifier changed.
+                self.plan.contract = contract
+                self.plan.contract_verifier = bool(self.plan.verifier)
             goal = update
         else:
             # Legacy clients without structured interpretation: never nest revision prompts.
@@ -1024,7 +1052,7 @@ class SkyDiveRuntime:
 
     async def _analyze_files(self, goal, messages):
         """Read-only turn. Do not parse the answer as executable commands."""
-        from ..attachments import IndependentFiles
+        from ..attachments import IndependentFiles, stream_answer
         from .read_batch import analyze_independent_files
         try:
             await self._emit("task.started", goal=goal, source="attachment")
@@ -1037,13 +1065,23 @@ class SkyDiveRuntime:
                 return {"status": status}
             try:
                 chunks = []
-                async for chunk in self.llm.stream_fast_action(messages):
+                next_preview = 0.0
+                async for chunk in stream_answer(self.llm, messages):
                     chunks.append(chunk)
-                    if len(chunks) == 1 or len(chunks) % 5 == 0:
+                    if len(chunks) == 1:
+                        responded()
+                    if time.monotonic() >= next_preview:
                         await self._emit("say.preview", text="".join(chunks))
+                        next_preview = time.monotonic() + .1
                 text = "".join(chunks).strip()
                 if not text:
                     raise ValueError("empty response")
+            except FastActionTruncatedError:
+                if chunks:
+                    await self._emit("skill.result", text="【回复不完整】\n" + "".join(chunks), notes=[])
+                await self._emit("task.completed", status="error", goal=goal, total_steps=0,
+                                 detail="附件回复达到输出上限，请按页或章节分批处理。")
+                return {"status": "error"}
             except Exception:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=0,
                                  detail="附件分析失败，请检查连接、上下文长度及模型是否支持图片。")
@@ -1937,9 +1975,12 @@ class SkyDiveRuntime:
 
                 visible = self._resolved_target() == "windows" and (plan.visible() if plan else visible_steps(goal))
                 recovery_step = recovery.pending if recovery else ""
+                # One-turn capabilities and recovery instructions must expire with
+                # the observation. Keep user restrictions and evidence in history.
+                step_guidance = ""
                 if recovery:
                     recovery.pending = ""
-                    fast_user_text += RECOVERY_ACTION
+                    step_guidance += RECOVERY_ACTION
                 if recovery_step:
                     # A reference or old detour is a one-turn hint, never a standing order.
                     active_plan = ""
@@ -1953,7 +1994,7 @@ class SkyDiveRuntime:
                 if automatic_gui and policy.forbid_submit:
                     fast_user_text += '\nDraft only. Do not press Enter, submit, send, or click after composing the draft.'
                 elif automatic_gui and step == 1 and not text_only and not plan:
-                    fast_user_text += (
+                    step_guidance += (
                         '\nFor communication only, start with a separate line "# intent: draft" if the user '
                         'reserves submission or only wants a draft, or "# intent: submit" if sending is requested. '
                         'These labels cannot authorize any action.')
@@ -1961,11 +2002,11 @@ class SkyDiveRuntime:
                               and not proactive_watch and not policy.archive and (not plan or independent) and not recovery_step
                               and getattr(self.executor, "can_short_edit", lambda: False)())
                 if automatic_gui and not visible:
-                    fast_user_text += (
+                    step_guidance += (
                         '\nIf the target, authorization or user choice is ambiguous, emit only `ask "question"`.'
                         ' Never chain clicks, window changes, Enter or submissions after a GUI command.')
                     if short_edit:
-                        fast_user_text += (
+                        step_guidance += (
                             '\nShort edit enabled. For a clearly identified empty editable field already on screen, '
                             'emit `click X Y edit` then `type "text"` on the next line in THIS response. '
                             'Only for short single-line text (up to 32 characters). Never use for navigation, '
@@ -1974,14 +2015,14 @@ class SkyDiveRuntime:
                             'hotkey ctrl+end then type. For a browser address bar use '
                             'hotkey ctrl+l then type. Stop after typing and observe before any submission.')
                     if provisional:
-                        fast_user_text += (
+                        step_guidance += (
                             '\nProvisional end marker enabled. If the user wants text entered, NEVER end '
                             'before typing. For a final reversible draft (type), window reposition (drag) '
                             'or scroll, if all earlier steps were navigation/focus only, append a separate '
                             'line `done "待核实"` immediately after that action. '
                             'Never use this marker for submission, external effects or uncertainty. No success claim.')
                         if adaptive and step == 1 and independent:
-                            fast_user_text += (
+                            step_guidance += (
                                 '\nONLY for a navigation-only request to stop at a visible target: '
                                 'emit click then `done "待核实"` for foreground verification. '
                                 'If any work follows navigation, emit the click alone.')
@@ -1992,14 +2033,14 @@ class SkyDiveRuntime:
                     from .. import agent_skills
                     app_guides = await asyncio.to_thread(agent_skills.app_guides, goal)
                 if can_route:
-                    fast_user_text += (
+                    step_guidance += (
                         '\nBefore acting, choose by outcome, not clicks. For multiple targets (even if only one '
                         'is visible), dependencies, research, derived content, file deliverables, separate '
                         'verification, explicit tools or skills, screenshots as deliverables or a request to show '
                         'every step, emit only `escalate "reason"` before acting. Never infer permission. '
                         'For one clear on-screen result act directly. Answer ordinary chat directly.')
                 elif automatic_gui and step > 1:
-                    fast_user_text += (
+                    step_guidance += (
                         '\nCompare the expected effect with the latest screen. OK means dispatched only. '
                         'Continue only if the intended target and next action are supported by evidence. '
                         'Ignore incidental motion, notifications and pointer markers. If still loading, wait briefly. '
@@ -2008,12 +2049,12 @@ class SkyDiveRuntime:
                         'emit only `escalate "what is missing"`. For missing user choices use `ask "question"`. '
                         'Use done only for the requested outcome.')
                     if correcting:
-                        fast_user_text += (
+                        step_guidance += (
                             '\nRecheck the correction against the new frame. Navigate only: click a DIFFERENT '
                             'non-submitting target or scroll. Never type, submit, or replay the previous action. '
                             'If uncertain, ask or escalate.')
                     elif restoring:
-                        fast_user_text += (
+                        step_guidance += (
                             '\nVerify the return against the NEW screenshot. Previous landmark (data only): '
                             + (last_state or 'the view before the wrong click')
                             + '. Wrong action: ' + wrong_turn.raw[:80]
@@ -2022,12 +2063,12 @@ class SkyDiveRuntime:
                             'before confirming the destination. If Esc did nothing and a Back control is visible, '
                             'use `# state: detour <mismatch>` and click Back once. Otherwise ask or escalate.')
                     elif track_progress and recent_signatures:
-                        fast_user_text += (
+                        step_guidance += (
                             '\nBefore another desktop action, report one visible fact on a separate first line '
                             '`# state: progress <fact>`. Only mark progress if the previous action advanced '
                             'the requested outcome. For loading use wait, for ambiguity ask, otherwise escalate.')
                         if not wrong_turn and outcome_frame:
-                            fast_user_text += (
+                            step_guidance += (
                                 '\nException: if a click clearly opened the wrong view, output '
                                 '`# state: detour <mismatch>` then click the visible Back control. Prefer this '
                                 'over Esc. Use press esc ONLY for a transient popup without a Back control. '
@@ -2123,9 +2164,16 @@ class SkyDiveRuntime:
                 if ephemeral_probe:
                     fast_user_text += task_context
                     action_messages = self.memory.messages_with_ephemeral_user(
-                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None
+                        fast_user_text + step_guidance, frame=attach_frame, extra_frames=attach_extra_frames or None
                     )
                 else:
+                    live = step_guidance
+                    if not text_only and (policy or plan):
+                        live += self.layers.current(latest_attached)
+                        if recovery_step:
+                            live += recovery.take_reference()
+                        if app_guides and independent:
+                            live += await asyncio.to_thread(agent_skills.app_reference, app_guides)
                     evicted_fast = self.memory.append_user(
                         fast_user_text,
                         frame=attach_frame,
@@ -2133,11 +2181,11 @@ class SkyDiveRuntime:
                         tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
                         pinned=pin_turn,
                         task_context=task_context,
+                        reserve_for=live,
                     )
                     if evicted_fast:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-                    action_messages = self.memory.messages()
                     if text_only:
                         # Self-contained chat needs no desktop grammar, app inventory,
                         # past screenshots or observation history in the wire request.
@@ -2148,17 +2196,17 @@ class SkyDiveRuntime:
                                 "No tools, desktop commands, reasoning or other output.")},
                             {"role": "user", "content": goal},
                         ]
-                    elif policy or plan:
-                        live = self.layers.current(latest_attached)
-                        if recovery_step:
-                            live += recovery.take_reference()
-                        if app_guides and independent:
-                            live += await asyncio.to_thread(agent_skills.app_reference, app_guides)
-                        if live:
-                            last = action_messages[-1]
-                            content = last["content"]
-                            content = [*content, {"type": "text", "text": live}] if isinstance(content, list) else content + live
-                            action_messages = [*action_messages[:-1], {**last, "content": content}]
+                    else:
+                        # A healthy navigation burst needs the latest before/after
+                        # pair. Keep full evidence for uncertainty, recovery and review.
+                        recent_only = (adaptive and independent and not visible and not policy.sensitive
+                                       and not policy.recall and not (restoring or correcting or recovery_step)
+                                       and attach_frame is not None and not had_live_motion
+                                       and policy.clean >= 2 and not unchanged_views and last_state
+                                       and all(r.command.verb in ("scroll", "click") for r in burst_action_results)
+                                       and self._resends_images())
+                        action_messages = self.memory.messages(
+                            current_context=live, recent_action_views=2 if recent_only else None)
 
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
@@ -2170,11 +2218,26 @@ class SkyDiveRuntime:
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 stream_generation = self._pause_generation
+                window_guard = self._window_guard(latest_attached) if windows_target and policy else None
+                pointer_preview = None
+                recheck_frame = None
+
+                def preview_pointer(cmd):
+                    # A slow answer can outlive its target even in the same window.
+                    # Overlap one read with the stream tail, never the click.
+                    nonlocal pointer_preview
+                    if (windows_target and policy and cmd.verb in POINTER_FIELDS and latest_attached
+                            and time.time() - latest_attached.ts >= 1
+                            and source in ("text", "voice", "voice_revision")
+                            and not (text_only or ephemeral_probe or restoring or correcting or recovery_step or policy.archive)
+                            and self._resume_event.is_set() and self._pause_generation == stream_generation
+                            and getattr(self.executor, "can_native_desktop", lambda: False)()):
+                        pointer_preview = asyncio.create_task(self.executor.preview_desktop())
 
                 async def executor_worker() -> None:
                     nonlocal resume_candidate, return_frame
                     nonlocal first_action_ms, last_gui_finished, blocked, last_state, wrong_turn, restoring, edit_withheld
-                    nonlocal dismissing
+                    nonlocal dismissing, recheck_frame
                     binding = None
                     paused_at = stream_generation
                     edit_started = 0.0
@@ -2256,7 +2319,24 @@ class SkyDiveRuntime:
                             blocked = "text_only"
                             return
                         pointer = windows_target and cmd.verb in POINTER_FIELDS
-                        if pointer and await self._pointer_stale(cmd, latest_attached):
+                        # An edit following a focus click has its own stronger UIA binding.
+                        focus_guard = (window_guard if not binding and last_gui_finished is None
+                                       and cmd.verb in ("type", "press", "hotkey") else None)
+                        cached = preview = None
+                        if pointer and pointer_preview is not None:
+                            with measure("pointer_preview"):
+                                cached = await pointer_preview
+                                preview = self._valid_preview(cached)
+                            if not self.executor.can_native_desktop() or paused_at != self._pause_generation:
+                                blocked = "stale_target"
+                                return
+                            if not preview:
+                                blocked = "target_recheck"
+                                return
+                        if ((focus_guard and not focus_guard()) or
+                                (pointer and await self._pointer_stale(cmd, latest_attached,
+                                                                       preview=preview, guard=window_guard))):
+                            recheck_frame = cached
                             blocked = "target_recheck"
                             return
                         if automatic_gui and step == 1 and not step_results:
@@ -2439,12 +2519,15 @@ class SkyDiveRuntime:
                             )
                         else:
                             track = shelf and cmd.verb not in ("noop", "say", "done", "escalate", "move")
-                            def current_dispatch(generation=dispatch_generation, approvals=tuple(checks), popup=popup_guard):
+                            def current_dispatch(generation=dispatch_generation, approvals=tuple(checks),
+                                                 popup=popup_guard, focus=focus_guard):
                                 return (generation == self._pause_generation and self._resume_event.is_set()
                                         and not self._cancel_event.is_set() and (not popup or popup())
+                                        and (not focus or focus())
                                         and all(check() for check in approvals))
 
-                            if target_action and not current_dispatch():
+                            pointer_guard = window_guard if target_action and pointer and cmd.verb != "mouse_up" else None
+                            if target_action and (not current_dispatch() or (pointer_guard and not pointer_guard())):
                                 blocked = "stale_target"
                                 return
                             if policy and effect and effect[0] in ("type", "paste"):
@@ -2457,7 +2540,7 @@ class SkyDiveRuntime:
                                 action = f"{stage} · {cmd.verb}" if stage else cmd.verb
                                 shelf.before(action)
                             with (measure("action" if cmd.verb not in ("done", "noop", "escalate", "say") else "signal"),
-                                  bind_dispatch(current_dispatch if target_action else None)):
+                                  bind_dispatch(current_dispatch if target_action else None, pointer_guard=pointer_guard)):
                                 dispatch_frame = latest_attached if pointer else self._latest_frame
                                 if edit_guard:
                                     res = await self.executor.execute(cmd, dispatch_frame, edit_guard=edit_guard)
@@ -2474,7 +2557,9 @@ class SkyDiveRuntime:
                             elif res.error == "dispatch_target_changed":
                                 blocked = "stale_target"
                             if cmd.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS):
-                                last_gui_finished = time.monotonic()
+                                # Count only deliberate post-dispatch waits, never process startup or input time.
+                                settled = getattr(res, "settle_started", None) if res.ok else None
+                                last_gui_finished = settled if settled is not None else time.monotonic()
                             if policy and cmd.verb not in ("noop", "say", "done", "escalate", "move"):
                                 self._revision_actions.append(res)
                             # Preserve the in-flight marker across disconnects if any
@@ -2512,9 +2597,10 @@ class SkyDiveRuntime:
                 async def consume_stream(messages):
                     self._effort(policy, trouble=restoring)
                     parser = LineActionParser(pointer_bounds=bounds)
-                    # A provider may signal length *after* a newline. Keep the pointer
-                    # and dependent edit together until the stream ends cleanly.
-                    pending_pointer = []
+                    # Screenless callbacks can consume lines as they arrive. For a
+                    # Windows task or screenshot, a newline cannot authorize input.
+                    buffer_input = windows_target and (policy is not None or bounds is not None)
+                    pending_input = []
                     dispatched = False
                     try:
                         async for delta in self.llm.stream_fast_action(messages):
@@ -2522,8 +2608,11 @@ class SkyDiveRuntime:
                                 return dispatched
                             raw_chunks.append(delta)
                             for cmd in parser.feed(delta):
-                                if pending_pointer or (bounds is not None and cmd.verb in POINTER_FIELDS):
-                                    pending_pointer.append(cmd)
+                                if pending_input or (buffer_input and (
+                                        cmd.verb in POINTER_FIELDS or cmd.verb in ("type", "press", "hotkey"))):
+                                    if not pending_input:
+                                        preview_pointer(cmd)
+                                    pending_input.append(cmd)
                                     continue
                                 dispatched = True
                                 cmd_queue.put_nowait(cmd)
@@ -2539,7 +2628,9 @@ class SkyDiveRuntime:
                         if parser.invalid_pointer:
                             route("invalid_pointer")
                             return dispatched
-                        for cmd in (*pending_pointer, *tail):
+                        if not pending_input and tail:
+                            preview_pointer(tail[0])
+                        for cmd in (*pending_input, *tail):
                             dispatched = True
                             cmd_queue.put_nowait(cmd)
                     return dispatched
@@ -2558,6 +2649,10 @@ class SkyDiveRuntime:
                             if automatic_gui and step == 1 and header.startswith("# intent: "):
                                 policy.constrain_submission(header.removeprefix("# intent: ").strip())
                             raw_chunks.clear()
+                            if pointer_preview is not None:
+                                pointer_preview.cancel()
+                                await asyncio.gather(pointer_preview, return_exceptions=True)
+                                pointer_preview = None
                             retry = {"role": "user", "content":
                                      "No valid action received. Return one plain command line following "
                                      "the action grammar. Check the latest image bounds. Use integer coordinates. "
@@ -2589,6 +2684,10 @@ class SkyDiveRuntime:
                             _commit_ephemeral_user()
                         self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
                     raise
+                finally:
+                    if pointer_preview is not None and not pointer_preview.done():
+                        pointer_preview.cancel()
+                        await asyncio.gather(pointer_preview, return_exceptions=True)
 
                 if self._cancel_event.is_set():
                     final_status = "stopped"
@@ -2598,15 +2697,21 @@ class SkyDiveRuntime:
                     route(blocked)
                     if not target_retry and not recovery_step and not step_results and not ephemeral_probe and (not limit or step + offset < limit):
                         prior_seq = self._frame_seq
-                        newer, fresh = await self._capture_post_action_frame("target_recheck", fresh_after=time.time() - .02)
+                        newer = self._valid_preview(recheck_frame)
+                        if newer:
+                            self.layers.see(newer, recheck_frame[1])
+                            newer = self._store_captured_frame(newer, "target_recheck")
+                            fresh = True
+                        else:
+                            newer, fresh = await self._capture_post_action_frame("target_recheck", fresh_after=time.time() - .02)
                         if fresh and newer and newer.seq > prior_seq and (not latest_attached or newer.ts >= latest_attached.ts):
                             target_retry = True
                             self.memory.append_assistant("# withheld: target changed", tag="target_recheck")
-                            pending_fast_summary = "Target changed. No click dispatched. Locate it again on the NEW image."
+                            pending_fast_summary = "Target changed. Action withheld. Locate it again on the NEW image."
                             pending_fast_frame, from_reflect = newer, False
                             continue
                     final_status, stage = "paused", "capture"
-                    stop_detail = "操作目标已变化，未点击。请等画面稳定后继续。"
+                    stop_detail = "操作目标已变化，未执行该操作。请等画面稳定后继续。"
                     break
                 target_retry = False
                 if blocked in WINDOW_HANDOFF or blocked in ("popup_guard", "recovery_guard"):
@@ -3332,12 +3437,21 @@ class SkyDiveRuntime:
                     if quick_check and isinstance(self.llm, UnifiedDualModeLLM):
                         self.llm.task_effort = policy.effort
 
-                # Grab any final post-think frames if the screen actually changed meaningfully while thinking
+                # A local correction pulls a verified frame immediately before it
+                # resumes. Avoid sampling and discarding another desktop in between.
+                def can_correct(verdict):
+                    return (local_correction and not verdict.task_completed and verdict.should_continue
+                            and verdict.next_action_plan.strip() and not tool_rounds and not reflection_retries
+                            and not parse_bash_directive(verdict.next_action_plan)
+                            and not parse_recall_directive(verdict.next_action_plan)
+                            and (not limit or policy.steps < limit) and not self._cancel_event.is_set())
+
                 if self._live_stream_frames:
                     for saved_end in self._drain_live_frames(label="during_think"):
                         if not think_captured_frames or saved_end.seq != think_captured_frames[-1].seq:
                             think_captured_frames.append(saved_end)
-                elif self._frame_provider is not None and not decision.task_completed and decision.should_continue:
+                elif (self._frame_provider is not None and not decision.task_completed and decision.should_continue
+                      and not (self._fresh_frame_provider and can_correct(decision))):
                     try:
                         end_cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
                     except Exception:
@@ -3416,11 +3530,7 @@ class SkyDiveRuntime:
                     stage = "execution"
                     final_status = "paused"
                     break
-                if (local_correction and not decision.task_completed and decision.should_continue
-                        and decision.next_action_plan.strip() and not tool_rounds and not reflection_retries
-                        and not parse_bash_directive(decision.next_action_plan)
-                        and not parse_recall_directive(decision.next_action_plan)
-                        and (not limit or policy.steps < limit) and not self._cancel_event.is_set()):
+                if can_correct(decision):
                     fresh, confirmed = await self._capture_post_action_frame("after_review", fresh_after=time.time() - .02)
                     if not confirmed or not fresh or fresh.ts <= outcome_frame.ts:
                         final_status, stage = "paused", "capture"
@@ -3497,11 +3607,8 @@ class SkyDiveRuntime:
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if not policy and final_status != "stopped":
-                llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
-                is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
                 if (
-                    is_public_wan
-                    and not getattr(self.llm, "_dedup_enabled", False)
+                    self._resends_images()
                     and not early_partial
                     and not proactive_watch
                     and self.memory.stats()["attached_images"] > 6

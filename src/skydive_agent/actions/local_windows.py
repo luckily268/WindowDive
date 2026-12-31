@@ -14,17 +14,23 @@ _dispatch_check = ContextVar("windive_dispatch_check", default=None)
 
 
 @contextmanager
-def bind_dispatch(check):
-    token = _dispatch_check.set(check)
+def bind_dispatch(check, *, pointer_guard=None):
+    token = _dispatch_check.set((check, pointer_guard))
     try:
         yield
     finally:
         _dispatch_check.reset(token)
 
 
-def check_dispatch():
-    check = _dispatch_check.get()
-    if check is not None and not check():
+def check_dispatch(*, pointer_started=False):
+    guards = _dispatch_check.get()
+    if guards is None:
+        return
+    check, pointer_guard = guards
+    # A button press can legitimately give focus to a different window.
+    # Cancellation and approval checks still apply throughout the gesture.
+    if ((check is not None and not check()) or
+            (not pointer_started and pointer_guard is not None and not pointer_guard())):
         raise RuntimeError("dispatch_target_changed")
 
 
