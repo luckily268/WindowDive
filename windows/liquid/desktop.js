@@ -144,6 +144,7 @@
    if(level)add(row(level,t.review==='always'?'严格核验':'按需核验'))
    add(el('small','',(t.routes||[]).map(k=>routes[k]||k).join(' → ')))
    if(t.first_response_ms!=null)add(row('首次回复或操作反馈',seconds(t.first_response_ms)))
+   if(t.voice_to_response_ms!=null)add(row('语音分句结束到首次反馈',seconds(t.voice_to_response_ms)))
    if(t.first_action_ms!=null)add(row('首个操作等待',seconds(t.first_action_ms)))
    if(t.delivery?.attempts)add(row('交付核验 · '+t.delivery.attempts+' 次',t.delivery.passed?'通过':'未通过'))
    if(t.recovery_attempts){

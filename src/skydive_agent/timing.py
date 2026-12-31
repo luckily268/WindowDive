@@ -6,6 +6,7 @@ from time import perf_counter
 
 
 _current = ContextVar("task_timing", default=None)
+voice_endpoint = ContextVar("voice_endpoint", default=None)
 
 
 class TaskTiming:
@@ -37,7 +38,12 @@ class TaskTiming:
             _current.reset(token)
 
     def report(self):
+        # ASR is nested inside endpoint-to-dispatch. Never add it twice.
+        voice = self.phases.get("voice_dispatch")
+        voice_ms = (round(voice[1] * 1000 + self.first_response_ms, 1)
+                    if voice and self.first_response_ms is not None else None)
         return dict(elapsed_ms=round((perf_counter() - self.started) * 1000, 1),
+                    voice_to_response_ms=voice_ms,
                     first_action_ms=self.first_action_ms, first_response_ms=self.first_response_ms,
                     routes=list(self.routes), delivery=dict(self.delivery),
                     recovery_attempts=self.recoveries, recovery_ms=list(self.recovery_ms),

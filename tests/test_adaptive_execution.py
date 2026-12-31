@@ -50,6 +50,78 @@ def test_shipped_template_and_strict_override(tmp_path):
     assert load_config(p).agent.reflect_mode == "always"
 
 
+@pytest.mark.parametrize("already_waited", [False, True])
+def test_only_post_dispatch_time_counts_toward_ui_settle(tmp_path, monkeypatch, already_waited):
+    import time
+    from dataclasses import replace
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        app = await session(tmp_path, Replay(['open_app "Example"', 'done "ok"']), synthetic_navigation=True)
+        rt = app.runtime
+        rt.cfg.agent.post_action_settle_ms = 180
+        record = rt.executor.execute
+        async def dispatch(cmd, frame):
+            result = await record(cmd, frame)
+            # Identical total elapsed time, but it may all precede the dispatch.
+            return replace(result, elapsed_ms=500, settle_started=time.monotonic() - .2 if already_waited else None)
+        rt.executor.execute = dispatch
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 300, 150, seq)
+        rt._fresh_frame_provider = AsyncMock(side_effect=capture)
+        try:
+            await app._start_task("打开当前选项", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result["status"] == "completed"
+            assert ("settle" in result["timing"]["phases"]) != already_waited
+            assert rt._fresh_frame_provider.await_count == 2
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["remote", "loopback", "dedup", "missing_progress", "sensitive"])
+def test_navigation_sends_fewer_images_only_with_progress(tmp_path, monkeypatch, case):
+    from skydive_agent.config import LLMConfig
+    from test_task_recovery import session
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    requests = []
+
+    class Navigation(Fake):
+        supports_action_routing = True
+        cfg = LLMConfig(base_url="http://127.0.0.1:8000" if case == "loopback" else "https://model.invalid")
+        _dedup_enabled = case == "dedup"
+
+        async def stream_fast_action(self, messages):
+            i = len(requests)
+            requests.append(str(messages).count("data:image/"))
+            state = "" if case == "missing_progress" else f"# state: progress visible field {i}\n"
+            yield (state + f"click {10+i*5} 20\n" if i < 3 else 'done "ok"\n')
+
+    async def run():
+        app = await session(tmp_path, Navigation(), synthetic_navigation=True)
+        rt = app.runtime
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            return ScreenFrame(str(seq).encode(), 300, 150, seq)
+        rt._fresh_frame_provider = capture
+        try:
+            await app._start_task("找到保存按钮" if case == "sensitive" else "找到目标选项", source="text")
+            await asyncio.wait_for(rt._active_task, 5)
+            assert requests[:3] == [1, 2, 3]
+            if case != "missing_progress":
+                assert requests == [1, 2, 3, 3 if case == "remote" else 4]
+                assert str(rt.memory.messages()).count("data:image/") == 4
+            else:
+                assert requests == [1, 2, 3]  # Stalled progress still escalates.
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
 class Replay(Fake):
     supports_action_routing = True
 

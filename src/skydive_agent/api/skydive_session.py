@@ -335,9 +335,15 @@ class _SkydiveWireExecutor:
             self._alt_executors[key] = ex
         return ex
 
-    def can_short_edit(self):
+    def can_native_desktop(self):
         s = self._session
-        return (s.latest_app_frame is None and s._local_windows_capture() and s._skills_allowed())
+        return (not s.ending and s.latest_app_frame is None and s._local_windows_capture() and s._skills_allowed())
+
+    can_short_edit = can_native_desktop
+
+    async def preview_desktop(self):
+        if self.can_native_desktop():
+            return await self._session._preview_desktop()
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> ActionResult:
         t0 = time.perf_counter()
@@ -575,7 +581,7 @@ class _SkydiveWireExecutor:
 
 from ..agent.tasks import TaskControl, TaskShelf
 from .voice_choices import VoiceChoices
-from ..timing import TaskTiming, current_report, measure
+from ..timing import TaskTiming, current_report, measure, voice_endpoint
 
 
 class SkydiveAppSession(TaskControl, VoiceChoices):
@@ -622,6 +628,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._partial_asr_task: asyncio.Task[Any] | None = None
         self._voice_prepare_task: asyncio.Task[Any] | None = None
         self._voice_final_lock = asyncio.Lock()
+        self._voice_decoders = asyncio.Semaphore(2)
         self._last_partial_text: str = ""
         self._early_acted_count: int = 0
         self._early_attempt_count: int = 0
@@ -1308,6 +1315,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             trace.phase("queue", queue_seconds)
         if source == "voice" and self._pending_asr_elapsed_ms is not None:
             trace.phase("asr", self._pending_asr_elapsed_ms / 1000)
+            endpoint = voice_endpoint.get()
+            if endpoint is not None and not queued:
+                trace.phase("voice_dispatch", trace.started - endpoint)
         routing = time.perf_counter()
         match_note = ""
         opened_document = False
@@ -1500,6 +1510,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
     async def _route_final_voice(
         self, transcript: str, *, prep: asyncio.Task[Any] | None = None,
         prepared_voice: dict[str, ActionResult] | None = None, between_tasks: bool = False,
+        utterance_gen: int | None = None,
     ) -> None:
         self._interrupt_review()
         plan = self.runtime.plan
@@ -1547,22 +1558,27 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             prepared_voice = self.runtime._voice_prepared
             prep = self._voice_prepare_task
             self._voice_prepare_task = None
+        control = voice_control(transcript)
+        if control == "cancel":
+            if prep is not None:
+                prep.cancel()
+            if self._choice_token:
+                await self._clear_choices()
+                await self.emit("say", text="已取消文件选择。")
+            await self.runtime.stop_current(reason="user_stop")
+            return
         if prep is not None:
             try:
                 await asyncio.wait_for(asyncio.shield(prep), timeout=0.8)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
             except TimeoutError:
                 prep.cancel()
                 await asyncio.gather(prep, return_exceptions=True)
             except Exception:
                 # A failed speculative preparation must not lose the final request.
                 pass
-        control = voice_control(transcript)
-        if control == "cancel":
-            if self._choice_token:
-                await self._clear_choices()
-                await self.emit("say", text="已取消文件选择。")
-            await self.runtime.stop_current(reason="user_stop")
-            return
         if control == "pause":
             self.runtime.set_voice_pause(True)
             await self.set_label("Paused", detail="Task paused")
@@ -1582,12 +1598,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             else:
                 await self._start_task(transcript, source="voice")
             return
-        revised_id = self._active_task_id
-        if await self.runtime.revise_voice_task(transcript):
-            self.append_task_note(f"Voice update: {transcript}")
-            if revised_id and revised_id == self._active_task_id:
-                await self.emit("task.voice_update", task_id=revised_id, text=transcript)
-            await self.set_label("Working", detail="Action")
+        if await self.handle_voice_update(transcript, utterance_gen):
             return
         if prepared_voice:
             await self._start_task(transcript, source="voice", prepared_voice=prepared_voice)
@@ -1755,8 +1766,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             await self.set_label("Listening")
             return text[prefix.end():].strip(), ev.elapsed_ms
 
-    async def _preview_voice_frame(self):
-        """Pull one local frame while final ASR runs, without publishing or archiving it."""
+    async def _preview_desktop(self):
+        """Pull one transient local frame during ASR or action generation."""
         from ..context.layers import desktop_snapshot
         try:
             focus = desktop_snapshot()
@@ -1771,6 +1782,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return None  # The normal foreground pull remains available.
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
+        endpoint = time.perf_counter()
         between_tasks = self._speech_between_tasks or self.runtime.finishing
         self._speech_between_tasks = False
         focus = getattr(self, "_speech_focus", None)
@@ -1784,6 +1796,20 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._voice_prepare_task = None
         generation = self._utterance_gen
         preview = None
+        duplex = self._windows_duplex()
+        older = tuple(self._asr_tasks) if duplex and not standby else ()
+        recognition = None
+
+        async def _recognize():
+            async with self._voice_decoders:
+                event = await self.runtime.asr.transcribe(pcm16k, 16000)
+            # Only an explicit final stop can supersede older turns. Never use
+            # partial speech, wake audio, or an already cancelled result here.
+            if (cancel_gen == self._speech_cancel_gen and not asyncio.current_task().cancelling()
+                    and not choice_token and voice_control(event.text) == "cancel"):
+                for task in older:
+                    task.cancel()
+            return event
 
         async def _process() -> None:
             try:
@@ -1795,9 +1821,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                         await self.foreground.wake_request(transcript)
                         return
                 else:
-                    asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
+                    asr_ev = await recognition if recognition else await _recognize()
                     transcript, elapsed_ms = asr_ev.text.strip(), asr_ev.elapsed_ms
-                if cancel_gen != self._speech_cancel_gen:
+                if cancel_gen != self._speech_cancel_gen or asyncio.current_task().cancelling():
                     return
                 print(f"[ASR] {elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
@@ -1814,10 +1840,12 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                                 and self._skills_allowed() and self._local_windows_capture()):
                             cached = preview.result()
                         frame_token = speech_frame.set(cached)
+                        endpoint_token = voice_endpoint.set(endpoint)
                         try:
                             await self._route_final_voice(transcript, prep=prep, prepared_voice=prepared_voice,
-                                                          between_tasks=between_tasks)
+                                                          between_tasks=between_tasks, utterance_gen=generation)
                         finally:
+                            voice_endpoint.reset(endpoint_token)
                             speech_frame.reset(frame_token)
                             speech_focus.reset(token)
                 else:
@@ -1840,21 +1868,26 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 await self.set_label("Listening" if self.live_on else "Idle")
 
         async def _run() -> None:
-            nonlocal preview
+            nonlocal preview, recognition
             try:
                 if (not standby and not choice_token and self.live_on and self._asr_in_flight == 1 and not prep
                         and not prepared_voice and self.runtime.is_idle and self._windows_duplex()
                         and self.runtime.cfg.agent.early_action_on_partial and self._skills_allowed()
                         and self._local_windows_capture()):
-                    preview = asyncio.create_task(self._preview_voice_frame())
-                if self._windows_duplex():
-                    # Preserve arrival order even when a later short utterance is
-                    # faster to recognize than an earlier long one.
+                    preview = asyncio.create_task(self._preview_desktop())
+                if duplex:
+                    # Overlap decoding with the previous turn, but serialize
+                    # transcripts, focus binding, permissions and dispatch.
+                    if older:
+                        recognition = asyncio.create_task(_recognize())
                     async with self._voice_final_lock:
                         await _process()
                 else:
                     await _process()
             finally:
+                if recognition is not None:
+                    recognition.cancel()
+                    await asyncio.gather(recognition, return_exceptions=True)
                 if preview and not preview.done():
                     preview.cancel()
                     await asyncio.gather(preview, return_exceptions=True)

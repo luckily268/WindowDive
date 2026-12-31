@@ -75,6 +75,57 @@ def test_office_files(tmp_path):
     assert "产品规格" in content and "轻薄本" in content and "价格\t4899" in content
 
 
+def test_pptx_and_docx_preserve_slide_order_and_exclude_notes(tmp_path):
+    pptx = pytest.importorskip("pptx")
+    docx = pytest.importorskip("docx")
+    from skydive_agent.attachments import independent_files
+    deck = pptx.Presentation()
+    for i in range(12):
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_group_shape().shapes.add_textbox(0, 0, 1000, 1000).text = f"主题-{100+i}"
+        slide.shapes.add_table(1, 2, 0, 0, 1000, 1000).table.cell(0, 1).text = f"数据-{200+i}"
+    slide.notes_slide.notes_text_frame.text = "私有备注"
+    hidden = deck.slides.add_slide(deck.slide_layouts[0])
+    hidden.element.set("show", "0")
+    hidden.shapes.title.text = "隐藏数据"
+    deck.save(tmp_path / "a.pptx")
+    doc = docx.Document()
+    doc.add_paragraph("讲稿原文")
+    doc.save(tmp_path / "b.docx")
+    files = [document(tmp_path / name) for name in ("a.pptx", "b.docx")]
+    question = "请根据幻灯片逐段修改讲稿"
+    assert independent_files(question, files) is None
+    text = messages(question, files)[1]["content"]
+    assert "讲稿原文" in text and "私有备注" not in text and "隐藏数据" not in text
+    assert all(f"[幻灯片 {i+1}]\n主题-{100+i}\n\t数据-{200+i}" in text for i in range(12))
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_document_budget_and_truncation_are_separate_from_actions(finish):
+    import json
+    import httpx
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+    from skydive_agent.config import LLMConfig
+    calls = []
+    def handler(request):
+        calls.append(json.loads(request.content))
+        event = {"choices": [{"delta": {"content": "讲稿内容"}, "finish_reason": "stop" if len(calls)==1 else finish}]}
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            rt = Mock()
+            rt.llm = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com"), http_client=http)
+            rt._emit = AsyncMock()
+            prompt = messages("分析", [{"name":"a.txt", "text":"内容"}])
+            assert [x async for x in rt.llm.stream_fast_action(prompt)] == ["讲稿内容"]
+            result = await SkyDiveRuntime._analyze_files(rt, "分析", prompt)
+            assert [c["max_tokens"] for c in calls] == [768, 6144]
+            assert result["status"] == ("completed" if finish == "stop" else "error")
+            rt.executor.execute.assert_not_called()
+    asyncio.run(run())
+
+
 def test_pdf(tmp_path):
     pdf = pytest.importorskip("pypdf")
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject

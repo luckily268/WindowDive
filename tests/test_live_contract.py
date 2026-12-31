@@ -96,6 +96,14 @@ REVISIONS = {
     "撤回任务": (["算了，不要发了"], "cancel", [], []),
     "补完改口": (["不对，你要这么发", "就发“明天上午见”"], "proceed", ["小陈", "明天上午见"], ["下午三点见"]),
 }
+INTERRUPTIONS = {
+    "只问进展": ("这事儿现在办到哪一步了？", {"route": "progress"}),
+    "另起任务": ("另外等会儿帮我查一下周末的天气", {"route": "new"}),
+    "暂缓": ("我先看一下，暂时别动", {"route": "pause"}),
+    "整体取消": ("这件事整个都不用做了", {"route": "cancel"}),
+    "查询并收紧权限": ("到哪了？先别发，我自己来发送", {"submission": "draft"}),
+    "引用取消": ("内容换成原文“取消任务”", {"submission": "submit"}),
+}
 
 
 @pytest.mark.skipif(os.getenv("WINDOWDIVE_LIVE_CONTRACT") != "1", reason="paid DeepSeek benchmark")
@@ -110,6 +118,7 @@ def test_live_contract(tmp_path):
         cases += [(name, [MESSAGE, *case[0]], False, None) for name, case in REVISIONS.items()]
         cases += [(name, [goal], False, None) for name, (goal, _) in ROUTING.items()]
         cases += [(name, [goal], False, None) for name, goal in WORKFLOWS.items()]
+        cases += [(name, [MESSAGE, followup], False, None) for name, (followup, _) in INTERRUPTIONS.items()]
 
     async def run():
         gate = asyncio.Semaphore(3)
@@ -121,7 +130,13 @@ def test_live_contract(tmp_path):
                 start = time.monotonic()
                 row = dict(name=name, turns=turns, expected=expected, model=cfg.model)
                 try:
-                    if name in ROUTING or name in WORKFLOWS:
+                    if name in INTERRUPTIONS:
+                        expected = row["expected"] = INTERRUPTIONS[name][1]
+                        async with asyncio.timeout(5):
+                            actual = await client.interpret_interruption(turns, workbook_check)
+                        if isinstance(actual, str):
+                            actual = {"route": actual}
+                    elif name in ROUTING or name in WORKFLOWS:
                         actual, steps = await client.initial_task(turns, workbook_check)
                         expected["single_gui"] = name in ROUTING and ROUTING[name][1]
                         actual.setdefault("single_gui", False)

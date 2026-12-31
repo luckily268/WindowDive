@@ -1445,16 +1445,24 @@ class Plan:
                     digest = self.evidence[-1]["sha256"] if added else ""
                     view = progress_key(text, getattr(runtime._task_browser, "url_digest", ""), digest)
                     no_progress = not added if operation.startswith("playwright.capture_") else view in self.recent_views
-                    self.stagnant = self.stagnant + 1 if no_progress else 0
+                    new_evidence = not no_progress
                     self.recent_views.append(view)
                     del self.recent_views[:-6]
                     self.previous_result = None
                 else:
                     self.recent_views.clear()
+                    # Distinct user inputs may yield identical answers. Changing a screen
+                    # query or inventing arguments isn't progress, nor extra tool budget.
                     outcome = (self.completed, text.strip())
-                    self.stagnant = self.stagnant + 1 if outcome == self.previous_result else 0
-                    self.previous_result = outcome
-                if policy and text.strip() and not self.stagnant:
+                    new_evidence = self.previous_result is None or outcome != self.previous_result[0]
+                    request = self.updates[-1] if self.updates else self.goal
+                    distinct_input = (not new_evidence and key != self.previous_result[1]
+                                      and not item.manifest.screen and "$input" in item.manifest.arguments.values()
+                                      and query.strip() and query in request)
+                    no_progress = not new_evidence and not (distinct_input and outcome[1])
+                    self.previous_result = (outcome, key)
+                self.stagnant = self.stagnant + 1 if no_progress else 0
+                if policy and text.strip() and new_evidence:
                     policy.tool_progress += 1
                 if not reading and not repeatable:
                     self.handled[key] = True

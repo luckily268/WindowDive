@@ -326,10 +326,18 @@ class UnifiedDualModeLLM:
         self._apply_thinking(payload, enabled=self.cfg.thinking_mode != "off")
         return payload
 
-    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+    def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        return self._stream(messages, self.cfg.action_max_tokens)
+
+    def stream_attachment(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        # Document answers may span many pages. Keep the short action limit
+        # and reasoning settings independent of the read-only answer budget.
+        return self._stream(messages, max(self.cfg.action_max_tokens, self.cfg.reflect_max_tokens))
+
+    async def _stream(self, messages, max_tokens) -> AsyncIterator[str]:
         if client := self._visual_client(messages):
             try:
-                async for chunk in client.stream_fast_action(messages):
+                async for chunk in client._stream(messages, max_tokens):
                     self.last_ttft_ms = client.last_ttft_ms
                     yield chunk
             finally:
@@ -342,7 +350,7 @@ class UnifiedDualModeLLM:
         loop = asyncio.get_running_loop()
         end = loop.time() + 3 * budget
         first = min(budget, 25.0) if getattr(self, "task_effort", None) == "off" else budget
-        stream = self._action_content(messages)
+        stream = self._action_content(messages, max_tokens)
         wait = first
         try:
             while True:
@@ -355,7 +363,7 @@ class UnifiedDualModeLLM:
         finally:
             await stream.aclose()
 
-    async def _action_content(self, messages):
+    async def _action_content(self, messages, max_tokens):
         self.last_usage = {}
         self.last_ttft_ms = None
         await self._ensure_dedup_probe(messages)
@@ -365,6 +373,7 @@ class UnifiedDualModeLLM:
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
+            payload["max_tokens"] = max_tokens
             yielded_any = False
             try:
                 async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
@@ -448,6 +457,19 @@ class UnifiedDualModeLLM:
 
     async def initial_task(self, utterances, verifier):
         return await self.interpret_task(utterances, verifier, plan=True)
+
+    async def interpret_interruption(self, utterances, verifier):
+        from dataclasses import replace
+        from functools import partial
+        from ..agent.contract import interpret
+
+        # Share transport only. Neither fallback selection nor token accounting
+        # for the foreground question should mutate the running task's client.
+        child = self.for_session("voice_" + uuid.uuid4().hex)
+        child.cfg = replace(self.cfg)
+        child.task_effort = "off"
+        return await interpret(partial(child.reflect_low_thinking, extraction=True),
+                               utterances, verifier, interruption=True)
 
     async def verify_outcome(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         return await self.reflect_low_thinking(messages, extraction=True, brief=True)

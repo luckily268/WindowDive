@@ -186,6 +186,92 @@ def review(job):
 class TaskControl:
     """Foreground ownership and queue transitions on the session event loop."""
 
+    def _progress_reply(self):
+        # Speak only task state. Never feed screenshots, tool output or model notes
+        # into the interruption classifier, or equate a click with a completed goal.
+        rt = self.runtime
+        plan = rt.plan
+        prefix = "任务已暂停。" if rt._voice_paused else ""
+        if plan and plan.steps:
+            total = len(plan.steps)
+            done = min(plan.completed, total)
+            current = ("当前步骤是" + clean(plan.steps[done])[:80]) if done < total else "正在确认最终结果"
+            return f"{prefix}当前计划进度 {done}/{total}，{current}。"
+        if rt.shelf.current.get("inflight"):
+            return prefix + "当前操作已发出，正在等待结果。"
+        if plan and not plan.calls:
+            return prefix + "正在规划，还没有确认完成的步骤。"
+        return prefix + "任务仍在处理中，还没有确认最终结果。"
+
+    async def handle_voice_update(self, text, utterance_gen):
+        """Resolve one final utterance against the worker it interrupted."""
+        rt = self.runtime
+        tid, worker, plan = self._active_task_id, rt._active_task, rt.plan
+        interpret = getattr(rt.llm, "interpret_interruption", None)
+        if utterance_gen is None:
+            utterance_gen = self._utterance_gen
+        contract = None
+        if (interpret and tid and worker and not worker.done() and rt._state == "running"
+                and rt.policy and rt.policy.automatic and rt.shelf and rt.shelf.current
+                and self._skills_allowed() and not self._tasks.get(tid, {}).get("skill")
+                and not (plan and (plan.pending or plan.direct or plan.private_document))
+                and not text.startswith("补充要求")):
+            # Keep consuming audio while the worker computes. Desktop dispatch remains
+            # gated until we know whether the user is retracting the previous command.
+            if rt._resume_event.is_set():
+                rt.set_soft_pause(True)
+            generation = self._speech_cancel_gen
+            job = rt.shelf.current
+            turns = [plan.goal, *plan.updates] if plan else [rt._current_goal]
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(5):
+                    decision = await interpret([*turns, text], plan.verifier if plan else None)
+                outcome = "amend" if isinstance(decision, dict) else decision
+            except Exception as exc:
+                # Unknown intent must neither resume a rejected operation nor enqueue speech.
+                decision = None
+                outcome = type(exc).__name__
+            print(f"[VOICE] route={outcome} elapsed_ms={(time.monotonic()-started)*1000:.0f}", flush=True)
+            if (asyncio.current_task().cancelling() or generation != self._speech_cancel_gen or tid != self._active_task_id
+                    or worker is not rt._active_task or worker.done() or rt._state != "running"
+                    or self.ending or not self._skills_allowed()):
+                return True
+            if (not rt.shelf or rt.shelf.current is not job or rt.plan is not plan
+                    or (plan and (plan.pending or turns != [plan.goal, *plan.updates]))):
+                decision = None
+            if decision == "cancel":
+                await rt.stop_current(reason="user_stop")
+                return True
+            if decision in ("progress", "new"):
+                self._pending_asr_elapsed_ms = None
+                if decision == "new":
+                    await self.enqueue(text)
+                else:
+                    await self.emit("say", text=self._progress_reply(), task_id=tid)
+                if worker is rt._active_task and not rt.vad.in_speech and utterance_gen == self._utterance_gen:
+                    rt.set_soft_pause(False)
+                    await self.set_label("Paused" if rt._voice_paused else "Working")
+                return True
+            if not isinstance(decision, dict):
+                rt.set_voice_pause(True)
+                await self.set_label("Paused", detail="Task paused")
+                if decision != "pause":
+                    await self.emit("say", task_id=tid, text="没能确认这句要求，任务已暂停。请再说一次，或说「继续」。")
+                return True
+            contract = decision
+        if not await rt.revise_voice_task(text, contract=contract):
+            return False
+        # submit_text opens the dispatch gate. A later utterance still owns its
+        # pause, even if its recognition finishes before this coroutine returns.
+        if rt.vad.in_speech or utterance_gen != self._utterance_gen:
+            rt.set_soft_pause(True)
+        self.append_task_note(f"Voice update: {text}")
+        if tid and tid == self._active_task_id:
+            await self.emit("task.voice_update", task_id=tid, text=text)
+        await self.set_label("Working", detail="Action")
+        return True
+
     async def publish_tasks(self, note=""):
         shelf = self.runtime.shelf
         if not shelf or not self._skills_allowed():

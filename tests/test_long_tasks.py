@@ -86,6 +86,7 @@ def test_realtime_zero_cap_does_not_end_turn():
         bridge = object.__new__(RealtimeSessionBridge)
         bridge.provider = "gemini_live"
         bridge._step_count = 36
+        bridge._turn_generation = 0
         bridge._get_max_steps = lambda: 0
         bridge._turn_cancelled = bridge._turn_saw_terminal = False
         bridge._turn_acted_gui = bridge._active_turn_opened_task = True

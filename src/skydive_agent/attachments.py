@@ -11,6 +11,41 @@ MAX_FILES = 5
 IMAGE = "data:image/jpeg;base64,"
 
 
+def _slides(path):
+    """Read slide text in deck order, keeping page boundaries for joint analysis."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    def content(shapes):
+        for shape in shapes:
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from content(shape.shapes)
+            elif shape.has_table:
+                for row in shape.table.rows:
+                    yield "\t".join(cell.text for cell in row.cells)
+            elif shape.has_text_frame and shape.text.strip():
+                yield shape.text
+
+    deck = Presentation(path)
+    if len(deck.slides) > 100:
+        raise ValueError("请拆分为不超过 100 页的演示文稿")
+    yield "仅提取幻灯片文本和表格，未包含图片、图表、隐藏页内容或演讲者备注。"
+    found = False
+    for index, slide in enumerate(deck.slides, 1):
+        if slide.element.get("show", "1").lower() in ("0", "false", "off"):
+            continue
+        yield f"[幻灯片 {index}]"
+        readable = False
+        for line in content(slide.shapes):
+            if line.strip():
+                found = readable = True
+                yield line
+        if not readable:
+            yield "[无可提取文字]"
+    if not found:
+        raise ValueError("没有可提取的幻灯片文字，请将需要分析的页面转为图片")
+
+
 def document(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 12 * 1024 * 1024:
@@ -25,7 +60,7 @@ def document(path):
             out = BytesIO()
             ImageOps.exif_transpose(im).convert("RGB").save(out, "JPEG", quality=90)
         return {"name": path.name, "jpeg": b64encode(out.getvalue()).decode("ascii")}
-    if ext in {".docx", ".xlsx"}:
+    if ext in {".docx", ".pptx", ".xlsx"}:
         with ZipFile(path) as z:
             if sum(i.file_size for i in z.infolist()) > 48 * 1024 * 1024:
                 raise ValueError("Office 文件解压后过大")
@@ -35,6 +70,8 @@ def document(path):
         if len(pdf.pages) > 100:
             raise ValueError("请拆分为不超过 100 页的 PDF")
         lines = (page.extract_text() or "" for page in pdf.pages)
+    elif ext == ".pptx":
+        lines = _slides(path)
     elif ext == ".docx":
         from docx import Document
         from docx.table import Table
@@ -61,7 +98,7 @@ def document(path):
     elif ext in {".txt", ".md", ".csv"}:
         lines = [path.read_text("utf-8-sig")]
     else:
-        raise ValueError("请选择图片、PDF、DOCX、XLSX 或 UTF-8 文本")
+        raise ValueError("请选择图片、PDF、DOCX、PPTX、XLSX 或 UTF-8 文本")
     parts = []
     size = 0
     for line in lines:
@@ -90,6 +127,13 @@ def independent_files(question, files):
         return None
     prompts = [messages(question + "。只处理本次提供的一份内容，直接给出这一份的结果。", [f]) for f in files]
     return IndependentFiles(prompts, [f["name"] for f in files])
+
+
+def stream_answer(model, prompt):
+    # Third-party backends may only implement the original streaming protocol.
+    if hasattr(type(model), "stream_attachment"):
+        return model.stream_attachment(prompt)
+    return model.stream_fast_action(prompt)
 
 
 def messages(question, files):

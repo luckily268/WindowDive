@@ -129,7 +129,8 @@ def test_monitor_topologies():
         assert win.primary_capture_region([{}, *displays], (0, 0, 2560, 1440)) == main
 
 
-@pytest.mark.parametrize("case", ["resized", "identical", "moved", "capture_failed", "focus", "cursor", "dpi"])
+@pytest.mark.parametrize("case", ["resized", "identical", "moved", "capture_failed", "focus", "cursor", "dpi",
+                                  "slow_moved", "slow_stable", "slow_expired", "slow_interrupted", "fast_stable"])
 def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, case):
     from test_adaptive_execution import Replay
     from test_task_recovery import session as make_session
@@ -159,8 +160,23 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
         dispatch = AsyncMock(wraps=rt.executor.execute)
         rt.executor = SimpleNamespace(execute=dispatch, can_short_edit=lambda: True)
         original = None
+        preview_started = asyncio.Event()
+        previews = []
+        pulls = []
+
+        async def preview():
+            preview_started.set()
+            current = image(size, new_point if case == "slow_moved" else (100, 90))
+            previews.append(current)
+            return current, {"window": "app"}, rt._frame_seq
+
+        if case.startswith(("slow_", "fast_")):
+            rt.executor.can_native_desktop = lambda: True
+            rt.executor.preview_desktop = preview
+            monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: {"window": "app"})
 
         async def capture(seq):
+            pulls.append(seq)
             if original is None:
                 return image(size, (100, 90))
             if case == "capture_failed":
@@ -173,6 +189,19 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
             if original is None:
                 original = rt._latest_frame
                 assert original.data_url() in model.prompts[-1]
+                if case.startswith(("slow_", "fast_")):
+                    if case.startswith("slow_"):
+                        await asyncio.sleep(1.02)
+                    yield "click 100 90\n"
+                    if case.startswith("slow_"):
+                        await asyncio.wait_for(preview_started.wait(), .5)
+                        if case == "slow_expired":
+                            await asyncio.sleep(.4)
+                    if case == "slow_interrupted":
+                        rt.set_soft_pause(True)
+                        rt.set_soft_pause(False)
+                    assert not dispatch.await_count
+                    return
                 # The live feed advances while the model is still generating.
                 await asyncio.sleep(.01)
                 if case in ("focus", "cursor", "dpi"):
@@ -190,6 +219,10 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
                     rt._store_captured_frame(image(new_size, point), "live")
                 yield "click 100 90\n"
             elif not dispatch.await_count and len(model.prompts) == 2:
+                if case == "slow_moved":
+                    assert len(pulls) == 1 and previews[0].data_url() in model.prompts[-1]
+                elif case == "slow_expired":
+                    assert len(pulls) == 2
                 assert image(new_size, new_point).data_url() in model.prompts[-1]
                 yield f"click {new_point[0]} {new_point[1]}\n"
             else:
@@ -201,7 +234,12 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
             await app._start_task("点击左侧最后一个标签", source="text")
             result = await asyncio.wait_for(rt._active_task, 6)
             clicks = [(c.args[0].raw, c.args[1]) for c in dispatch.await_args_list if c.args[0].verb == "click"]
-            stable = case in ("identical", "cursor")
+            stable = case in ("identical", "cursor", "slow_stable", "fast_stable")
+            assert len(previews) == int(case.startswith("slow_"))
+            if case == "slow_interrupted":
+                assert not clicks and result["status"] == "paused"
+                assert len(model.prompts) == 1
+                return
             assert ("target_recheck" in result["timing"]["routes"]) != stable
             if case == "capture_failed":
                 assert not clicks and result["status"] == "paused"
@@ -222,13 +260,25 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
     ("drag 20 40 350 5\n", "length", True),
     ("mouse_down 350 5\n", "length", True),
     ("scroll 350 5 0 12\n", "length", True),
+    ('type "partial"\n', "length", True),
+    ("press enter\n", "length", True),
+    ("hotkey ctrl+v\n", "length", True),
+    ("hotkey ctrl+s\n", "length", True),
+    ("press delete\n", "length", True),
+    ("hotkey ctrl+x\n", "length", True),
+    ("hotkey alt+f4\n", "length", True),
+    ("press space\n", "length", True),
+    ("press backspace\n", "content_filter", False),
+    ('type "partial"\npress enter\n', "content_filter", False),
+    ('type "partial"\nclick 350 5 68\n', "stop", True),
     ("click 350 5", "length", True),
     ("click 350 5\n68\npress enter\n", "stop", True),
     ("click 350 5 68\npress enter\n", "stop", True),
     ("click 350 5\n", "content_filter", False),
-    ("press tab\nclick 350 5\n", "length", False),
+    ("press tab\nclick 350 5\n", "length", True),
+    ('say "checking"\nclick 350 5\n', "length", False),
 ])
-def test_windows_runtime_waits_for_click_stream_end(tmp_path, monkeypatch, first, reason, retry):
+def test_windows_runtime_waits_for_input_stream_end(tmp_path, monkeypatch, first, reason, retry):
     from skydive_agent.config import LLMConfig
     from skydive_agent.llm.client import UnifiedDualModeLLM
     from test_adaptive_execution import Replay
@@ -262,14 +312,15 @@ def test_windows_runtime_waits_for_click_stream_end(tmp_path, monkeypatch, first
             try:
                 await app._start_task("点击左侧最后一个标签", source="text")
                 result = await asyncio.wait_for(rt._active_task, 6)
-                inputs = [c.raw for c in rt.executor.executed if c.verb in ("click", "press", "drag", "mouse_down", "scroll")]
+                inputs = [c.raw for c in rt.executor.executed if c.verb not in ("done", "say", "noop")]
                 if retry:
                     assert inputs == ["click 350 568"]
                     assert "one plain command" in calls[1]["content"]
                     assert ("output_limit" if reason == "length" else "invalid_pointer") in result["timing"]["routes"]
                 else:
                     assert len(calls) == 1
-                    assert inputs == (["press tab"] if first.startswith("press") else [])
+                    assert not inputs
+                    assert any(c.verb == "say" for c in rt.executor.executed) == first.startswith("say")
             finally:
                 await rt.aclose()
 
