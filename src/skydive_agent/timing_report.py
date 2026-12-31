@@ -30,7 +30,7 @@ def _events(path):
 def summarize(root):
     """Join deferred verdicts within one writer only. Each foreground submission counts once."""
     files = [root] if root.is_file() else root.rglob("events.jsonl")
-    durations = ("first_action_ms", "first_response_ms", "planning_model_ms", "permission_ms",
+    durations = ("first_action_ms", "first_response_ms", "voice_to_response_ms", "planning_model_ms", "permission_ms",
                  "foreground_ms", "completion_ms", "idle_ms", "recovery_ms")
     groups = {}
     for path in files:
@@ -66,6 +66,7 @@ def summarize(root):
             group["foreground_ms"].append(elapsed)
             group["first_action_ms"].append(event.get("first_action_ms"))
             group["first_response_ms"].append(event.get("first_response_ms"))
+            group["voice_to_response_ms"].append(event.get("voice_to_response_ms"))
             if status not in ("executed", "completed", "paused", "error", "stopped", "interrupted", "max_steps"):
                 status = "other"
             group["outcomes"][status] += 1

@@ -27,6 +27,40 @@ def setup_runtime():
     return plan, runtime
 
 
+def test_equal_results_for_different_inputs_are_not_a_loop(counter):
+    plan, runtime = setup_runtime()
+    queries = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸"]
+    plan.goal = "分别统计字数 " + "、".join(queries)
+    runtime.llm.reflect_low_thinking = AsyncMock(side_effect=[
+        NS(content=json.dumps(dict(steps=["统计", "汇总"], completed=0, tool=int(bool(q)), query=q)))
+        for q in [*queries, ""]])
+    asyncio.run(plan.advance(runtime))
+    assert not plan.denied, plan.status
+    assert [r["query"] for r in plan.results] == queries
+    assert len({r["result"] for r in plan.results}) == 1
+    assert not plan.stagnant
+    assert runtime.policy.tool_progress == 1
+
+
+def test_exact_duplicate_tool_request_still_stops(counter):
+    plan, runtime = setup_runtime()
+    runtime.llm.reflect_low_thinking = AsyncMock(return_value=NS(
+        content=json.dumps(dict(steps=["统计"], completed=0, tool=1, query="你好"))))
+    asyncio.run(plan.advance(runtime))
+    assert plan.denied and plan.calls == 1 and "完全相同" in plan.status
+
+
+def test_argument_churn_does_not_bypass_stall_guard(counter, monkeypatch):
+    plan, runtime = setup_runtime()
+    monkeypatch.setattr(skills, "run_skill", AsyncMock(return_value=("unchanged", [])))
+    runtime.llm.reflect_low_thinking = AsyncMock(side_effect=[
+        NS(content=json.dumps(dict(steps=["统计"], completed=0, tool=1, query=f"generated-{i}")))
+        for i in range(5)])
+    asyncio.run(plan.advance(runtime))
+    assert plan.denied and plan.calls == 4 and plan.stagnant == 3
+    assert runtime.policy.tool_progress == 1
+
+
 def test_parallel_exact_excerpts_and_incremental_count(counter, monkeypatch):
     plan, runtime = setup_runtime()
     queries = ["你好", "world", "third"]

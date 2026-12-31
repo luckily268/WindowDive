@@ -61,6 +61,8 @@ class ActionResult:
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
+    # Local monotonic time when the executor started waiting for the UI after dispatch.
+    settle_started: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

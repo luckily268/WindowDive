@@ -143,6 +143,45 @@ def test_task_snapshot_reuse_keeps_actions_new_evidence_and_cached_prefix():
     assert updated in mem.messages()[-1]["content"]
 
 
+def test_recent_action_views_preserve_references_motion_and_review():
+    mem = SharedKVCacheMemory32K("system")
+    frames = [ScreenFrame(bytes([i]), 16, 16, i) for i in range(8)]
+    for i in range(6):
+        mem.append_user(f"[evidence {i}]", frame=frames[i], pinned=i == 0,
+                        extra_frames=frames[6:] if i == 4 else [],
+                        tag="recall" if i == 2 else f"fast_prompt_step_{i}")
+        if i != 5:
+            mem.append_assistant(f"action {i}")
+    full = mem.messages()
+    recent = mem.messages(recent_action_views=2)
+    assert [f.data_url() in str(recent) for f in frames] == [True, False, True, False, True, True, True, True]
+    assert all(f"evidence {i}" in str(recent) for i in range(6))
+    assert mem.messages() == full and mem.prefix_epoch == 0
+
+
+def test_live_guidance_expires_and_reserves_space_without_mutating_evidence():
+    cfg = ContextConfig(max_tokens=4096, reserve_output_tokens=512, keep_initial_frame=False,
+                        compact_evicted_summary=False)
+    guidance = "\nOnly this observation. " * 240
+    plan = "\nStable constraint: do not submit"
+    mem = SharedKVCacheMemory32K("system", cfg)
+    for i in range(10):
+        mem.append_user(f"[step {i}] " + "evidence " * 85, task_context=plan)
+        mem.append_assistant(f"action {i}")
+    assert mem.stats()["eviction_events"] == 0
+    mem.append_user("[current] draft", task_context=plan, reserve_for=guidance)
+    assert mem.stats()["eviction_events"] == 1
+    assert mem.messages(current_context=guidance)[-1]["content"].endswith(guidance)
+    assert guidance not in str(mem.messages())
+    assert any(plan in m["content"] for m in mem.messages())
+    mem.append_assistant("click 1 1")
+    mem.append_user("[next]", frame=ScreenFrame(b"pixels", 8, 8))
+    current = mem.messages(current_context="recheck")
+    assert current[-1]["content"][-1] == {"type": "text", "text": "recheck"}
+    assert current[-2]["content"] == "click 1 1"
+    assert mem.messages()[-1]["content"][-1]["type"] == "image_url"
+
+
 def test_reused_task_snapshot_survives_eviction_with_and_without_pinning():
     plan = "\nTask data: " + "requirement " * 90 + "last failure"
     for pinned in (True, False):

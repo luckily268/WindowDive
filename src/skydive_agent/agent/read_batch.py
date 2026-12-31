@@ -20,6 +20,7 @@ def multiple_workbooks(text):
 
 async def analyze_independent_files(runtime, goal, batch):
     """No tools, shared conversation, or GUI. Preserve input order on partial failure."""
+    from ..attachments import stream_answer
     slots = asyncio.Semaphore(2)
     completed, failed = set(), set()
     ids = list(range(1, len(batch.names) + 1))
@@ -44,7 +45,7 @@ async def analyze_independent_files(runtime, goal, batch):
             try:
                 # An independent prefix and dedup state per document, same HTTP pool.
                 model = runtime.llm.for_session("file_" + uuid4().hex)
-                parts = [chunk async for chunk in model.stream_fast_action(messages)]
+                parts = [chunk async for chunk in stream_answer(model, messages)]
                 result = "".join(parts).strip()
                 if not result:
                     raise ValueError

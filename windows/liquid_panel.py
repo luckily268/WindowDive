@@ -223,7 +223,7 @@ class LiquidPanel:
         from tkinter import filedialog
         from skydive_agent.attachments import document, messages
         paths = filedialog.askopenfilenames(title="选择附件（点击发送后交给当前模型分析）",
-            filetypes=[("图片、文档和表格", "*.png *.jpg *.jpeg *.webp *.pdf *.docx *.xlsx *.txt *.md *.csv")])
+            filetypes=[("图片、文档和表格", "*.png *.jpg *.jpeg *.webp *.pdf *.docx *.pptx *.xlsx *.txt *.md *.csv")])
         if not paths:
             return
         if len(self.files) + len(paths) > 5:

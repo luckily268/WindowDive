@@ -12,6 +12,38 @@ from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
 
+def test_interruption_uses_one_isolated_user_only_request_per_turn():
+    async def run():
+        turns = ["输入甲", "换成乙"]
+        contract = dict(visible=False, single_gui=True, artifact=None, acceptance=["输入乙"])
+        replies = [{"route": "progress"}, contract, {"route": "approve"},
+                   {"route": "new", "task_id": "other"}, {"route": "cancel", "command": "press enter"}]
+        requests = []
+
+        def answer(request):
+            payload = json.loads(request.content)
+            assert payload["thinking"] == {"type": "disabled"} and not payload["stream"]
+            assert [m["role"] for m in payload["messages"]] == ["system", "user"]
+            assert json.loads(payload["messages"][1]["content"]) == turns
+            requests.append(payload)
+            msg = {"content": json.dumps(replies[len(requests) - 1])}
+            return httpx.Response(200, json={"choices": [{"message": msg, "finish_reason": "stop"}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+            model = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com/v1",
+                                                 thinking_mode="on"), http_client=client)
+            model.task_effort = "high"
+            model.last_usage = {"total_tokens": 99}
+            assert await model.interpret_interruption(turns, None) == "progress"
+            assert await model.interpret_interruption(turns, None) == contract
+            for _ in range(3):
+                with pytest.raises(ValueError):
+                    await model.interpret_interruption(turns, None)
+            assert len(requests) == 5
+            assert model.task_effort == "high" and model.last_usage == {"total_tokens": 99}
+    asyncio.run(run())
+
+
 def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
     qwen_llm = UnifiedDualModeLLM(LLMConfig(dialect="qwen4", model="Qwen4-35B-A3B"))
     q_fast = qwen_llm.build_fast_action_payload([{"role": "user", "content": "hi"}])

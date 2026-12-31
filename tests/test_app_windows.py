@@ -43,6 +43,66 @@ def run(desktop, text="打开微信", *, model=False):
     return asyncio.run(desktop.executor.execute(cmd, None))
 
 
+@pytest.mark.parametrize("text,model,wait,expected", [
+    ('open_app "Example"', True, 200, 10.4),
+    ('open_url "https://example.invalid"', True, 200, 10.4),
+    ('open_app "Example"', True, 0, None),
+    ("打开记事本", False, 200, None),
+])
+def test_launch_settle_starts_after_dispatch(desktop, monkeypatch, text, model, wait, expected):
+    now = 10.0
+
+    async def launch(*args, **kwargs):
+        nonlocal now
+        now += .4  # Launcher work must not count as waiting for the screen.
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(win, "time", SimpleNamespace(monotonic=lambda: now, perf_counter=lambda: now))
+    monkeypatch.setattr(win, "asyncio", SimpleNamespace(sleep=sleep))
+    desktop.executor._open_app = desktop.executor._open_url = launch
+    desktop.executor.app_open_wait_ms = wait
+    result = run(desktop, text, model=model)
+    assert result.ok and result.settle_started == expected
+    assert result.elapsed_ms == pytest.approx(600 if expected else 400)
+    assert "settle_started" not in result.to_dict()
+
+
+@pytest.mark.parametrize("line", ["drag 1 2 3 4", "stroke 1 2 30 40 60 70", "circle 200 120 18"])
+def test_voice_interruption_releases_held_button(monkeypatch, line):
+    monkeypatch.setattr(win, "check_windows_uipi_target", lambda *a: (True, ""))
+    monkeypatch.setattr(win, "enable_windows_dpi_awareness", lambda: None)
+    for name in ("get_windows_primary_bounds", "get_windows_virtual_bounds"):
+        monkeypatch.setattr(win, name, lambda: (0, 0, 1000, 800))
+    ex = win.WindowsExecutor()
+    ex._move_abs = ex._check_landing = Mock()
+    events = []
+    ex._send_inputs = events.extend
+    ex._mouse_input = lambda flags, *a: flags
+    with bind_dispatch(lambda: len(events) < 2), pytest.raises(RuntimeError, match="partial_input"):
+        ex._exec_win32_sync(parse_action_line(line), None)
+    assert len(events) == 3
+    assert events[0] == win.MOUSEEVENTF_LEFTDOWN and events[-1] == win.MOUSEEVENTF_LEFTUP
+
+
+@pytest.mark.parametrize("line", ["click 10 20", "drag 10 20 90 40", "scroll 10 20 0 50"])
+def test_foreground_switch_at_pointer_landing_blocks_input(monkeypatch, line):
+    monkeypatch.setattr(win, "check_windows_uipi_target", lambda *a: (True, ""))
+    monkeypatch.setattr(win, "enable_windows_dpi_awareness", lambda: None)
+    for name in ("get_windows_primary_bounds", "get_windows_virtual_bounds"):
+        monkeypatch.setattr(win, name, lambda: (0, 0, 1000, 800))
+    ex = win.WindowsExecutor()
+    ex._move_abs = Mock()
+    ex._check_landing = Mock()
+    ex._send_inputs = Mock()
+    with bind_dispatch(lambda: True, pointer_guard=lambda: not ex._move_abs.called):
+        with pytest.raises(RuntimeError, match="dispatch_target_changed"):
+            ex._exec_win32_sync(parse_action_line(line), None)
+    ex._send_inputs.assert_not_called()
+
+
 def test_already_active_wins_even_when_z_order_differs(desktop):
     for hwnd in (44, 100):
         desktop.windows[hwnd] = apps.Window(hwnd, 1, 1, "weixin", False)
