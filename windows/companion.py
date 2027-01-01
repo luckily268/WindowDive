@@ -304,6 +304,8 @@ class Companion:
         self.permission_bubble = None
         self.saved_tasks, self.queued_tasks = [], []
         self.confirm_resume = None
+        self.clear_token = ""
+        self.clear_timer = None
         self.shelf_note = ""
         self.version, self.update_callback = version, check_updates
         self.download_update, self.install_update = download_update, install_update
@@ -1115,6 +1117,31 @@ class Companion:
                 self.send(text)
         self.draw()
 
+    def _end_clear_saved(self):
+        if self.clear_timer is not None:
+            self.root.after_cancel(self.clear_timer)
+            self.clear_timer = None
+
+    def clear_saved_tasks(self, token):
+        if self.clear_timer is not None:
+            return
+        if not token or token != self.clear_token or not self.saved_tasks:
+            self.shelf_note = "待恢复任务已变化，请核对最新列表。"
+        elif not self.ready or not self.task_control:
+            self.shelf_note = "请先连接本机服务。"
+        else:
+            def expired():
+                self.clear_timer = None
+                self.shelf_note = "未收到清除结果，请核对任务列表。"
+                self.draw()
+            # Retain every row until the backend commits and publishes the updated shelf.
+            self.clear_timer = self.root.after(10000, expired)
+            self.shelf_note = ""
+            if not self.task_control("task.clear_saved", {"token": token}):
+                self._end_clear_saved()
+                self.shelf_note = "连接不可用，未发送清除请求。"
+        self.draw()
+
     def manage_task(self, ident, discard=False):
         if not self.task_control:
             return
@@ -1217,6 +1244,12 @@ class Companion:
         if kind == "task.shelf":
             previous = self.saved_tasks
             self.saved_tasks, self.queued_tasks = value["saved"], value["queue"]
+            token = value.get("clear_token", "")
+            if token != self.clear_token or value.get("clear_ack") == self.clear_token:
+                self._end_clear_saved()
+            self.clear_token = token
+            if not any(job["id"] == self.confirm_resume for job in self.saved_tasks):
+                self.confirm_resume = None
             self.shelf_note = value.get("note", "")
             if not self.chat.active:
                 notice = self.shelf_note
@@ -1349,10 +1382,14 @@ class Companion:
         if kind == "connected":
             self.plan = {}
             self.saved_tasks, self.queued_tasks = [], []
+            self._end_clear_saved()
+            self.clear_token = self.shelf_note = ""
             self.confirm_resume = None
             self.ready = True
             self.chat.notice = ""
         elif kind == "status" and value == "Offline":
+            self._end_clear_saved()
+            self.clear_token = ""
             self.ready = False
             self.standby = False
             self.set_live(False)
@@ -2329,6 +2366,13 @@ class Companion:
                     if not rows:
                         continue
                     line(title, "heading", "space")
+                    if rows is self.saved_tasks and self.clear_token:
+                        if self.clear_timer is not None:
+                            line("正在清除…", "detail")
+                        else:
+                            line(f"一键清除待恢复任务（{len(rows)}）", "ai", "clear_saved")
+                            b.tag_bind("clear_saved", "<Button-1>",
+                                       lambda e, token=self.clear_token: self.clear_saved_tasks(token))
                     for i, row in enumerate(rows, 1):
                         key = row["id"]
                         line(f"{i}. {row['goal'][:100]}", "usertext", "space")

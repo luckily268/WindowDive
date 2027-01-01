@@ -192,6 +192,40 @@ def test_task_lifecycle_and_drafts(tk_host):
         root.destroy()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GUI")
+def test_clear_saved_rejects_stale_ui_and_waits_for_receipt(tk_host):
+    import tkinter as tk
+    root = tk.Toplevel(tk_host)
+    control = Mock(return_value=False)
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, task_control=control)
+        panel = object.__new__(liquid_panel.LiquidPanel)
+        panel.view = v
+        v.receive("connected", True)
+        v.receive("task.updated", dict(task_id="live", title="工作中", state="active"))
+        saved = [dict(id="older", goal="待恢复", reason="暂存", inflight="")]
+        queue = [dict(id="next", goal="排队")]
+        v.receive("task.shelf", dict(saved=saved, queue=queue, clear_token="v1"))
+        v.confirm_resume = "older"
+        assert liquid_panel.snapshot(v)["clearToken"] == "v1"
+        panel.dispatch(dict(action="clearSaved", value="stale"))
+        control.assert_not_called()
+        request = dict(action="clearSaved", value="v1")
+        panel.dispatch(request)
+        assert "未发送" in v.shelf_note and not v.clear_timer and v.saved_tasks == saved
+        control.reset_mock()
+        control.return_value = True
+        panel.dispatch(request)
+        panel.dispatch(request)
+        control.assert_called_once_with("task.clear_saved", {"token": "v1"})
+        assert liquid_panel.snapshot(v)["clearing"] and v.saved_tasks == saved
+        v.receive("task.shelf", dict(saved=[], queue=queue, clear_token="", clear_ack="v1", note="已清除"))
+        assert not v.saved_tasks and not v.confirm_resume and v.clear_timer is None
+        assert v.queued_tasks == queue and v.chat.active.task == "live"
+    finally:
+        root.destroy()
+
+
 def scripted_panel(tmp_path, monkeypatch, gestures):
     # Add scripted UI gestures only to a temporary, isolated copy of the host.
     base = liquid_panel.HOST.parents[3]
@@ -607,6 +641,48 @@ def test_webview2_voiceprint(tmp_path, monkeypatch, tk_host):
         v.send.assert_not_called()
         host.close()
         assert host.process.wait(5) == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not liquid_panel.HOST.exists(), reason="Build LiquidPanel first")
+def test_webview2_clear_saved_only(tmp_path, monkeypatch, tk_host):
+    import tkinter as tk
+    scripted_panel(tmp_path, monkeypatch, r"""
+    ;(()=>{
+      let sent=false
+      chrome.webview.addEventListener('message',({data})=>{
+        if(!data.state)return
+        const button=$('#tasks .saved-heading button')
+        if(!sent&&button){
+          sent=true
+          button.click()
+          button.click()
+        }else if(sent&&!button&&$('#tasks').textContent.includes('排队任务')&&!data.state.saved.length){
+          $('#fold').click()
+        }
+      })
+    })()
+    """)
+    root = tk.Toplevel(tk_host)
+    calls = []
+    queue = [dict(id="queue", goal="排队任务")]
+    def control(kind, data):
+        calls.append((kind, data))
+        v.receive("task.shelf", dict(saved=[], queue=queue, clear_ack="revision"))
+        return True
+    try:
+        v = Companion(root, send=Mock(), stop=Mock(), close=root.destroy, web_panel=True, task_control=control)
+        v.receive("connected", True)
+        v.receive("task.shelf", dict(saved=[dict(id="saved", goal="暂存任务", inflight="")],
+                                     queue=queue, clear_token="revision"))
+        v.layout("任务")
+        deadline = time.monotonic() + 12
+        while v.liquid and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert calls == [("task.clear_saved", {"token": "revision"})]
+        assert v.cached_panel and not v.saved_tasks and v.queued_tasks == queue
     finally:
         root.destroy()
 

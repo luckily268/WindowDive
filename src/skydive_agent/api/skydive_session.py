@@ -651,6 +651,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._choice_token = ""
         self._speech_choice = None
         self.saved_tasks = []
+        self.saved_versions = {}
+        self.clear_token = ""
         self.ending = False
         self.pump = None
         self.dispatch_lock = asyncio.Lock()
@@ -1120,6 +1122,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             self._reviews.popleft()
             if not self.ending and self._skills_allowed():
                 record["outcome"] = "completed" if result is True else "unverified"
+                if self.foreground and self.foreground.last_task == str(tid):
+                    self.foreground.outcome(tid, record["outcome"])
                 await self.emit("task.review", task_id=tid, confirmed=result is True)
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
@@ -1289,6 +1293,11 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             shelf = self.runtime.shelf
             if self.ending:
                 return
+            if source == "voice":
+                from ..agent.visual_handoff import origin
+                voice = origin.get()
+                if voice and not voice.valid():
+                    return False
             if shelf and self._skills_allowed() and self._active_task_id and not self.runtime.is_idle:
                 if restored:
                     await self.publish_tasks("请先完成当前任务")
@@ -1435,9 +1444,15 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         if not local and self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return True
+        from ..agent.visual_handoff import origin
+        voice = origin.get() if source == "voice" else None
+        if voice and not voice.valid():
+            return False
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
+        if voice:
+            voice.bind_task(tid)
         self.runtime.timing_task_id = tid
         if shelf := (self.runtime.shelf if eligible else None):
             if restored or queued:
@@ -2110,6 +2125,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     and type(paused) is bool and (paused or not (self.runtime.vad.in_speech or self._asr_in_flight))):
                 self.runtime.set_voice_pause(paused)
                 await self.set_label("Paused" if paused else "Working", detail="Task paused" if paused else "Working")
+            return
+
+        if etype == "task.clear_saved":
+            await self.clear_saved_tasks(d.get("token"))
             return
 
         if etype in ("task.resume", "task.discard", "task.queue", "task.checkpoint", "task.takeover"):

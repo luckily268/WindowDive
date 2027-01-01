@@ -360,9 +360,11 @@ class SkyDiveRuntime:
         if guard and not guard():
             return True
         current = preview or self._latest_frame
-        if (self._fresh_frame_provider and (not current or time.time() - current.ts > 5)):
+        from .visual_handoff import origin
+        max_age = .75 if origin.get() else 5
+        if (self._fresh_frame_provider and (not current or time.time() - current.ts > max_age)):
             current, fresh = await self._capture_post_action_frame("before_click", fresh_after=time.time() - .02)
-            if not fresh or not current or time.time() - current.ts > 5:
+            if not fresh or not current or time.time() - current.ts > max_age or (guard and not guard()):
                 return True
         if not current or current is frame:
             return False
@@ -1550,7 +1552,9 @@ class SkyDiveRuntime:
         try:
             from contextlib import AsyncExitStack
             from .browser import Browser
+            from .visual_handoff import task_observer
             async with AsyncExitStack() as stack:
+                await stack.enter_async_context(task_observer(self, source))
                 self._task_browser = Browser(stack, self.history.session_dir / "evidence")
                 try:
                     return await self._run_goal(goal, source=source)
@@ -1676,10 +1680,12 @@ class SkyDiveRuntime:
         all_steps: deque[dict[str, Any]] = deque(maxlen=None if limit > 0 else 256)
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
-        from .routing import multiple_documents, voice_intent
+        from .routing import multiple_documents, needs_desktop_effect, voice_intent
+        from . import visual_handoff
         require_operation = (source in ("voice", "text") and self._resolved_target() == "windows"
                              and (multiple_documents(goal) or (source == "voice" and self.cfg.minicpm.enabled
                                   and self.cfg.minicpm.background and voice_intent(goal) == "action")))
+        require_effect = require_operation and needs_desktop_effect(goal)
         performed_operation = False
         any_overlay_executed_in_task = False
         active_plan = ""
@@ -1734,6 +1740,7 @@ class SkyDiveRuntime:
                 refreshed, fresh = await self._capture_post_action_frame(
                     "before_routing", fresh_after=time.time() - .02)
                 initial_frame = refreshed if fresh and refreshed and 0 <= time.time() - refreshed.ts < 1 else None
+            visual_handoff.prime(initial_frame)
             if self._resolved_target() == "windows" and (plan or policy):
                 request = plan.updates[-1] if plan and plan.updates else goal
                 reference_issue = self.layers.desktop.resolve(
@@ -2180,6 +2187,8 @@ class SkyDiveRuntime:
                     )
                 else:
                     live = step_guidance
+                    if not text_only:
+                        live += await visual_handoff.observation(latest_attached, "action")
                     if not text_only and (policy or plan):
                         live += self.layers.current(latest_attached)
                         if recovery_step:
@@ -2331,6 +2340,9 @@ class SkyDiveRuntime:
                             blocked = "text_only"
                             return
                         pointer = windows_target and cmd.verb in POINTER_FIELDS
+                        if pointer and not visual_handoff.pointer_supported(cmd):
+                            blocked = "missing_anchor"
+                            return
                         # An edit following a focus click has its own stronger UIA binding.
                         focus_guard = (window_guard if not binding and last_gui_finished is None
                                        and cmd.verb in ("type", "press", "hotkey") else None)
@@ -2706,6 +2718,10 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
+                if blocked == "missing_anchor":
+                    final_status, stage = "paused", "capture"
+                    stop_detail = "推理接口未接收图片，目标位置没有匹配的文字框。已暂停，请确认目标或切换视觉接口。"
+                    break
                 if blocked == "target_recheck":
                     route(blocked)
                     if not target_retry and not recovery_step and not step_results and not ephemeral_probe and (not limit or step + offset < limit):
@@ -2850,8 +2866,10 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 had_gui_action = last_gui_finished is not None or any(r.command.verb == "wait" for r in step_results)
-                performed_operation |= any(r.ok and r.command.verb not in (
-                    "say", "noop", "done", "wait", "move", "escalate", "ask") for r in step_results)
+                performed_operation |= any(
+                    r.ok and r.command.verb not in ("say", "noop", "done", "wait", "move", "escalate", "ask")
+                    and (not require_effect or (not r.simulated and r.command.verb not in _OVERLAY_VERBS))
+                    for r in step_results)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
@@ -3063,8 +3081,16 @@ class SkyDiveRuntime:
                 #     result with fresh evidence can release the user before idle review.
                 had_error = any(not r.ok for r in burst_action_results)
                 hit_burst_cap = (burst_steps >= max(1, burst_limit)) and not fast_emitted_done
-                missing_action = (require_operation and not performed_operation
-                                  and not (plan and (plan.operations or plan.desktop_receipt or plan.checks or plan.evidence)))
+                missing_action = require_operation and not performed_operation
+                if missing_action and plan:
+                    if require_effect:
+                        missing_action = not any(op not in (
+                            "reader", "ocr", "browser_view", "workbook_check", "word-count", "annotate",
+                            "screenshot", "playwright.snapshot", "playwright.find",
+                            "playwright.capture_element", "playwright.capture_viewport", "playwright.capture_page",
+                        ) for op in plan.operations)
+                    else:
+                        missing_action = not (plan.operations or plan.desktop_receipt or plan.checks or plan.evidence)
                 empty_stop = not step_results
                 fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
                 needs_reflect = (
@@ -3135,7 +3161,7 @@ class SkyDiveRuntime:
                     and changed
                     and 0 <= time.time() - outcome_frame.ts <= 5)
                 deferred = bool(
-                    self.finishing and provisional and not policy.sensitive and not restoring and not (self.shelf and self.shelf.queue)
+                    self.finishing and provisional and not missing_action and not policy.sensitive and not restoring and not (self.shelf and self.shelf.queue)
                     and (implicit_scroll or can_review_at_idle(burst_action_results))
                     and (not plan or plan.single_gui_outcome()) and not proactive_watch and not early_partial
                     and (not offset or (source == "voice_revision" and plan and plan.compact))
@@ -3231,6 +3257,13 @@ class SkyDiveRuntime:
                     drained_pre_reflect = self._drain_live_frames(label=f"pre_reflect_{step}")
                     if drained_pre_reflect:
                         post_frame = drained_pre_reflect[-1]
+                # A burst can end with a standalone done. Its previous action
+                # already supplied a fresh post-action frame in the memory.
+                # Reuse the OCR without attaching a second copy of that image.
+                review_view = {}
+                if (visual_handoff.origin.get() and not had_gui_action and not blocked
+                        and not post_frame and latest_attached and not post_action_stale_note):
+                    review_view["current_view"] = latest_attached
 
                 # Detect loops even when a reflection has cleared the fast executor's history.
                 attempts = 0
@@ -3309,6 +3342,7 @@ class SkyDiveRuntime:
                             action_results=burst_action_results,
                             memory=self.memory,
                             post_action_frame=post_frame,
+                            **review_view,
                             history_path=str(self.history.history_path),
                             loop_note=loop_note,
                             frame_warning=post_action_stale_note,
@@ -3325,6 +3359,7 @@ class SkyDiveRuntime:
                         report = await self._await_model("复核", self.reflector.evaluate(
                             goal=goal, step=step, action_results=burst_action_results,
                             memory=self.memory, post_action_frame=post_frame,
+                            **review_view,
                             history_path=str(self.history.history_path),
                             loop_note='Your last reply failed validation. Only output a JSON object like '
                                       '{"task_completed":false,"should_continue":false,"next_action_plan":"missing evidence"}. '

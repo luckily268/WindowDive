@@ -241,6 +241,11 @@ def test_live_audio_locally_verified_and_tool_result_returned(tmp_path, monkeypa
     "向下滚动看下一页",
     "请帮我把桌面的报价单打开",
     "搜索一篇英文文章并翻译",
+    "请点击右上角的保存按钮",
+    "在搜索框里输入天气预报",
+    "双击桌面的文件夹",
+    "把这个文档另存为副本",
+    "按下回车",
 ])
 def test_compound_request_delegates_even_without_cloud_tool(tmp_path, monkeypatch, goal):
     async def run():
@@ -259,7 +264,8 @@ def test_compound_request_delegates_even_without_cloud_tool(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("goal", ["你好", "你打开了吗？", "打开了吗", "为什么打不开文件？",
     "怎么打开两个表格？", "不要打开这两个表格", "请解释一下打开文件是什么意思", "两个表格。",
-    "帮我看屏幕", "把“打开记事本”翻译成英文", "如果打开失败怎么办", "别打开", "先别打开网页"])
+    "帮我看屏幕", "把“打开记事本”翻译成英文", "如果打开失败怎么办", "别打开", "先别打开网页",
+    "不要点击发送", "点击发送会怎样", "点击保存？", "别按回车", "打开文档是什么意思"])
 def test_no_automatic_execution_for_conversation_or_status(tmp_path, monkeypatch, goal):
     async def run():
         s, consent = await setup(tmp_path, monkeypatch, background=True)
@@ -268,10 +274,179 @@ def test_no_automatic_execution_for_conversation_or_status(tmp_path, monkeypatch
         s._start_task = AsyncMock(return_value=True)
         fg.outcome("1", "error")
         await fg.wake_request(goal)
+        response = await fg._dispatch("windive_task", {}, fg.turn)
         if goal in ("你打开了吗？", "打开了吗"):
-            assert "执行失败" in await fg._dispatch("windive_task", {}, fg.turn)
+            assert "执行失败" in response
         s._start_task.assert_not_called()
         assert not s._wire_executor._local_executor.return_value.executed
+        await finish(s)
+    asyncio.run(run())
+
+
+def test_shared_screen_handoff_uses_sent_video_id_and_backend_geometry(tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from skydive_agent.agent import frame_ocr, visual_handoff as vh
+    from skydive_agent.context.desktop import speech_frame
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True, background=True)
+        data = BytesIO()
+        Image.new("RGB", (1536, 864), "white").save(data, "JPEG")
+        def capture(**kw):
+            return ScreenFrame(data.getvalue(), 1536, 864, kw["seq"])
+        s._capture_local_target = Mock(side_effect=capture)
+        monkeypatch.setattr("skydive_agent.api.minicpm.desktop_snapshot", lambda: {"window": "sample"})
+        reader = SimpleNamespace(aclose=AsyncMock(), extract=AsyncMock(return_value={
+            "engine": "windows", "status": "ok", "items": [{"text": "保存", "box": [740, 410, 797, 455]}]}))
+        monkeypatch.setattr(frame_ocr, "Recognizer", lambda: reader)
+        await s._handle_event("live.start", consent)
+        try:
+            fg = s.foreground
+            fg.client.push_audio_24k.return_value = "u17"
+            fg._new_turn()
+            fg.pcm.extend(bytes(48000))
+            await until(lambda: fg.video_sample is not None)
+            assert fg.video_sample.frame.width == 1024
+            assert fg.client.push_frame.await_args.args[0] == fg.video_sample.frame.jpeg_bytes
+            await fg._dispatch("report_view", {"components": [
+                {"text": "保存", "role": "button", "box": [470, 470, 530, 530]}]}, fg.turn)
+            observed = []
+            async def dispatch(text, source):
+                frame, _, _ = speech_frame.get()
+                async with vh.task_observer(s.runtime, source):
+                    observed.append(await vh.observation(frame, "action"))
+                return True
+            s._start_task = AsyncMock(side_effect=dispatch)
+            s.runtime.asr = MockASR("点击保存")
+            await fg._recognize(b"pcm", fg.turn, None)
+            packet = json.loads(observed[0].split(vh.GUIDANCE)[1])
+            assert packet["transcript"] == "点击保存" and packet["video_input_id"] == "u17"
+            assert packet["video_match"] == "matched" and packet["frame"]["width"] == 1536
+            assert packet["components"][0]["role"] == "button"
+            assert packet["components"][0]["center"] == [768, 432]
+            assert speech_frame.get() is None and vh.origin.get() is None
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
+def test_reported_controls_cannot_dispatch_or_cross_turns(tmp_path, monkeypatch):
+    from skydive_agent.agent.visual_handoff import VideoSample, origin
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True, background=True)
+        await s._handle_event("live.start", consent)
+        fg = s.foreground
+        fg._new_turn()
+        fg.video_sample = VideoSample(ScreenFrame(b"video", 1024, 576), "u12")
+        s._start_task = AsyncMock(return_value=True)
+        row = {"text": "保存", "role": "button", "box": [100, 100, 200, 200]}
+        for bad in [dict(row, action="click"), dict(row, box=[30, 0, 1, 1]), dict(row, text="")]:
+            result = await fg._dispatch("report_view", {"components": [bad]}, fg.turn)
+            assert "无效" in result and fg.video_sample.report is None
+        assert "未执行" in await fg._dispatch("report_view", {"components": [row]}, fg.turn)
+        with fg._handoff(fg.turn):
+            current = origin.get()
+            assert current.sample().report.components[0].role == "button"
+            fg._new_turn()
+            assert current.sample() is None and not current.valid()
+        assert fg.video_sample.report is None and origin.get() is None
+        s._start_task.assert_not_called()
+        await finish(s)
+    asyncio.run(run())
+
+
+def test_voice_confirmation_must_match_the_real_outcome(tmp_path, monkeypatch):
+    from skydive_agent.agent.visual_handoff import origin
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        await s._handle_event("live.start", consent)
+        fg = s.foreground
+        goal = "点击窗口上的保存"
+        s.runtime.asr = MockASR(goal)
+        async def dispatch(text, source):
+            assert text == goal and source == "voice"
+            voice = origin.get()
+            assert voice.transcript == goal and voice.valid() and not voice.screen
+            voice.bind_task("23")
+            fg.outcome("23", "error")
+            return True
+        s._start_task = AsyncMock(side_effect=dispatch)
+        fg._new_turn()
+        def speech(text):
+            for item in [dict(type="text", text=text), dict(type="audio", pcm=b"bb"), dict(type="done")]:
+                fg.client.input.put_nowait(item)
+        speech("好的，我这就打开")
+        await until(lambda: len(fg.held_speech) == 3)
+        await fg._recognize(b"pcm", fg.turn, None)
+        assert "执行失败" in await fg._dispatch("windive_task", {}, fg.turn)
+        s._start_task.assert_awaited_once()
+        speech("任务已完成")
+        speech("任务执行失败。")
+        speech("任务执行失败。")
+        await until(lambda: fg.client.input.empty() and fg.client.notify.called)
+        receipt = json.loads(fg.client.notify.await_args.args[0])
+        assert receipt["task_id"] == "23" and not receipt["completed"]
+        assert receipt["speak"] == "任务执行失败"
+        def sent():
+            return [json.loads(c.args[0])["type"] for c in s.ws.send_text.call_args_list]
+        assert sent().count("live.audio") == 1 and "say.preview" not in sent()
+        fg._new_turn()
+        s.runtime.asr = MockASR("你好")
+        speech("你好呀")
+        await until(lambda: len(fg.held_speech) == 3)
+        await fg._recognize(b"pcm", fg.turn, None)
+        assert sent().count("live.audio") == 2 and "say.preview" in sent()
+        await finish(s)
+    asyncio.run(run())
+
+
+def test_local_voice_amendment_and_queue_do_not_depend_on_cloud_tools(tmp_path, monkeypatch):
+    from skydive_agent.agent.tasks import TaskShelf
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        await s._handle_event("live.start", consent)
+        fg = s.foreground
+        rt = s.runtime
+        rt.shelf = TaskShelf(None)
+        s._active_task_id = "16"
+        rt.plan = Plan("查找资料")
+        rt.revise_voice_task = AsyncMock(return_value=True)
+        s.enqueue = AsyncMock(return_value=True)
+        s._start_task = AsyncMock()
+        await fg.wake_request("只保留前三个来源")
+        await fg._dispatch("amend_task", {}, fg.turn)
+        rt.revise_voice_task.assert_awaited_once_with("只保留前三个来源")
+        assert fg.turn_task == "16"
+        await fg.wake_request("打开另一份文件")
+        await fg._dispatch("windive_task", {}, fg.turn)
+        s.enqueue.assert_awaited_once_with("打开另一份文件")
+        assert "等待执行" in fg.local_result
+        s._start_task.assert_not_called()
+        s._active_task_id = ""
+        await finish(s)
+    asyncio.run(run())
+
+
+def test_superseded_voice_cannot_open_late_file_match(tmp_path, monkeypatch):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        await s._handle_event("live.start", consent)
+        fg = s.foreground
+        names = Mock()
+        monkeypatch.setattr(s, "_names", lambda: names)
+        monkeypatch.setattr(s, "_names_allowed", lambda: True)
+        loop = asyncio.get_running_loop()
+        def resolve(*args, **kwargs):
+            loop.call_soon_threadsafe(fg._new_turn)
+            return SimpleNamespace(kind="open", confidential=False, filename="old.md")
+        names.resolve.side_effect = resolve
+        await fg.wake_request("打开桌面的旧文档")
+        names.open_document.assert_not_called()
+        assert not s._active_task_id
         await finish(s)
     asyncio.run(run())
 

@@ -162,8 +162,9 @@ class MiniCPMClient:
         if self._video:
             self._frame = jpeg
 
-    async def push_audio_24k(self, pcm: bytes) -> None:
+    async def push_audio_24k(self, pcm: bytes) -> str | None:
         self._pcm.extend(pcm)
+        sent = None
         while len(self._pcm) >= 48000:
             self._serial += 1
             data = {
@@ -180,6 +181,8 @@ class MiniCPMClient:
                     self._frame = out.getvalue()
                 data["video_frames"] = [base64.b64encode(self._frame).decode("ascii")]
             await self._send({"type": "input.append", "input": data})
+            sent = data["input_id"]
+        return sent
 
     async def tool_result(self, call_id: str, result: str) -> None:
         await self._send({"type": "input.tool_result", "tool_call_id": call_id, "content": result})

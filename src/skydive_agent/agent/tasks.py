@@ -13,6 +13,8 @@ from .delivery import capture_name, capture_session
 WEEK = 7 * 86400
 # The service can have several connected desktop clients. Never offer a live job.
 _live = set()
+# Resume can yield to another client before the runtime claims its checkpoint.
+_resuming = set()
 
 
 def clean(value):
@@ -55,8 +57,11 @@ class TaskShelf:
         self.prune()
 
     def prune(self):
+        cutoff = time.time() - WEEK
         with self.db:
-            self.db.execute("DELETE FROM jobs WHERE stamp <= ?", (time.time() - WEEK,))
+            expired = self.db.execute("SELECT id FROM jobs WHERE stamp <= ?", (cutoff,)).fetchall()
+            self.db.executemany("DELETE FROM jobs WHERE id=? AND stamp <= ?",
+                                ((ident, cutoff) for ident, in expired if ident not in _live and ident not in _resuming))
 
     def put(self, job):
         with self.db:
@@ -91,16 +96,31 @@ class TaskShelf:
         _live.add(job["id"])
         return job
 
-    def available(self):
+    def available(self, *, versions=None):
         self.prune()
         jobs = []
-        for ident, raw in self.db.execute("SELECT id,payload FROM jobs ORDER BY stamp DESC"):
+        for ident, row_id, stamp, raw in self.db.execute("SELECT id,rowid,stamp,payload FROM jobs ORDER BY stamp DESC"):
             if ident not in _live:
                 try:
                     jobs.append(json.loads(raw))
                 except ValueError:
                     continue
+                if versions is not None:
+                    # put() replaces the row, so changes are distinct even on
+                    # Windows clocks that report the same time for two saves.
+                    versions[ident] = (row_id, stamp)
         return jobs
+
+    def clear_saved(self, versions):
+        """Delete only displayed checkpoints that haven't changed or been claimed."""
+        # All live shelves share one event loop. Keep this check, the conditional
+        # writes and the commit together without yielding to another session.
+        with self.db:
+            removed = self.db.executemany(
+                "DELETE FROM jobs WHERE id=? AND rowid=? AND stamp=?",
+                ((ident, *version) for ident, version in versions.items()
+                 if ident not in _live and ident not in _resuming))
+        return removed.rowcount
 
     def remove(self, ident):
         with self.db:
@@ -272,18 +292,49 @@ class TaskControl:
         await self.set_label("Working", detail="Action")
         return True
 
-    async def publish_tasks(self, note=""):
+    async def publish_tasks(self, note="", *, clear_ack=None):
         shelf = self.runtime.shelf
         if not shelf or not self._skills_allowed():
             return
+        versions = {}
+        try:
+            saved = shelf.available(versions=versions)
+        except sqlite3.Error:
+            note = "任务列表暂时无法刷新，请稍后重试。"
+        else:
+            if versions != self.saved_versions:
+                self.clear_token = uuid4().hex if versions else ""
+                self.saved_versions = versions
+            self.saved_tasks = saved
         def item(job):
             return {k: job[k] for k in ("id", "goal", "reason", "inflight", "completed")} | {
                 "review": review(job),
                 "total": len(job["steps"]), "last": job.get("status", ""),
                 "update": job["updates"][-1] if job["updates"] else ""}
-        self.saved_tasks = shelf.available()
         await self.emit("task.shelf", saved=[item(j) for j in self.saved_tasks],
-                        queue=[item(j) for j in shelf.queue], note=note)
+                        queue=[item(j) for j in shelf.queue], note=note,
+                        clear_token=self.clear_token, clear_ack=clear_ack)
+
+    async def clear_saved_tasks(self, token):
+        # Serialise with resume, which can yield between choosing and claiming.
+        async with self.dispatch_lock:
+            if self.ending or not self.runtime.shelf or not self._skills_allowed():
+                return
+            if not self.clear_token or token != self.clear_token:
+                await self.publish_tasks("待恢复任务已变化，请核对最新列表。")
+                return
+            try:
+                count = self.runtime.shelf.clear_saved(self.saved_versions)
+            except sqlite3.Error:
+                note = "清除失败，未移除任务，请稍后重试。"
+            else:
+                note = f"已清除 {count} 项待恢复任务"
+                if count != len(self.saved_versions):
+                    note += "，已跳过状态发生变化的任务"
+                self.saved_tasks = []
+                self.saved_versions = {}
+                self.clear_token = ""
+            await self.publish_tasks(note, clear_ack=token)
 
     async def takeover(self, task_id):
         shelf = self.runtime.shelf
@@ -358,7 +409,7 @@ class TaskControl:
             await self.publish_tasks("请等当前任务结束再恢复")
             return
         job = next((j for j in shelf.available() if j["id"] == ident), None)
-        if not job:
+        if not job or ident in _resuming:
             await self.publish_tasks("该任务已过期或正在运行")
             return
         if job["inflight"] and not checked:
@@ -373,7 +424,11 @@ class TaskControl:
                 job.setdefault("handled", []).append(job.pop("pending_key"))
             job["actions"].append("用户已核对，禁止重复上次操作：" + job["inflight"])
             job["inflight"] = ""
-        await self._start_task(job["goal"], source="text", restored=job)
+        _resuming.add(ident)
+        try:
+            await self._start_task(job["goal"], source="text", restored=job)
+        finally:
+            _resuming.discard(ident)
 
     async def terminal(self, status, reason):
         shelf = self.runtime.shelf

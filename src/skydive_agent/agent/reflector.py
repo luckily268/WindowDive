@@ -146,6 +146,7 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
+        current_view: ScreenFrame | None = None,
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -192,6 +193,7 @@ class PostActionReflector:
             prompt=reflect_prompt,
             memory=memory,
             frame=post_action_frame,
+            observation_frame=None if frame_warning else (post_action_frame or current_view),
             extra_frames=None,
             tag_prefix=f"reflect_step_{step}",
         )
@@ -302,15 +304,20 @@ class PostActionReflector:
         frame: ScreenFrame | None,
         extra_frames: list[ScreenFrame] | None,
         tag_prefix: str,
+        observation_frame: ScreenFrame | None = None,
     ) -> ReflectionReport:
-        # Append directly onto the shared multi-turn memory -> 100% prefix hit with the preceding call!
+        from .visual_handoff import observation
+        # A recalled screenshot—even one a second old—is historical evidence.
+        # Only evaluate() can supply the current desktop observation.
+        live = await observation(observation_frame, "reflect")
         evicted = memory.append_user(
             prompt,
             frame=frame,
             extra_frames=extra_frames,
             tag=f"{tag_prefix}_prompt",
+            reserve_for=live,
         )
-        messages = memory.messages()
+        messages = memory.messages(current_context=live)
         try:
             res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
         except BaseException:

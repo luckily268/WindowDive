@@ -61,6 +61,7 @@ def snapshot(v):
                 stream=turn.preview if turn else "", elapsed=int(time.monotonic()-turn.started) if turn else 0,
                 sending=bool(v.pending_input), receiptNote=v.receipt_note,
                 queued=v.queued_tasks, saved=v.saved_tasks, confirm=v.confirm_resume, plan=plan,
+                clearToken=v.clear_token, clearing=v.clear_timer is not None,
                 shelf=v.shelf_note, mode=v.reasoning_mode, review=v.review_mode, config={k:v.vars[k].get() for k in FIELDS},
                 tint=v.glass_tint, opacity=v.glass_opacity, sound=v.chat.sound, motion=v.motion, appearance=v.appearance, keyboard=v.keyboard,
                 usage=v.usage, update=v.update_status, newVersion=v.new_version,
@@ -345,6 +346,8 @@ class LiquidPanel:
             v.chat.turns.clear()
             v.chat_start = None
             v.chat.notice = ""
+        elif a == "clearSaved" and not v.preview and isinstance(val, str):
+            v.clear_saved_tasks(val)
         elif a in ("resume", "discard") and any(
                 x["id"] == val for x in v.saved_tasks+v.queued_tasks):
             v.manage_task(val, a == "discard")

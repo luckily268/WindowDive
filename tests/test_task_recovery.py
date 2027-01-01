@@ -54,6 +54,41 @@ def test_expiry_and_privacy(tmp_path):
     s.close()
 
 
+def test_clear_saved_snapshot_ignores_live_and_later_jobs(tmp_path, monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent.tasks.time.time", lambda: 12345678.)
+    path = tmp_path / "shared.db"
+    shelf = TaskShelf(path)
+    other = TaskShelf(path)
+    try:
+        for i in range(4):
+            shelf.make(f"任务 {i}", "auto")
+            shelf.finish(False, "暂存")
+        versions = {}
+        job, revised, *unchanged = shelf.available(versions=versions)
+        other.claim(revised)
+        other.before("保存修改")
+        other.finish(False, "已更新")
+        other.claim(job)
+        shelf.make("新任务", "auto")
+        shelf.finish(False, "暂存")
+        current = shelf.make("执行中", "auto")
+        waiting = shelf.make("排队中", "auto", queued=True)
+        assert shelf.clear_saved(versions) == len(unchanged)
+        assert shelf.clear_saved(versions) == 0
+        assert {j["goal"] for j in shelf.available()} == {revised["goal"], "新任务"}
+        assert shelf.current is current and list(shelf.queue) == [waiting]
+        assert other.current is job
+    finally:
+        other.close()
+        shelf.close()
+    reopened = TaskShelf(path)
+    try:
+        assert {j["goal"] for j in reopened.available()} == {
+            job["goal"], revised["goal"], "新任务", "执行中", "排队中"}
+    finally:
+        reopened.close()
+
+
 def test_expanding_budget(monkeypatch):
     async def run():
         from skydive_agent import windows_skills as skills
@@ -748,6 +783,56 @@ def test_voice_at_final_review_queues_instead_of_revising(tmp_path, monkeypatch)
             assert [t["title"] for t in s._tasks.values()] == ["对比两家酒店", "帮我看一下天气"]
         finally:
             await rt.aclose()
+    asyncio.run(run())
+
+
+def test_clear_saved_protocol_atomic_and_replay_safe(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        shelf = s.runtime.shelf
+        async def clear(token):
+            await s.handle_json(json.dumps({"type": "task.clear_saved", "data": {"token": token}}))
+            return json.loads(s.ws.send_text.call_args.args[0])["data"]
+        try:
+            for goal in ("一", "二"):
+                shelf.make(goal, "auto")
+                shelf.finish(False, "暂存")
+            await s.publish_tasks()
+            token = s.clear_token
+            assert token and len((await clear(None))["saved"]) == 2
+            s.ws.headers = {"origin": "https://example.invalid"}
+            await clear(token)
+            assert len(shelf.available()) == 2
+            s.ws.headers = {}
+            shelf.db.execute("""CREATE TRIGGER blocked BEFORE DELETE ON jobs
+                               WHEN (SELECT count(*) FROM jobs) = 1
+                               BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+            failed = await clear(token)
+            assert "失败" in failed["note"] and failed["clear_ack"] == token
+            assert len(failed["saved"]) == len(shelf.available()) == 2
+            shelf.db.execute("DROP TRIGGER blocked")
+            waiting = shelf.make("排队", "auto", queued=True)
+            result = await clear(token)
+            assert "清除 2 项" in result["note"] and not result["clear_token"]
+            assert result["queue"][0]["id"] == waiting["id"]
+            assert not result["saved"] and not shelf.available()
+            shelf.make("新要求", "auto")
+            shelf.finish(False, "暂存")
+            await s.publish_tasks()
+            assert s.clear_token != token and (await clear(token))["saved"][0]["goal"] == "新要求"
+            async def while_resuming(*args, **kwargs):
+                # Simulate a second window clearing the same snapshot while
+                # the first one awaits its initial screen capture.
+                assert shelf.clear_saved(s.saved_versions) == 0
+            s._start_task = while_resuming
+            await s.resume_job(s.saved_tasks[0]["id"])
+            assert len(shelf.available()) == 1
+            assert not (await clear(s.clear_token))["saved"]
+        finally:
+            await s.runtime.aclose()
+            await s.base_runtime.aclose()
     asyncio.run(run())
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from itertools import count
 from dataclasses import dataclass, field, replace
@@ -166,26 +166,48 @@ class Skill:
         return "mcp:" + hashlib.sha256(self.key.encode()).hexdigest()
 
 
-def approvals():
+def approvals(*, for_update=False):
     try:
         data = json.loads((home() / "enabled-skills.json").read_text("utf-8"))
         if isinstance(data, dict):
             return data
-    except (OSError, ValueError):
-        pass
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        if for_update:
+            raise OSError("无法读取已启用的技能") from exc
+    if for_update:
+        raise OSError("技能状态格式异常")
     return {}
 
 
 def toggle(skill: Skill):
-    state = approvals()
+    state = approvals(for_update=True)
     if skill.enabled:
         state.pop(skill.key, None)
     else:
         state[skill.key] = skill.digest
     home().mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=home(), encoding="utf-8", delete=False) as f:
-        json.dump(state, f)
-    Path(f.name).replace(home() / "enabled-skills.json")
+    target = home() / "enabled-skills.json"
+    f = tempfile.NamedTemporaryFile("w", dir=target.parent, encoding="utf-8", delete=False)
+    pending = Path(f.name)
+    try:
+        with f:
+            json.dump(state, f)
+        # A concurrent Windows reader can briefly block an atomic rename.
+        # Retry the rename only; never re-run installation or flip the toggle.
+        for delay in (.01, .03, .06, None):
+            try:
+                pending.replace(target)
+                return
+            except OSError as exc:
+                if delay is None or (not isinstance(exc, PermissionError)
+                                     and getattr(exc, "winerror", None) not in (32, 33)):
+                    raise
+                time.sleep(delay)
+    finally:
+        with suppress(OSError):
+            pending.unlink()
 
 
 def _digest(folder: Path) -> str:

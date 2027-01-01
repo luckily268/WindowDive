@@ -113,6 +113,8 @@ class VoiceChoices:
             return await self._dispatch(f"第{data['index']}个", source="text", selection=data)
 
     async def _resolve_target(self, text, source, selection):
+        from ..agent.visual_handoff import origin
+        voice = origin.get() if source == "voice" else None
         names = self._names()
         generation = self._speech_cancel_gen
         try:
@@ -122,6 +124,8 @@ class VoiceChoices:
                 result = await asyncio.to_thread(names.resolve, text, voice=source == "voice")
         except (OSError, ValueError, sqlite3.Error, ImportError):
             result = TargetResult("reply", message="本地匹配暂时不可用，请检查个人词典和文件位置。")
+        if voice and not voice.valid():
+            return None
         if generation != self._speech_cancel_gen or not self._names_allowed():
             await self._clear_choices()
             return None
@@ -148,9 +152,12 @@ class VoiceChoices:
         return result
 
     async def _open_target(self, result, generation):
+        from ..agent.visual_handoff import origin
+        voice = origin.get()
         epoch = self.runtime._pause_generation
         def allowed():
-            return (generation == self._speech_cancel_gen and self._names_allowed()
+            return ((voice is None or voice.valid())
+                    and generation == self._speech_cancel_gen and self._names_allowed()
                     and epoch == self.runtime._pause_generation and not self.runtime._cancel_event.is_set())
         return await asyncio.to_thread(self._names().open_document, result.token, allowed=allowed)
 
@@ -166,6 +173,9 @@ class VoiceChoices:
         generation = self._speech_cancel_gen
         self._task_serial += 1
         tid = self._active_task_id = str(self._task_serial)
+        from ..agent.visual_handoff import origin
+        if voice := origin.get():
+            voice.bind_task(tid)
         rec = self._tasks[tid] = dict(task_id=tid, title=goal, state="active", notes=[], skill=True)
         await self.emit("task.updated", **rec)
         answer = result.message

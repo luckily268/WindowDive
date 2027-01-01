@@ -85,10 +85,12 @@ async def execute(rt):
 
 @pytest.mark.parametrize("response", ['say "好的，我这就帮你打开。"\ndone "完成"',
                                       'say "刚才调用出错了，重新尝试。"\ndone "完成"',
+                                      'label 10 10 "文档"\ndone "完成"',
+                                      'move 10 10\ndone "完成"',
                                       'done "打开成功"'])
 def test_dual_model_acknowledgement_without_action_cannot_complete(tmp_path, monkeypatch, response):
     async def run():
-        script = Script([response])
+        script = Script([response, 'done "完成"'])
         rt = desktop(tmp_path, monkeypatch, script)
         rt.cfg.minicpm = MiniCPMConfig(enabled=True, background=True)
         rt.plan.goal = "请打开桌面上的报价文档"
@@ -99,6 +101,41 @@ def test_dual_model_acknowledgement_without_action_cannot_complete(tmp_path, mon
         outcome = next(e.data for e in events if e.type == "task.completed")
         assert "实际操作" in outcome["detail"]
         assert not result["last_reflection"]["task_completed"]
+    asyncio.run(run())
+
+
+def test_dual_model_runtime_refreshes_visual_context_without_persisting_it(tmp_path, monkeypatch):
+    from skydive_agent.agent import visual_handoff as handoff
+    from skydive_agent.agent import frame_ocr
+
+    async def run():
+        script = Script(['click 10 10', 'done "完成"'])
+        script.reflect_low_thinking = AsyncMock(wraps=script.reflect_low_thinking)
+        rt = desktop(tmp_path, monkeypatch, script)
+        rt.cfg.minicpm = MiniCPMConfig(enabled=True, background=True, screen=True)
+        rt.timing_task_id = "10"
+        rt.plan.goal = "点击页面布局"
+        async def extract(frame):
+            return dict(status="ok", engine="windows", items=[
+                dict(text=f"布局{frame.seq}", box=[5, 6, 15, 16])])
+        reader = SimpleNamespace(extract=AsyncMock(side_effect=extract), aclose=AsyncMock())
+        monkeypatch.setattr(frame_ocr, "Recognizer", lambda: reader)
+        token = handoff.origin.set(handoff.VoiceOrigin(6, rt.plan.goal, None))
+        try:
+            result = await execute(rt)
+        finally:
+            handoff.origin.reset(token)
+        action = script.requests[0]
+        reflection = str(script.reflect_low_thinking.await_args_list)
+        assert '"stage":"action"' in action and '"turn_id":6' in action and '"task_id":"10"' in action
+        assert '"stage":"reflect"' in reflection and '"box":[5,6,14,15]' in reflection, result
+        seqs = [c.args[0].seq for c in reader.extract.await_args_list]
+        assert len(set(seqs)) >= 2
+        assert f'布局{seqs[0]}' in action and f'布局{seqs[-1]}' in reflection
+        assert f'布局{seqs[0]}"' not in reflection
+        assert "windive.screen.v1" not in str(rt.memory.messages()) + str(result)
+        reader.aclose.assert_awaited_once()
+        assert not await handoff.observation(None, "action")
     asyncio.run(run())
 
 

@@ -294,7 +294,7 @@
  render=()=>{
    if(!current)return
    const v=current, p=v.plan, id=p.task_id
-   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.confirm,v.phase,v.receiptNote,p.goal||v.turns.at(-1)?.prompt])
+   const key=JSON.stringify([p,v.generation,v.busy,v.shelf,v.queued,v.saved,v.clearToken,v.clearing,v.confirm,v.phase,v.receiptNote,p.goal||v.turns.at(-1)?.prompt])
    if(taskKey===key)return
    taskKey=key
    const y=task.scrollTop
@@ -345,7 +345,21 @@
      }
    }
    for(const [title,rows] of [['排队中',v.queued],['待恢复',v.saved]]){
-     if(rows.length)task.append(el('h2','',title))
+     if(!rows.length)continue
+     if(rows===v.saved&&v.clearToken){
+       const bar=el('div','saved-heading')
+       const clear=btn(v.clearing?'正在清除…':'一键清除',()=>{
+         clear.disabled=true
+         post('clearSaved',v.clearToken)
+         // A repeated send error can leave the host snapshot unchanged.
+         setTimeout(()=>{if(clear.isConnected&&!current.clearing)clear.disabled=false},1000)
+       })
+       clear.disabled=v.clearing
+       clear.title='仅删除待恢复任务，不影响运行中和排队中的任务。清除后无法恢复。'
+       clear.setAttribute('aria-label','清除全部 '+rows.length+' 项待恢复任务')
+       bar.append(el('h2','',title+' · '+rows.length),clear)
+       task.append(bar)
+     }else task.append(el('h2','',title))
      for(const job of rows){
        task.append(el('p','',job.goal))
        if(job.reason)task.append(el('small','',job.reason))
@@ -688,7 +702,7 @@
      }
      extra.value=''
    }
-   if(v.shelf&&v.shelf!==old?.shelf&&v.busy)notify(v.shelf)
+   if(v.shelf&&v.shelf!==old?.shelf&&(v.busy||old?.clearing))notify(v.shelf)
    const c=v.config
    Object.assign(state,{asr:+(c.asr_mode==='http'),wake:c.wake_word==='1',target:+(c.device_target==='android'),cursor:c.virtual_cursor==='1',
       edge:Number(c.capture_max_edge),quality:Number(c.capture_jpeg_quality),sound:v.sound,update:c.auto_update_check==='1',

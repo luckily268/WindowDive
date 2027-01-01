@@ -57,6 +57,8 @@ def build(uv: Path, models: Path, output: Path = ROOT / 'dist' / 'public') -> No
             "src/skydive_agent/api/minicpm.py",
             "src/skydive_agent/llm/minicpm.py",
             "src/skydive_agent/agent/desktop_step.py",
+            "src/skydive_agent/agent/frame_ocr.py",
+            "src/skydive_agent/agent/visual_handoff.py",
             "src/skydive_agent/actions/voice_targets.py",
             "src/skydive_agent/actions/app_windows.py",
             "src/skydive_agent/api/voice_choices.py",

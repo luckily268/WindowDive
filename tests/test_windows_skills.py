@@ -34,6 +34,28 @@ def test_published_manifest_contract():
     assert json.loads((skills.bundled() / "skill.schema.json").read_text("utf-8")) == skills.Manifest.model_json_schema()
 
 
+@pytest.mark.parametrize("blocked", [1, 4])
+def test_skill_update_handles_temporary_windows_lock(monkeypatch, blocked):
+    enable("reader")
+    state = skills.approvals()
+    replace = Path.replace
+    attempts = []
+    def locked(path, target):
+        attempts.append(path)
+        if len(attempts) <= blocked:
+            raise PermissionError("sharing violation")
+        return replace(path, target)
+    monkeypatch.setattr(Path, "replace", locked)
+    if blocked == 4:
+        with pytest.raises(PermissionError):
+            enable("annotate")
+        assert skills.approvals() == state
+    else:
+        enable("annotate")
+        assert state.items() < skills.approvals().items()
+    assert attempts and not any(p.exists() for p in attempts)
+
+
 def test_digest_preserves_existing_approvals_and_still_reads_every_file(tmp_path):
     import hashlib
     import os

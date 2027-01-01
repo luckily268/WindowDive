@@ -59,13 +59,13 @@ def test_gateway_handshake_and_one_frame_per_audio_unit(socket):
         assert data["fc_duplex"] and data["generate_audio"]
         assert data["system"] == {"segments": [{"kind": "text", "text": "测试"}],
                                   "tools": [{"type": "function", "function": TOOL}]}
-        await c.push_audio_24k(bytes(47999))
+        assert await c.push_audio_24k(bytes(47999)) is None
         assert len(socket.received) == 1
-        await c.push_audio_24k(bytes(1))
+        assert await c.push_audio_24k(bytes(1)) == "u1"
         assert base64.b64decode(socket.received[1]["input"]["video_frames"][0]).startswith(b"\xff\xd8")
         await c.push_frame(b"old")
         await c.push_frame(b"new")
-        await c.push_audio_24k(struct.pack("<hhh", -32768, 0, 16384) * 16000)
+        assert await c.push_audio_24k(struct.pack("<hhh", -32768, 0, 16384) * 16000) == "u3"
         assert [evt["input"]["input_id"] for evt in socket.received[1:]] == ["u1", "u2", "u3"]
         for msg in socket.received[2:]:
             assert msg["type"] == "input.append"

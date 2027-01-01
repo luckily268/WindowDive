@@ -136,13 +136,15 @@ _VOICE_STATUS = re.compile(
     r"(?:现在|当前|任务|刚才的任务)?(?:进度如何|进度怎么样了?|到哪一步了|怎么样了|什么进度)")
 
 
-def voice_intent(goal):
+def voice_intent(goal, *, match_skill=None):
     """Local routing only. Never infer an action from model output or screen text."""
     text = unicodedata.normalize("NFKC", goal).strip(" ，,。.!！?？~")
     if _VOICE_STATUS.fullmatch(re.sub(r"[,，\s]", "", text)):
         return "status"
     text = _LITERAL.sub(r"\g<verb> … ", text)
-    if re.search(r"不要|不必|不用|先别|别再|禁止|暂时不|取消|算了|不许|不准|无需|别打开|"
+    if goal.rstrip().endswith(("?", "？")) or re.search(
+                 r"不要|不必|不用|先别|别再|禁止|暂时不|取消|算了|不许|不准|无需|别打开|"
+                 r"别(?:点|按|输|发|删|保存|操作)|不想|不能|是什么意思|什么意思|会怎样|会发生|[?？]|"
                  r"怎么|如何|能不能|能否|为什么|是不是|可不可以|教我|假如|如果|假设|"
                  r"没打开|打不开|已经打开|(?:吗|么|嘛|呢)$|\b(?:don't|never|not|how|why|if)\b", text, re.I):
         return "conversation"
@@ -150,14 +152,31 @@ def voice_intent(goal):
                  r"重新|可以|能|把|将|[ ,，])*(?:打开|启动|切换到|滚动|翻页|搜索|搜一下|查找|"
                  r"查一下|找一下|找一篇|找出|查阅|对比|比较|汇总|统计|截图|截屏|标注|圈出|框出|"
                  r"整理|新建|创建|运行浏览器|(?:向|往)[上下](?:翻|滑|滚)|"
-                 r"(?:open|launch|search|scroll|find|compare)\b)", text, re.I):
+                 r"点(?:击|开|一下|选)|双击|右键|单击|选中|勾选|切换|填写|输入|键入|粘贴|复制|"
+                 r"另存为|保存|导出|调出|下载|按下|按回车|读取|调用技能|启动手势|开启手势|"
+                 r"安装(?:一下)?\s*(?:Excel\s*)?MCP|"
+                 r"(?:open|launch|search|scroll|find|compare|click|type|paste|save)\b)", text, re.I):
         return "action"
     if (re.search(r"^(?:请|你|帮我|麻烦|把|将|在|桌面|电脑|浏览器|文件夹|这|我有|我的|我桌面)", text)
-            and re.search(r"把.{1,80}(?:打开|调出|切换到|圈出|框出|整理|汇总)|"
-                          r"(?:桌面|网页|浏览器|电脑|文件夹).{0,60}(?:打开|搜索|查找|筛选|整理|翻译)", text)
+            and re.search(r"(?:把|将).{1,80}(?:打开|调出|切换到|圈出|框出|整理|汇总|另存为|保存|导出|粘贴|复制到)|"
+                          r"(?:桌面|网页|浏览器|电脑|文件夹|搜索框|输入框|窗口|页面|屏幕|微信|表格).{0,60}"
+                          r"(?:打开|搜索|查找|筛选|整理|翻译|输入|粘贴|填写|点击|点开|选中|保存|导出)", text)
             and not re.search(r"讲解|解释|描述|意思|说过|原文|朗读|读出|复述|提示词|[?？]", goal)):
         return "action"
+    # An enabled skill can have its own command prefix. Keep the checks for
+    # questions, quotes and negative instructions ahead of prefix matching.
+    if match_skill and not re.search(r"讲解|解释|描述|意思|说过|原文|朗读|复述|提示词", text):
+        if match_skill(goal):
+            return "action"
     return "conversation"
+
+
+def needs_desktop_effect(goal):
+    """A read, overlay or mouse move cannot satisfy a request to act on the desktop."""
+    return bool(re.search(
+        r"打开|启动|切换到|调出|点击|点开|点一下|双击|单击|右键|填写|输入|粘贴|另存为|保存|导出|"
+        r"按下|按回车|提交|发送|下载|\b(?:open|launch|click|type|paste|save)\b",
+        _LITERAL.sub(r"\g<verb> … ", goal), re.I))
 
 
 def multiple_documents(goal):

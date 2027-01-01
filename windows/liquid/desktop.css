@@ -20,6 +20,8 @@ html,body{background:transparent;overflow:hidden}
 #tasks h2,.row span{overflow-wrap:anywhere}
 #tasks{padding:0 3px}
 #tasks .pill{padding:9px 15px}
+#tasks .saved-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#tasks .saved-heading .pill{color:#ffc3b5;padding:6px 12px;font-size:12px}
 #steps{margin:12px 0}
 #steps li{padding:12px 6px}
 #detail input[type=password]{font-size:14px;margin-top:6px}
