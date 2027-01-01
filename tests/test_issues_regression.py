@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -201,6 +201,12 @@ def test_issue16_windows_live_state_sync_mic_close_and_muted_reconnect(tmp_path,
     )
     assert not win_client.live_on
     win_client._toggle_mic()
+    assert not win_client.live_on  # No network queue yet.
+    sent = []
+    with monkeypatch.context() as connected:
+        connected.setattr(win_client, '_post_net', lambda kind, data: sent.append((kind, data)) is None)
+        win_client._toggle_mic()
+    assert sent == [('json', {'type': 'live.start', 'data': {}})]
     assert win_client.live_on is True
     assert win_client.mic_btn.get() == "🎙 Mic ON"
 
@@ -414,6 +420,10 @@ class _MultiOutcomeLLM:
             usage={"prompt_tokens": 150},
         )
 
+    async def verify_outcome(self, messages):
+        return LLMCallResult(content=json.dumps({'confirmed': True, 'observation': 'Field shows ok'}),
+                             reasoning_content='', elapsed_ms=10, usage={})
+
     async def aclose(self) -> None:
         return None
 
@@ -452,11 +462,14 @@ def test_issue17_clock_report_measured_stages_frame_confirmed_and_outcomes(tmp_p
             frame_confirms: list[dict[str, Any]] = []
             outcomes: list[dict[str, Any]] = []
             cmd_index = 0
+            frame_seq = 1
+            typed = False
             for _ in range(60):
                 ev = ws.receive_json()
                 if ev["type"] == "computer.commands":
                     for c in ev["data"]["cmds"]:
                         cmd_index += 1
+                        typed |= c['line'] == 'type "ok"'
                         time.sleep(0.055 if cmd_index == 1 else 0.025)
                         ack_item: dict[str, Any] = {"cmd_id": c["cmd_id"], "ok": True, "at": time.time()}
                         if cmd_index == 1:
@@ -464,16 +477,21 @@ def test_issue17_clock_report_measured_stages_frame_confirmed_and_outcomes(tmp_p
                         ws.send_json({"type": "computer.command.results", "data": {"results": [ack_item]}})
                 elif ev["type"] == "media.frame.request":
                     time.sleep(0.035)
-                    ws.send_bytes(MEDIA_HEADER.pack(1, 0.8, 2) + _make_jpeg(800, 500, (50, 70, 90)))
-                    ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": 2}})
+                    edited = Image.new('RGB', (800, 500), (30, 40, 50))
+                    if typed:
+                        ImageDraw.Draw(edited).text((400, 250), 'ok', fill='white')
+                    buf = io.BytesIO()
+                    edited.save(buf, format='JPEG')
+                    frame_seq += 1
+                    ws.send_bytes(MEDIA_HEADER.pack(1, time.monotonic(), frame_seq) + buf.getvalue())
+                    ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": frame_seq}})
                 elif ev["type"] == "clock.report":
                     clocks.append(ev["data"])
                 elif ev["type"] == "frame.confirmed":
                     frame_confirms.append(ev["data"])
                 elif ev["type"] == "task.outcome":
                     outcomes.append(ev["data"])
-                    if ev["data"]["outcome"] == "completed":
-                        break
+                    break
 
             assert len(clocks) >= 2
             c1, c2 = clocks[0], clocks[1]

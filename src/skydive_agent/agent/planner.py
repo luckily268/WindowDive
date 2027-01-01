@@ -124,6 +124,7 @@ class Plan:
         self.result_store = ResultStore()
         self.text_counts = {}
         self.uncertain_effect = False
+        self.restored = False
         self.checks = {}
         self.verifier = None
         self.check_tool = None
@@ -142,6 +143,7 @@ class Plan:
         self.pending = None
         self.calls = 0
         self.direct = False
+        self.control_verified = False
         self.denied = False
         self.handled = {}
         self.recovery = []
@@ -161,6 +163,7 @@ class Plan:
         self.review_retries = 0
         self.review_required = False
         self.review_feedback = None
+        self._verified_revision = None
         self.recheck_facts = False
         self.status = ""
         self.controls = ""
@@ -310,10 +313,13 @@ class Plan:
         self.denied = False
 
     def restore(self, job):
+        self._verified_revision = None
+        self.restored = True
         # Results beyond the persisted previews are private to the live task.
         self.result_store = ResultStore()
         self.text_counts.clear()
-        self.uncertain_effect = bool(job.get("inflight") and job.get("pending_key"))
+        from .tasks import unresolved_effect
+        self.uncertain_effect = unresolved_effect(job)
         self.contract = job.get("contract")
         self.contract_verifier = job.get("contract_verifier")
         for attr in ("steps", "completed", "facts", "updates", "results", "calls", "checks", "evidence",
@@ -331,6 +337,9 @@ class Plan:
         self.recheck_facts = True
         self.handled = dict.fromkeys(job.get("handled", []))
         self.recovery = job.get("actions", [])[-12:]
+        if self.completed:
+            self.recovery.append(f'上次记录完成 {self.completed} 步，需复核，勿重复提交。')
+            self.completed = 0
         if any(r.get("has_pages") for r in self.results):
             self.recovery.append("重启后仅保留技能结果预览，按需重新核对来源，不可重放写操作。")
 
@@ -347,7 +356,7 @@ class Plan:
                                visible=self.visible(),
                                completed=self.completed, verified_facts=[] if self.recheck_facts else self.facts,
                                facts_to_recheck=(self.facts if self.recheck_facts else []) + self.prior_facts,
-                               prior_actions=self.recovery,
+                               prior_actions=self.recovery, unresolved_effect=self.uncertain_effect,
                                last_review=self.review_feedback, acceptance=self.criteria,
                                evidence_index=dict(page=page, pages=pages, total=len(self.evidence)),
                                evidence=[capture_context(r, self.capture_root, self.verifier)
@@ -387,10 +396,25 @@ class Plan:
             r"导出|保存|上传|发送|发给|写入|批量|逐一|逐个|工作簿|表格|excel|xlsx|export|upload|save as",
             "\n".join([self.goal, *self.updates]), re.I))
 
+    def _review_revision(self):
+        return (self.goal, tuple(self.updates), tuple(self.steps), tuple(self.operations), self.calls)
+
+    def verified_for_learning(self):
+        if (self.direct or self.denied or self.pending or self.uncertain_effect or self.pending_recheck
+                or self.resume_recheck or self.recheck_facts or getattr(self, "private_document", False)):
+            return False
+        audited = self._verified_revision == self._review_revision()
+        receipt = bool(self.checks or (self.contract or {}).get("desktop_capture"))
+        if not audited and (not receipt or self.needs_review()):
+            return False
+        return not self.final_check()
+
     @timed("delivery_review")
     async def review(self, runtime, evidence, frame, proposed_reply):
         """Read-only audit. Only the ordinary executor may repair a missing deliverable."""
         from .visual_handoff import observation
+        self._verified_revision = None
+        version = self._review_revision()
         known = self.reviewed_observations()
         pending = [i for i, value in enumerate(known) if not value]
         if not pending:
@@ -412,7 +436,6 @@ class Plan:
             'Describe all gaps in missing in Chinese, empty only if fully verified. Set blocked if user '
             'input is necessary or a side effect is uncertain and cannot be checked safely. Do not act.'
         )
-        version = (tuple(self.updates), tuple(self.steps))
         content = (self.context() + "\nAudit these 1-based step numbers: " + str([i+1 for i in pending])
                    + ". Reuse reviewed evidence only if consistent. Report contradictions in missing."
                    + ("\nNo fresh screenshot available." if frame is None else "")
@@ -422,7 +445,7 @@ class Plan:
         message = (runtime.memory._format_message("user", content, frame) if frame else
                    {"role": "user", "content": content})
         answer = await runtime.llm.reflect_low_thinking([{"role": "system", "content": prompt}, message])
-        if version != (tuple(self.updates), tuple(self.steps)):
+        if version != self._review_revision():
             return "要求已更新，请按新要求核验。", True
         try:
             review = DeliveryReview.model_validate_json(
@@ -441,6 +464,8 @@ class Plan:
         self.record_observations([""] * len(known) if review.blocked or (gap and (
             verified == len(self.steps) or len(pending) < len(known))) else known)
         if verified == len(self.steps) and not gap and not review.blocked:
+            if self.steps:
+                self._verified_revision = version
             return "", False
         self.completed = min(verified, len(self.steps) - 1)
         gap = gap or "缺少核验依据：" + self.steps[self.completed]
@@ -487,6 +512,8 @@ class Plan:
         return self.verifier.verify(self.criteria, self.checks, self.evidence) if self.verifier else ""
 
     def final_check(self):
+        if self.uncertain_effect:
+            return '上次操作结果未知，请核对目标应用，禁止重复提交。'
         target = (self.contract or {}).get("desktop_capture")
         if target:
             from ..native_capture import verify_receipt
@@ -589,6 +616,7 @@ class Plan:
                 item.folder in {skills.bundled() / k for k in ("ocr", "word-count", "annotate")})
 
     async def invoke_skill(self, runtime, item, query, *, confirmed=False, key=""):
+        self.control_verified = False
         revision = len(self.updates)
         name = item.manifest.name
         cancel = getattr(runtime, "_cancel_event", None)
@@ -596,17 +624,30 @@ class Plan:
         def check_current():
             if revision != len(self.updates) or (cancel and cancel.is_set()):
                 raise asyncio.CancelledError
+            allowed = getattr(runtime, 'skills_allowed', None)
+            if allowed and not allowed():
+                raise skills.SkillError('桌面授权已撤回。')
 
         async def progress(label):
             check_current()
             await self.show(runtime, f"{name} · 进度 {label}")
 
-        call = skills.Invocation(progress)
+        def before_send():
+            from ..actions.local_windows import input_changed
+            check_current()
+            if not self.repeatable(item) and input_changed():
+                raise skills.SkillError('检测到其他输入，已将控制权交给你。')
+
+        call = skills.Invocation(progress, before_send=before_send)
+        shelf = getattr(runtime, 'shelf', None)
+        checkpoint = shelf.current if shelf and key else None
         try:
             check_current()
             with skills.observe_call(call):
                 text, notes = await skills.run_skill((item, query), runtime.llm, confirmed=confirmed)
             check_current()
+            if item.folder == skills.bundled() / 'uia' and isinstance(confirmed, skills.ControlApproval):
+                self.control_verified = bool(call.structured and call.structured.get('effect_verified') is True)
             if not self.direct:
                 self.result_store.add(item, call)
             return text, notes
@@ -617,6 +658,9 @@ class Plan:
                 if key:
                     self.handled[key] = True
             if isinstance(exc, asyncio.CancelledError):
+                if (not call.sent and checkpoint and shelf.current is checkpoint
+                        and checkpoint.get('pending_key') == key):
+                    shelf.after('技能未发出 · ' + name)
                 raise
             reason = (str(exc) if isinstance(exc, skills.SkillError) else
                       "技能执行超时" if isinstance(exc, TimeoutError) else
@@ -738,7 +782,12 @@ class Plan:
         self.pending = code, future
         try:
             await self.show(runtime, "等待单次授权", permission=prompt, code=code)
-            return await asyncio.wait_for(future, 60)
+            granted = await asyncio.wait_for(future, 60)
+            if granted:
+                # The user's explicit confirmation may itself be keyboard input.
+                from ..actions.local_windows import acknowledge_input
+                acknowledge_input()
+            return granted
         except TimeoutError:
             return False
         finally:
@@ -798,10 +847,10 @@ class Plan:
         """Refresh milestones before GUI work and at verification boundaries."""
         if self.uncertain_effect:
             self.denied = True
-            await self.show(runtime, "上一次工具操作结果不确定，请核对后从已保存任务恢复，避免重复执行")
+            await self.show(runtime, "上一次操作结果不确定，请核对目标应用，禁止重复提交。")
             return
         revision_id = len(self.updates)
-        amendment = bool(self._previous_contract)
+        amendment = bool(self._previous_contract) or (self.restored and self.recheck_facts)
         self.compact = False
         session_dir = getattr(getattr(runtime, "history", None), "session_dir", None)
         if session_dir:
@@ -1088,9 +1137,11 @@ class Plan:
         layers = getattr(runtime, "layers", None)
         pointing = getattr(getattr(layers, "desktop", None), "target", None)
         planning_frame = getattr(runtime, "_latest_frame", None) if evidence or pointing else None
-        help_result = ""
+        help_result, help_guides = "", ()
         while True:
             reference, help_result = help_result, ""
+            required = (*guides.values(), *help_guides)
+            help_guides = ()
             inline_hint = ""
             if inline:
                 number, name, schema = inline
@@ -1120,14 +1171,29 @@ class Plan:
             if view_frame is None and not self.changed_desktop and not self.operations:
                 view_frame = getattr(runtime, "_latest_frame", None)
             view = await observation(view_frame, "plan")
+            recollections = getattr(layers, 'matches', '')
             messages = [{"role": "system", "content": prompt + hint},
-                        {"role": "user", "content": self.context() + getattr(layers, "matches", "") +
+                        {"role": "user", "content": self.context() + recollections +
                          (layers.current(planning_frame) if pointing and planning_frame else "") + "\nLatest execution evidence: " +
                          evidence + "\nSuggested next step (not evidence): " + suggestion[:1500] + reference +
                          "\nMCP: " + json.dumps(available_tools, ensure_ascii=False) + inline_hint + view}]
             if planning_frame is not None:
                 messages[-1] = runtime.memory._format_message("user", messages[-1]["content"], planning_frame)
+            async def references_current():
+                if recollections and not await asyncio.to_thread(layers.recall_current):
+                    self.denied = True
+                    await self.show(runtime, '本地记忆已清除或无法核对，请重新规划。')
+                    return False
+                if not required or await asyncio.to_thread(agent_skills.current, required):
+                    return True
+                self.guides.clear()
+                self.denied = True
+                await self.show(runtime, '参考技能已变更或停用，已暂停，请重新规划。')
+                return False
+
             for attempt in range(2):
+                if not await references_current():
+                    return
                 if first_proposal:
                     proposal, first_proposal = first_proposal, None
                     if not proposal.read_queries:
@@ -1135,6 +1201,8 @@ class Plan:
                     break
                 with measure("planner_model"):
                     reply = await runtime.llm.reflect_low_thinking(messages)
+                if not await references_current():
+                    return
                 if revision_id != len(self.updates):
                     raise asyncio.CancelledError
                 try:
@@ -1167,6 +1235,7 @@ class Plan:
                     return
                 self.help_attempts += 1
                 excerpt = await research.lookup(runtime, self, self.goal, proposal.help_topic)
+                excerpt, help_guides = research.unpack_reference(excerpt)
                 if revision_id != len(self.updates) or runtime._cancel_event.is_set():
                     raise asyncio.CancelledError
                 # One turn only. No raw excerpts in facts, tool history or checkpoints.
@@ -1224,8 +1293,11 @@ class Plan:
             self.review_required = self.needs_review()
             if "facts" in proposal.model_fields_set or self.recheck_facts:
                 current = [v[:500] for v in proposal.facts if v.strip()]
-                previous = self.prior_facts + ([] if self.recheck_facts else self.facts)
-                self.prior_facts = list(dict.fromkeys(v for v in previous if v not in current))[-12:]
+                previous = self.prior_facts + self.facts
+                # An omitted field is not a recheck. Keep up to a full proposal's
+                # worth of restored evidence separate from confirmed findings.
+                limit = 40 if self.recheck_facts or len(self.prior_facts) > 12 else 12
+                self.prior_facts = list(dict.fromkeys(v for v in previous if v not in current))[-limit:]
                 self.facts = current
             self.recheck_facts = False
             if proposal.guide:
@@ -1373,7 +1445,7 @@ class Plan:
                 self.calls += 1
                 await self.show(runtime, "调用 " + item.manifest.name)
                 if shelf and not repeatable:
-                    shelf.before("技能 · " + item.manifest.name, key)
+                    shelf.before("技能 · " + item.manifest.name, key, external=True)
                 try:
                     if browser:
                         await skills._check_approval(item)

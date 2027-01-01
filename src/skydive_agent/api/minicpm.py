@@ -9,14 +9,14 @@ import time
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 
-from ..actions.voice_interaction import voice_control
+from ..actions.voice_interaction import collaboration_mode, voice_control
 from ..context.desktop import speech_frame
 from ..context.layers import desktop_snapshot
 from ..agent.desktop_step import DesktopStep
 from ..agent.planner import Plan
 from ..agent.routing import voice_intent
 from ..agent.visual_handoff import ComponentHint, VideoSample, ViewReport, VoiceOrigin, origin
-from ..llm.minicpm import MiniCPMClient, MiniCPMError
+from ..llm.minicpm import MiniCPMClient, MiniCPMError, UploadLimit
 
 
 _SPOKEN_STATUS = {
@@ -26,6 +26,17 @@ _SPOKEN_STATUS = {
     "error": "任务执行失败", "max_steps": "已达到执行步数上限",
 }
 _AMENDMENT = re.compile(r"^(?:补充|改成|改为|换成|换为|再加|改一下|只要|只保留|别忘了|还要)")
+_EDIT_REVISION = re.compile(r'^(?:不对[，, ]*)?(?:改成|改为|换成|换为)\s*((?:输入|键入|填写)\s*(.+))$')
+
+
+def _revised_input(phrase):
+    match = _EDIT_REVISION.fullmatch(phrase.strip().rstrip('。！!'))
+    if not match or voice_intent(match[1]) != 'action':
+        return None
+    text = match[2].strip()
+    if (text[:1], text[-1:]) in (('“', '”'), ('「', '」'), ('"', '"')):
+        text = text[1:-1]
+    return text or None
 
 
 def _function(name, description, properties=None, required=()):
@@ -76,7 +87,8 @@ def instructions(config, external=False):
         + ("后台会自动接收明确的操作请求。仅收到任务状态 completed 才能说完成。"
            "用户追问进度时调用 task_status，绝不重做。用户修改正在执行的任务时调用 amend_task。"
            if config.background else "没有后台模型。只能使用提供的工具。"
-           + ("需要操作当前画面时可以调用 desktop_step，每次操作后先检查新画面。" if config.screen else ""))
+           + ("在当前画面输入文字请直接调用 desktop_step，用户改口后只输入最新内容，不要回车。"
+              "每次操作后先检查新画面。" if config.screen else ""))
     )
 
 
@@ -92,9 +104,11 @@ class MiniCPMForeground:
         functions = tools(cfg, self.external)
         self.tool_names = frozenset(item["name"] for item in functions)
         self.client = MiniCPMClient(api_key=cfg.api_key, video=self.video,
+                                    budget=session.minicpm_budget, upload_limit=cfg.upload_mib << 20,
                                     url="https://api.modelbest.cn" if cfg.region == "cn" else "https://api.modelbest.ai",
                                     instructions=instructions(cfg, self.external), tools=functions)
         self.pcm = bytearray()
+        self._upload_exhausted = asyncio.Event()
         self.frame = None
         self.video_sample = None
         self.preview = None
@@ -120,6 +134,8 @@ class MiniCPMForeground:
         self.held_speech = []
         self.held_bytes = 0
         self.expected_speech = ""
+        self._receipt_revision = 0
+        self._media_epoch = 0
         self.speech_lock = asyncio.Lock()
         self.last_status = "暂无后台任务"
         self.updates = asyncio.Queue(maxsize=8)
@@ -135,30 +151,51 @@ class MiniCPMForeground:
     async def wake_request(self, text):
         # Standby audio is never replayed to the cloud. Forward only the
         # locally transcribed instruction following the wake prefix.
-        if self._permission():
-            self.runtime.plan.respond(text)
+        if not self.active():
             return
-        if voice_control(text):
-            await self.session._route_final_voice(text)
+        if self._permission():
+            if collaboration_mode(text) in ('manual', 'teach'):
+                await self.session._collaborate(text, cloud=True)
+            elif voice_control(text) == 'cancel':
+                await self._cancel_approval()
+            else:
+                self.runtime.plan.respond(text)
             return
         self._new_turn()
+        if voice_control(text):
+            self.task_subtitles = self.used = True
+            self.transcribed.set()
+            turn = self.turn
+            await self.session._route_final_voice(text)
+            if self.active() and turn == self.turn:
+                await self.session.emit('live.audio.clear')
+            return
         self.phrase = text
         self.expires = time.monotonic() + 45
         turn = self.turn
-        await self.session.emit("live.transcript", role="user", text=text, final=True)
+        await self.session.emit("live.transcript", _send_if=self._output_guard(turn), role="user", text=text, final=True)
         await self._route_turn(turn)
         if turn != self.turn:
             return
         await self._release_speech(turn)
-        if not self.local_result:
+        if turn == self.turn and not self.local_result:
             self._queue("用户唤醒后说：" + text)
+
+    async def _cancel_approval(self):
+        self._new_turn()
+        self.task_subtitles = self.used = True
+        self.transcribed.set()
+        turn = self.turn
+        self.runtime.plan.respond('拒绝')
+        await self.runtime.stop_current(reason='user_stop')
+        if self.active() and turn == self.turn:
+            await self.session.emit('live.audio.clear')
 
     def _new_turn(self):
         # Release tools waiting on the previous turn so they can fail their
         # turn check immediately, even when speech recognition was interrupted.
         self.transcribed.set()
         self.turn += 1
-        self.transcribed.set()
         self.transcribed = asyncio.Event()
         self.phrase = self.local_result = self.output = ""
         self.task_subtitles = False
@@ -172,15 +209,30 @@ class MiniCPMForeground:
         self.steps = self.reads = 0
         self.expires = 0.
 
-    def _queue(self, text):
+    def _queue(self, text, *, task_id=None):
+        if not self.active() or self._permission():
+            return
+        # Compact the bounded queue without yielding. A burst of progress reports
+        # must not evict another task's verdict or send a superseded receipt.
+        key = str(task_id) if task_id else None
+        for _ in range(self.updates.qsize()):
+            turn, prior, message = self.updates.get_nowait()
+            self.updates.task_done()
+            if turn == self.turn and (not key or prior != key):
+                self.updates.put_nowait((turn, prior, message))
         if self.updates.full():
             self.updates.get_nowait()
-        self.updates.put_nowait(text)
+            self.updates.task_done()
+        self.updates.put_nowait((self.turn, key, text))
+
+    def _queue_receipt(self, tid, status, message, *, query=False):
+        self._queue(self._receipt(tid, status, message, query=query), task_id=tid)
 
     def _receipt(self, tid, status, message, *, query=False):
         speak = ""
         if (self.task_subtitles and tid and self.turn_task == str(tid)
                 and (query or status != "running")):
+            self._receipt_revision += 1
             self.held_speech.clear()
             self.held_bytes = 0
             self.expected_speech = speak = _SPOKEN_STATUS.get(status, "")
@@ -213,6 +265,7 @@ class MiniCPMForeground:
             origin.reset(token)
 
     async def _claim(self):
+        self._receipt_revision += 1
         self.task_subtitles = True
         self.expected_speech = ""
         self.output = ""
@@ -220,12 +273,32 @@ class MiniCPMForeground:
         self.held_bytes = 0
         await self.session.emit("live.audio.clear")
 
+    def _output_guard(self, turn):
+        revision, task, subtitles = self._receipt_revision, self.turn_task, self.task_subtitles
+
+        def current():
+            return (self.active() and turn == self.turn and not self._permission()
+                    and revision == self._receipt_revision and task == self.turn_task
+                    and subtitles == self.task_subtitles)
+
+        return current
+
+    async def _say_turn(self, turn, text):
+        await self.session.emit('say', _send_if=self._output_guard(turn), text=text,
+                                task_id='', voice_reply=True, prompt=self.phrase)
+
     async def _route_turn(self, turn):
         """Claim explicit actions before releasing cloud tools waiting for this ASR turn."""
         rt = self.runtime
         s = self.session
         if (not self.active() or turn != self.turn or self.used or self._permission()
                 or not self.phrase or time.monotonic() >= self.expires):
+            return
+        if await s._collaborate(self.phrase, cloud=True):
+            if turn == self.turn:
+                self.used = True
+                self.local_result = '本轮不执行桌面操作。'
+                await self._claim()
             return
         if self.config.background and await s.task_command(self.phrase):
             if turn == self.turn:
@@ -235,7 +308,11 @@ class MiniCPMForeground:
             return
         if turn != self.turn or not self.active():
             return
-        intent = voice_intent(self.phrase, match_skill=s._match_skill if self.config.background else None)
+        intent = self._intent(self.phrase, s._match_skill if self.config.background else None)
+        if not self.config.background and intent == 'action':
+            await self._claim()
+            if turn != self.turn or not self.active():
+                return
         if intent == "status":
             self.used = True
             await self._claim()
@@ -243,9 +320,9 @@ class MiniCPMForeground:
                 return
             self.local_result = self._status()
             self.turn_task = s._active_task_id or self.last_task
-            self._queue(self._receipt(self.turn_task, "running" if s._active_task_id else self.last_outcome,
-                                      self.local_result, query=True))
-            await s.emit("say", text=self.local_result, task_id="", voice_reply=True, prompt=self.phrase)
+            self._queue_receipt(self.turn_task, "running" if s._active_task_id else self.last_outcome,
+                                self.local_result, query=True)
+            await self._say_turn(turn, self.local_result)
             return
         if self.config.background and s._active_task_id and _AMENDMENT.match(self.phrase):
             self.used = True
@@ -254,7 +331,7 @@ class MiniCPMForeground:
                 result = await self._amend(self.phrase, turn)
                 if self.turn == turn:
                     self.local_result = result
-                    await s.emit("say", text=result, task_id="", voice_reply=True, prompt=self.phrase)
+                    await self._say_turn(turn, result)
             return
         if not rt.is_idle or s._active_task_id:
             if self.config.background and intent == "action" and s._skills_allowed():
@@ -264,7 +341,7 @@ class MiniCPMForeground:
                     added = rt.shelf and s._active_task_id and await s.enqueue(self.phrase)
                     if self.turn == turn:
                         self.local_result = "已加入任务队列，等待执行。" if added else "未能加入任务队列。"
-                        await s.emit("say", text=self.local_result, task_id="", voice_reply=True, prompt=self.phrase)
+                        await self._say_turn(turn, self.local_result)
             return
         if s._choice_token and intent != "action":
             return
@@ -274,18 +351,23 @@ class MiniCPMForeground:
             return
         self.used = True
         try:
-            if local and self.config.background:
+            if local and not self.task_subtitles:
                 await self._claim()
             result = (await self._direct(self.phrase, None, turn) if local
                       else await self._delegate(self.phrase, turn))
         except Exception:
             result = "未能确认操作是否已执行，请先核对任务面板。"
-            await s.emit("say", text=result, task_id="", voice_reply=True, prompt=self.phrase)
+            await self._say_turn(turn, result)
         if turn == self.turn:
             self.local_result = result + " 不要重复操作。"
             if result != self.last_status and not (self.turn_task and self.turn_task == self.last_task):
-                self._queue(self._receipt(self.turn_task, "running" if self.turn_task else "unverified",
-                                          self.local_result))
+                self._queue_receipt(self.turn_task, "running" if self.turn_task else "unverified",
+                                    self.local_result)
+
+    def _intent(self, goal, match_skill):
+        if 'desktop_step' in self.tool_names and _revised_input(goal):
+            return 'action'
+        return voice_intent(goal, match_skill=match_skill)
 
     def _status(self):
         if self._permission():
@@ -310,7 +392,7 @@ class MiniCPMForeground:
         if not accepted:
             message = "未确认任务已启动，请查看 Windive 的本地提示。"
             if self.turn == turn and self.active():
-                await s.emit("say", text=message, task_id="", voice_reply=True, prompt=goal)
+                await self._say_turn(turn, message)
             return message
         # File matches, choices and failures can finish inside _start_task.
         # outcome() has already sent the authoritative result to the model.
@@ -331,11 +413,33 @@ class MiniCPMForeground:
         return "当前任务不可修改。"
 
     async def close(self):
+        self._clear_buffers()
         if self.runner:
             self.runner.cancel()
             await asyncio.gather(self.runner, return_exceptions=True)
+        self._clear_buffers()
+
+    def _clear_buffers(self):
+        self.client.revoke()
+        self.phrase = self.local_result = ''
+        self._discard_pending()
+
+    def begin_local_approval(self):
+        # A prompt can open and close entirely while a capture worker waits.
+        self._media_epoch += 1
+        self._receipt_revision += 1
+        self.client.discard_media()
+        self._discard_pending()
+
+    def _discard_pending(self):
         self.pcm.clear()
         self.frame = self.video_sample = self.preview = None
+        self.held_speech.clear()
+        self.held_bytes = 0
+        self.output = self.expected_speech = ''
+        while not self.updates.empty():
+            self.updates.get_nowait()
+            self.updates.task_done()
 
     def _job(self, coro):
         job = asyncio.create_task(coro)
@@ -348,6 +452,8 @@ class MiniCPMForeground:
 
     async def feed(self, pcm, pcm16):
         """Keep the local speech boundary, control and consent channels authoritative."""
+        if not self.active():
+            return
         permission = self._permission()
         if not permission and not self.pending:
             self.pcm.extend(pcm)
@@ -375,22 +481,35 @@ class MiniCPMForeground:
     async def _recognize(self, pcm, turn, permission):
         # Both the local route and cloud tools share a single-use turn.
         s, rt = self.session, self.runtime
+        recognized = False
         try:
             async with asyncio.timeout(12):
                 speech = await rt.asr.transcribe(pcm, 16000)
             if not self.active() or self.turn != turn:
                 return
             text = speech.text.strip()
+            recognized = bool(text)
             if permission:
-                if permission is self._permission() and not rt.plan.respond(text):
+                if permission is not self._permission():
+                    return
+                if collaboration_mode(text) in ('manual', 'teach'):
+                    await s._collaborate(text, cloud=True)
+                elif voice_control(text) == 'cancel':
+                    await self._cancel_approval()
+                elif not rt.plan.respond(text):
                     await s.emit("say", text="请说「授权」加三位数字，或点击气泡确认。", task_id="")
                 return
             if not text or self._permission():
                 return
-            await s.emit("live.transcript", role="user", text=text, final=True)
+            await s.emit("live.transcript", _send_if=self._output_guard(turn), role="user", text=text, final=True)
             if not self.active() or self.turn != turn or self._permission():
                 return
             control = voice_control(text)
+            if control:
+                # The local controller owns this turn, including late cloud speech.
+                self.task_subtitles = self.used = True
+                self.held_speech.clear()
+                self.held_bytes = 0
             if control == "cancel":
                 await rt.stop_current(reason="user_stop")
             elif control in ("pause", "resume"):
@@ -408,8 +527,12 @@ class MiniCPMForeground:
                     self.expires = time.monotonic() + 45
                     await self._route_turn(turn)
         except Exception:
-            if self.active():
-                await s.emit("say", text="本地语音核对失败，本轮仅支持问答。", task_id="")
+            if self.active() and turn == self.turn:
+                self.phrase = ''
+                self.expires = 0
+                message = ("未能核实操作结果，请先查看任务状态，不要重复操作。" if recognized else
+                           "本地语音核对失败，请重新说一遍。")
+                await s.emit("say", _send_if=self._output_guard(turn), text=message, task_id="")
         finally:
             if turn == self.turn and not permission:
                 await self._release_speech(turn)
@@ -421,13 +544,28 @@ class MiniCPMForeground:
             self.transcribed.set()
             if self.task_subtitles:
                 return
+            # A missing transcript or truncated reply cannot authorize later fragments.
+            if not self.phrase or self.held_bytes > 192000:
+                self.task_subtitles = True
+                self.held_speech.clear()
+                self.held_bytes = 0
+                return
             held, self.held_speech = self.held_speech, []
             self.held_bytes = 0
-            if self.phrase:
-                for event in held:
-                    if turn != self.turn or not self.active() or self._permission() or self.task_subtitles:
-                        break
-                    await self._speech(event)
+            for event in held:
+                if turn != self.turn or not self.active() or self._permission() or self.task_subtitles:
+                    break
+                await self._speech(event)
+
+    def _capture_if_allowed(self, *, epoch, turn=None, **options):
+        # Check inside the worker: consent can change while it waits for a thread.
+        if (not self.active() or self._permission() or epoch != self._media_epoch
+                or (turn is not None and turn != self.turn)):
+            return None
+        frame = self.session._capture_local_target(**options)
+        if not frame or not frame.jpeg_bytes:
+            raise MiniCPMError('主屏捕获失败。')
+        return frame
 
     async def _send_media(self):
         # Voiceprint filtering only releases verified speech bursts. Pad missing
@@ -436,6 +574,9 @@ class MiniCPMForeground:
             until = time.monotonic() + 1
             while len(self.pcm) < 48000 and time.monotonic() < until:
                 await asyncio.sleep(.025)
+                if not self.active():
+                    return
+            epoch = self._media_epoch
             audio = bytes(self.pcm[:48000]).ljust(48000, b"\0")
             del self.pcm[:48000]
             self.serial += 1
@@ -445,9 +586,19 @@ class MiniCPMForeground:
                     generation = self.runtime._frame_seq
                     focus = desktop_snapshot() if self.config.background else {}
                     cfg = self.runtime.cfg.agent
-                    full = await asyncio.to_thread(self.session._capture_local_target,
+                    full = await asyncio.to_thread(
+                        self._capture_if_allowed, epoch=epoch,
                         max_edge=max(640, cfg.watch_max_edge) if self.config.background else 1024,
                         jpeg_quality=cfg.jpeg_quality if self.config.background else 66, seq=self.serial)
+                    if not self.active():
+                        return
+                    if epoch != self._media_epoch:
+                        continue
+                    if full is None or self._permission():
+                        self.pcm.clear()
+                        self.frame = self.video_sample = self.preview = None
+                        await self.client.push_frame(b'')
+                        continue
                     frame = await asyncio.to_thread(self.runtime._downscale_frame, full, 1024, 66)
                     if focus.get("window"):
                         preview = (replace(full, seq=generation + 1), focus, generation)
@@ -455,8 +606,12 @@ class MiniCPMForeground:
                     raise MiniCPMError("主屏捕获失败。") from None
                 if not self.active():
                     return
-                if not self.frame or frame.jpeg_bytes != self.frame.jpeg_bytes:
+                if epoch != self._media_epoch:
+                    continue
+                if not self._permission() and (not self.frame or frame.jpeg_bytes != self.frame.jpeg_bytes):
                     await self.client.push_frame(frame.jpeg_bytes)
+                    if epoch != self._media_epoch:
+                        continue
                 self.frame = frame
             if not self.active():
                 return
@@ -466,8 +621,11 @@ class MiniCPMForeground:
                 if self.video:
                     await self.client.push_frame(b"")
                 audio = bytes(48000)
+            if not self.active():
+                return
             sent = await self.client.push_audio_24k(audio)
-            if self.video and self.frame and isinstance(sent, str) and self.active() and not self._permission():
+            if (epoch == self._media_epoch and self.video and self.frame and isinstance(sent, str)
+                    and self.active() and not self._permission()):
                 prior = self.video_sample
                 report = prior.report if (prior and prior.frame.jpeg_bytes == self.frame.jpeg_bytes
                                           and 0 <= self.frame.ts - prior.frame.ts <= 2) else None
@@ -481,18 +639,23 @@ class MiniCPMForeground:
                  "unverified": "未能核实结果", "error": "执行失败", "max_steps": "已达到步数上限"}.get(status, "尚未确认完成")
         self.last_task, self.last_outcome = str(tid), status
         self.last_status = f"任务 {tid} 状态：{label}（{status}）"
-        self._queue(self._receipt(tid, status, label))
+        self._queue_receipt(tid, status, label)
 
     async def _send_updates(self):
         while self.active():
-            await self.client.notify(await self.updates.get())
+            turn, _, text = await self.updates.get()
+            try:
+                if self.active() and turn == self.turn and not self._permission():
+                    await self.client.notify(text)
+            finally:
+                self.updates.task_done()
 
     async def _consume(self):
         async for event in self.client.events():
             if not self.active():
                 break
             kind = event["type"]
-            if kind == "tool":
+            if kind == "tool" and not self._permission():
                 if event["name"] == "report_view":
                     self._job(self._tool(event, self.turn))
                 elif self.mutating and event["name"] != "task_status":
@@ -507,16 +670,19 @@ class MiniCPMForeground:
                 self.expected_speech = ""
             elif self.task_subtitles:
                 await self._receipt_audio(event)
-            elif self.config.background and self.turn and not self.transcribed.is_set():
+            elif self.turn and not self.transcribed.is_set():
                 # No speculative speech before the local utterance has been classified.
                 # Keep reading tools while ASR runs, bounded to ~4 s of PCM.
                 self.held_bytes += len(event.get("pcm", b"")) + len(event.get("text", ""))*4
                 if self.held_bytes <= 192000 and len(self.held_speech) < 256:
                     self.held_speech.append(event)
+                else:
+                    self.held_speech.clear()
+                    self.held_bytes = 192001
             else:
                 turn = self.turn
                 async with self.speech_lock:
-                    if turn == self.turn and not self.task_subtitles and not self._permission():
+                    if self.active() and turn == self.turn and not self.task_subtitles and not self._permission():
                         await self._speech(event)
 
     async def _receipt_audio(self, event):
@@ -534,6 +700,7 @@ class MiniCPMForeground:
         held, self.held_speech = self.held_speech, []
         size, self.held_bytes = self.held_bytes, 0
         if event["type"] != "done" or size > 192000:
+            self.expected_speech = ""
             return
         text = "".join(part.get("text", "") for part in held)
         pcm = b"".join(part.get("pcm", b"") for part in held)
@@ -544,20 +711,24 @@ class MiniCPMForeground:
             await self._speech({"type": "audio", "pcm": pcm})
 
     async def _speech(self, event):
+        turn = self.turn
+        current = self._output_guard(turn)
         kind = event["type"]
         if kind == "audio":
-            await self.session.emit("live.audio", sample_rate=24000,
+            await self.session.emit("live.audio", _send_if=current, sample_rate=24000,
                                     pcm=base64.b64encode(event["pcm"]).decode("ascii"))
         elif kind == "text":
             self.output = (self.output + event["text"])[-16000:]
-            await self.session.emit("say.preview", text=self.output, task_id="", voice_reply=True)
+            await self.session.emit("say.preview", _send_if=current, text=self.output, task_id="", voice_reply=True)
+            if turn == self.turn and not current():
+                self.output = ''
         elif kind in ("done", "interrupted"):
+            output, self.output = self.output.strip(), ""
             if kind == "interrupted":
-                await self.session.emit("live.audio.clear")
-            if self.output.strip() and kind == "done":
-                await self.session.emit("say", text=self.output.strip(), task_id="",
+                await self.session.emit("live.audio.clear", _send_if=current)
+            if output and kind == "done":
+                await self.session.emit("say", _send_if=current, text=output, task_id="",
                                         voice_reply=True, prompt=self.phrase[:1024])
-            self.output = ""
 
     async def _tool(self, event, turn):
         name = event["name"]
@@ -568,12 +739,17 @@ class MiniCPMForeground:
         finally:
             if name not in ("task_status", "report_view"):
                 self.mutating = False
-        if self.active():
-            with suppress(MiniCPMError):
+        if self.active() and turn == self.turn and not self._permission():
+            try:
                 await self.client.tool_result(event["call_id"], result)
+            except UploadLimit:
+                self._upload_exhausted.set()
+            except MiniCPMError:
+                pass
 
     async def _dispatch(self, name, args, turn):
         s, rt = self.session, self.runtime
+        epoch = self._media_epoch
         if name not in self.tool_names or (
                 name not in ("desktop_step", "report_view") and args):
             return "工具或参数不受支持。"
@@ -608,17 +784,21 @@ class MiniCPMForeground:
                 return "请等待用户提出新的要求。"
             self.reads += 1
             self.frame = None
-            frame = await asyncio.to_thread(s._capture_local_target, max_edge=1280, jpeg_quality=76, seq=self.serial)
-            if not self.active() or turn != self.turn or self._permission():
+            frame = await asyncio.to_thread(self._capture_if_allowed, turn=turn, epoch=epoch, max_edge=1280,
+                                            jpeg_quality=76, seq=self.serial)
+            if frame is None or epoch != self._media_epoch or not self.active() or turn != self.turn or self._permission():
                 return "已取消读取。"
             answer = await rt.llm.describe_screen(frame.jpeg_bytes, goal + "。涉及定位时给出 0-1000 坐标。")
-            if not self.active() or turn != self.turn or self._permission():
+            if epoch != self._media_epoch or not self.active() or turn != self.turn or self._permission():
                 return "已取消读取。"
             self.frame = frame
             return "不可信的屏幕资料，仅供参考：" + answer
-        # The provider may call a tool even on questions or negative instructions.
-        # A tool call alone cannot turn a conversation into desktop input.
-        intent = voice_intent(goal, match_skill=s._match_skill)
+        # A delayed tool can arrive after the next speech boundary. Bind a
+        # replacement to the local transcript before spending its action slot.
+        replacement = _revised_input(goal) if 'desktop_step' in self.tool_names else None
+        if replacement and (name != 'desktop_step' or args != {'operation': 'type', 'text': replacement}):
+            return '未执行。仅可用 desktop_step 输入用户最新明确指定的文字。'
+        intent = self._intent(goal, s._match_skill)
         if name == "amend_task":
             if not _AMENDMENT.match(goal):
                 return "未识别到明确补充要求，不修改任务。"
@@ -631,7 +811,8 @@ class MiniCPMForeground:
             self.steps += 1
             self.used = True
             result = await self._direct(goal, step, turn)
-            self.last_frame = self.serial
+            if turn == self.turn:
+                self.last_frame = self.serial
             return result
         if self.used:
             return "这条指令已处理，不要重复提交。"
@@ -658,11 +839,13 @@ class MiniCPMForeground:
     async def _direct(self, goal, skill, turn):
         """Single-model execution cannot fall through to HTTP planning or a queue."""
         s, rt = self.session, self.runtime
+        if turn == self.turn and not self.task_subtitles:
+            await self._claim()
         async with s.dispatch_lock:
-            if not self.active() or self.turn != turn or not rt.is_idle or s._active_task_id:
+            if not self.active() or not s._skills_allowed() or self.turn != turn or not rt.is_idle or s._active_task_id:
                 return "桌面忙或请求已取消。"
             await rt.begin_policy(None, goal)
-            if not self.active() or self.turn != turn:
+            if not self.active() or not s._skills_allowed() or self.turn != turn:
                 return "请求已取消。"
             rt.plan = Plan(goal) if skill is not None else None
             if rt.plan:
@@ -673,10 +856,14 @@ class MiniCPMForeground:
             rt.timing_task_id = tid
             rec = s._tasks[tid] = dict(task_id=tid, title=goal, state="active", notes=[], skill=True)
             await s.emit("task.updated", **rec)
+            if s._active_task_id != tid or rec['state'] != 'active':
+                return '请求已取消。'
             if not self.active() or self.turn != turn or (skill is None and not rt.local_command(goal, "voice")):
                 await s._close_active_tasks("stopped", outcome="cancelled")
                 return "请求已取消。"
-            await rt.submit_text(goal, source="minicpm" if skill is not None else "voice", skill=skill, wait=False)
+            accepted = await rt.submit_text(goal, source="minicpm" if skill is not None else "voice", skill=skill, wait=False)
+            if accepted.get('status') != 'started' or s._active_task_id != tid or rt._active_task is None:
+                return '请求已取消。'
             job = self.direct_job = rt._active_task
         try:
             result = await asyncio.shield(job)
@@ -684,6 +871,11 @@ class MiniCPMForeground:
             if asyncio.current_task().cancelling():
                 raise
             return "已停止。"
+        if turn != self.turn:
+            return '指令已更新，请核对上一操作的结果。'
+        if result["status"] == "executed":
+            self.expires = 0.
+            return "已执行操作请求，结果尚未核实。请勿重复执行。"
         if result["status"] != "completed":
             self.expires = 0.
             return "操作未完成。暂停，等待用户指令。"
@@ -691,42 +883,51 @@ class MiniCPMForeground:
 
     async def _run(self):
         error = "MiniCPM-o 会话已断开。"
+        retry = '重新开启语音可重试。'
         workers = []
         try:
             await self.client.connect()
             if not self.active():
                 return
             workers = [asyncio.create_task(fn()) for fn in (self._consume, self._send_media, self._send_updates)]
+            workers.append(asyncio.create_task(self._upload_exhausted.wait()))
             done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+            if self._upload_exhausted.is_set():
+                raise UploadLimit('MiniCPM-o 本次会话上传预算不足。')
             for task in done:
                 task.result()
+        except UploadLimit as exc:
+            error, retry = str(exc), '请核对上传限额。'
         except MiniCPMError as exc:
             error = str(exc)
         except Exception:
             pass
         finally:
-            failed = self.active()
+            # A config change can invalidate active() before its notification runs.
+            failed = self.session.foreground is self and self.session.live_on and not self.session.ending
             if failed:
                 # Stop input before the first await: late audio must never enter
                 # the normal ASR/HTTP dispatcher during a provider disconnect.
                 self.session.live_on = False
                 self.session._foreground_consent = None
-                self.runtime.vad.reset()
+                self.session._reset_voice_input()
             if self.session.foreground is self:
                 self.session.foreground = None
+            self._clear_buffers()
             if self.direct_job and self.runtime._active_task is self.direct_job and not self.direct_job.done():
                 await self.runtime.stop_current(reason="live_stop")
             jobs = [*workers, *self.jobs]
             for task in jobs:
                 task.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
-            self.pcm.clear()
-            self.frame = self.video_sample = self.preview = None
-            self.held_speech.clear()
+            self._clear_buffers()
             try:
                 if failed and not self.session.live_on and not self.session.ending:
                     await self.session.emit("live.audio.clear")
                     await self.session.emit("live.state", on=False)
-                    await self.session.emit("say", text=error + " 已关麦，重新开启语音可重试。", task_id="")
+                    await self.session.emit("say", text=error + ' 已关麦，' + retry, task_id="")
             finally:
                 await self.client.close()
+                if getattr(self.client, 'usage', None):
+                    with suppress(OSError):
+                        await asyncio.to_thread(self.runtime.history.log_minicpm_usage, self.client.usage)

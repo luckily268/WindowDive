@@ -370,6 +370,29 @@ def masked_desktop(tmp_path, monkeypatch):
     return path
 
 
+def test_masked_speech_point_does_not_query_uia(masked_desktop, monkeypatch):
+    import time
+    from skydive_agent.agent.observation import voice_point_stamp
+    masked_desktop.write_text('{"size":[100,100],"boxes":[[6,5,20,30]]}')
+    state = dict(window='Test #5', pid=1, size=[100, 100], cursor=[10, 10])
+    monkeypatch.setattr('skydive_agent.context.layers.desktop_snapshot', lambda: state)
+    probe = Mock(return_value=None)
+    monkeypatch.setattr('skydive_agent.context.desktop.control_at', probe)
+
+    def capture(bounds):
+        x, y, w, h = bounds
+        tile = Image.new('RGB', (w, h), 'white')
+        cap.win._mask_primary_regions(tile, x, y)
+        return tile
+
+    monkeypatch.setattr(cap.win, 'capture_windows_image', capture)
+    assert voice_point_stamp((time.time(), state), lambda: True) is None
+    probe.assert_not_called()
+    state['cursor'] = [20, 10]
+    assert voice_point_stamp((time.time(), state), lambda: True)
+    probe.assert_called_once_with(20, 10)
+
+
 def test_fixed_mask_clipped_to_window(masked_desktop):
     masked_desktop.write_text('{"size":[100,100],"boxes":[[0,0,20,30]]}')
     window = Image.new('RGB', (50, 40), 'red')

@@ -24,6 +24,7 @@ class RealtimePlayback:
         self.on_error = on_error
         self._ready = threading.Condition()
         self._pending = bytearray()
+        self._generation = 0
         self._closed = False
         self._worker: threading.Thread | None = None
         self._reference = b""
@@ -41,10 +42,11 @@ class RealtimePlayback:
         if not pcm or len(pcm) % 2:
             return
         with self._ready:
-            if self._closed:
+            if self._closed or not self.active():
                 return
             if len(self._pending) + len(pcm) > MAX_PENDING:
                 # Fall back to the latest chunk if playback cannot keep up.
+                self._generation += 1
                 self._pending.clear()
             self._pending.extend(pcm)
             if self._worker is None:
@@ -54,6 +56,7 @@ class RealtimePlayback:
 
     def clear(self, *, close=False) -> None:
         with self._ready:
+            self._generation += 1
             self._pending.clear()
             if close:
                 self._closed = True
@@ -96,12 +99,21 @@ class RealtimePlayback:
                     return
                 block = bytes(self._pending[:BLOCK])
                 del self._pending[:BLOCK]
+                generation = self._generation
+            converted = resample_pcm16(block, RATE, rate)
+            with self._ready:
+                if self._closed or not self.active():
+                    self._pending.clear()
+                    self._reference = b''
+                    return
+                if generation != self._generation:
+                    continue
                 now = time.monotonic()
                 if now - self._last_write > .5:
                     self._reference = b""
                 self._reference = (self._reference + block)[-RATE:]
                 self._last_write = now
-            output.write(resample_pcm16(block, RATE, rate))
+            output.write(converted)
 
     def filter_mic(self, pcm: bytes) -> bytes:
         """Silence strong, delayed playback copies without pausing the microphone.
@@ -126,6 +138,13 @@ class RealtimePlayback:
         corr = np.correlate(played, voice, mode="valid")
         sums = np.cumsum(np.r_[0, played * played], dtype=np.float64)
         power = sums[voice.size:] - sums[:-voice.size]
-        if np.any(corr * corr > (.85 ** 2) * energy * power):
+        score = np.divide(corr * corr, power, out=np.zeros_like(power), where=power > 0)
+        lag = int(score.argmax())
+        if score[lag] <= .85 ** 2 * energy:
+            return pcm
+        # Subtract the best-fit delayed copy, not the user's simultaneous speech.
+        gain = float(corr[lag] / power[lag])
+        residual = voice - gain * played[lag:lag + voice.size]
+        if residual @ residual <= voice.size:  # PCM quantization noise
             return bytes(len(pcm))
-        return pcm
+        return np.clip(np.rint(residual), -32768, 32767).astype('<i2').tobytes()

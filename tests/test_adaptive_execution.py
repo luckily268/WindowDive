@@ -161,7 +161,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
 
-@pytest.mark.parametrize("failure", ["pointer_moved", "partial_input"])
+@pytest.mark.parametrize("failure", ["pointer_moved", "partial_input", "input_unverified"])
 def test_user_takeover_or_partial_input_pauses_without_replay(tmp_path, monkeypatch, failure):
     from skydive_agent.actions.executor import DryRunExecutor
     from skydive_agent.types import ActionResult
@@ -182,8 +182,8 @@ def test_user_takeover_or_partial_input_pauses_without_replay(tmp_path, monkeypa
         app = await session(tmp_path, Replay([]))
         try:
             saved, = app.runtime.shelf.available()
-            assert bool(saved["inflight"]) == (failure == "partial_input")
-            if failure == "partial_input":
+            assert bool(saved["inflight"]) == (failure != "pointer_moved")
+            if failure != "pointer_moved":
                 await app._route_final_voice("恢复任务一")
                 assert app.runtime.is_idle and not app.runtime.executor.executed
         finally:

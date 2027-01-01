@@ -136,6 +136,7 @@ def test_resume_graph_is_topology_not_completion(tmp_path):
     plan._set_steps(STEPS, DEPS, INPUTS)
     plan.record_observations(["报价", "评分", "已筛选", "已排序", "交付"])
     assert plan.reviewed_observations()[-1] == ""
+    plan.completed = 4
     shelf = TaskShelf(tmp_path / "tasks.db")
     try:
         shelf.make(plan.goal, "auto")
@@ -145,6 +146,8 @@ def test_resume_graph_is_topology_not_completion(tmp_path):
         restored = Plan(plan.goal)
         restored.restore(saved)
         assert restored.graph.state()["ready"] == [1, 2]
+        assert not restored.completed and not json.loads(restored.context())['completed']
+        assert '4' in str(restored.recovery)
         assert not any(restored.reviewed_observations())
         saved.pop("graph")
         old = Plan(plan.goal)

@@ -20,15 +20,17 @@ import sys
 import time
 from collections import deque
 from contextlib import suppress
+from contextvars import ContextVar
 import uuid
 from io import BytesIO
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.esc_monitor import GlobalEscMonitor
+from ..actions import menu_aim
 from ..actions.executor import (
     ActionExecutor,
     MacOSExecutor,
@@ -38,7 +40,9 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.local_windows import LocalWindowsCommand, check_dispatch, defer_windows_partial
+from ..actions.local_windows import (WIRE_INPUT_VERBS, WIRE_POINTER_VERBS, wire_frame_guard,
+                                     LocalWindowsCommand, accept_wire_input, check_dispatch,
+                                     defer_windows_partial, wire_input_guard)
 from ..actions.voice_interaction import preparation_commands, voice_control
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
@@ -47,6 +51,7 @@ from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provid
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .receipts import ReceiptBook, TRACKED, valid_id
 from .minicpm import MiniCPMForeground
+from ..llm.minicpm import UploadBudget
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -309,13 +314,23 @@ def _build_ink_stroke(
     return [], "sky", fw, fh
 
 
+_wire_hover = ContextVar('wire_hover', default=None)
+
+
 class _SkydiveWireExecutor:
     """ActionExecutor bridging `SkyDiveRuntime` fast-action stream -> `Skydive-Agent.app`."""
 
     def __init__(self, session: "SkydiveAppSession") -> None:
         self._session = session
+        self._hover = None
+        self._dwell = None
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
+
+    async def prepare_voice(self, cmd):
+        if (self._session.collaboration == 'execute' and self._session.mode == 'drive' and self._session.drive_consent
+                and not self._session.runtime.cfg.agent.dry_run and self._session._resolved_target() == 'windows'):
+            return await self._local_executor().prepare_voice(cmd)
 
     def _local_executor(self) -> ActionExecutor:
         target = self._session._resolved_target()
@@ -341,13 +356,96 @@ class _SkydiveWireExecutor:
 
     can_short_edit = can_native_desktop
 
+    def _can_wire_menu(self):
+        s = self._session
+        return ('menu_aim_v1' in s.client_capabilities and not s.ending and s.latest_app_frame is not None
+                and s._local_windows_capture() and s._skills_allowed())
+
+    async def menu_path(self, commands, frame):
+        if self.can_native_desktop():
+            return await self._local_executor().menu_path(commands, frame)
+        if self._can_wire_menu():
+            from ..actions.windows_executor import map_windows_coords
+            app_frame = self._session.latest_app_frame
+            agent = self._session.runtime.cfg.agent
+
+            def project(command, bounds):
+                _, target = translate_command_to_skydive(
+                    command, app_frame, coord_space=agent.coord_space, model_frame=frame,
+                    normalized_pointer_offset=(agent.normalized_pointer_offset_x, agent.normalized_pointer_offset_y))
+                return map_windows_coords(target['x'], target['y'], frame=app_frame, primary_bounds=bounds)
+
+            return await self._local_executor().menu_path(commands, frame, project=project)
+        return commands
+
+    @property
+    def input_activity(self):
+        s = self._session
+        if self.can_native_desktop() or ('input_turn_v1' in s.client_capabilities and not s.ending
+                                        and s._local_windows_capture() and s._skills_allowed()):
+            return getattr(self._local_executor(), 'input_activity', None)
+        return None
+
     async def preview_desktop(self):
         if self.can_native_desktop():
             return await self._session._preview_desktop()
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> ActionResult:
+        if cmd.verb in WIRE_INPUT_VERBS and self._hover is not None:
+            self._hover.set()
+        if cmd.verb != 'move' or not self._can_wire_menu():
+            return await self._execute(cmd, frame, edit_guard=edit_guard)
+
+        # Supersede even a move still waiting on popup discovery or the socket lock.
+        changed = self._hover = asyncio.Event()
+        previous, self._dwell = self._dwell, None
+        token = _wire_hover.set(changed)
+        try:
+            return await self._execute(cmd, frame, edit_guard=edit_guard, previous=previous)
+        finally:
+            _wire_hover.reset(token)
+            if self._hover is changed:
+                self._hover = self._dwell = None
+
+    async def _execute(self, cmd, frame, *, edit_guard=None, previous=None):
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+        if (verb in WIRE_INPUT_VERBS and 'input_turn_v1' in self._session.client_capabilities
+                and self._session._resolved_target() == 'windows'):
+            if self._session.mode == 'dry-run' or self._session.runtime.cfg.agent.dry_run:
+                return ActionResult(command=cmd, simulated=True)
+            if self._session.ending or not self._session._skills_allowed():
+                return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+        if ((isinstance(cmd, menu_aim.WireMove) and not self._can_wire_menu())
+                or (isinstance(cmd, menu_aim.MenuMove) and not self.can_native_desktop())):
+            return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+        if self._session.collaboration != 'execute' and verb not in ('pen', 'marker', 'clear'):
+            return ActionResult(command=cmd, ok=False, error='user_control')
+        if verb == 'move' and not isinstance(cmd, menu_aim.WireMove) and self._can_wire_menu():
+            try:
+                cmd, = await self.menu_path([cmd], frame)
+            except RuntimeError as exc:
+                if str(exc) not in ('user_takeover', 'dispatch_target_changed'):
+                    raise
+                return ActionResult(command=cmd, ok=False, error=str(exc))
+            if not self._can_wire_menu():
+                return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+        changed = _wire_hover.get()
+        if changed and changed.is_set():
+            return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+        if isinstance(cmd, menu_aim.WireMove) and cmd.dwell:
+            # Keep the client receive loop free for stop and permission changes.
+            deadline = previous[1] if previous and previous[0] == cmd.guard else time.perf_counter() + .300
+            self._dwell = cmd.guard, deadline
+            while (remaining := deadline - time.perf_counter()) > 0:
+                try:
+                    await asyncio.wait_for(changed.wait(), remaining)
+                    return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+                except TimeoutError:
+                    pass
+            self._dwell = None
+            if not self._can_wire_menu():
+                return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
         if edit_guard is not None:
             if verb not in ("type", "click") or not self.can_short_edit():
                 return ActionResult(command=cmd, ok=False, error="edit_target_changed")
@@ -361,7 +459,8 @@ class _SkydiveWireExecutor:
             if cmd.verb == "close_current_tab" and not self._session._local_windows_capture():
                 return ActionResult(command=cmd, ok=False, error="tab_target")
             result = await self._local_executor().execute(cmd, None)
-            if result.ok:
+            check_dispatch()
+            if result.ok and not result.simulated:
                 await self._session.emit("say", text=f"本地执行 · {cmd.display_name}")
             return result
 
@@ -485,6 +584,18 @@ class _SkydiveWireExecutor:
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
         cmd_id = self._session.next_cmd_id()
+        guarded = (target_kind == 'windows' and 'input_turn_v1' in self._session.client_capabilities
+                   and self._session.mode == 'drive' and self._session._local_windows_capture()
+                   and verb in WIRE_INPUT_VERBS)
+        frame_guard = None
+        if guarded:
+            if verb in WIRE_POINTER_VERBS and 'frame_guard_v1' in self._session.client_capabilities:
+                frame_guard = wire_frame_guard(cmd_id, use_frame)
+                if not frame_guard:
+                    return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+            guard = wire_input_guard(cmd_id, self.input_activity)
+            if not guard:
+                return ActionResult(command=cmd, ok=False, error='user_takeover')
         await self._session.emit("computer.safety.started", cmd_id=cmd_id)
         await self._session.emit(
             "computer.safety.finished",
@@ -502,6 +613,8 @@ class _SkydiveWireExecutor:
             "frame_seq": self._session.latest_app_seq,
             "mode": self._session.mode,
         }
+        if frame_guard:
+            item.update(seq=use_frame.seq, frame_seq=use_frame.seq, frame_guard=frame_guard)
         if target is not None:
             item["target"] = target
             if (
@@ -522,12 +635,26 @@ class _SkydiveWireExecutor:
                     display=self._session.display_id,
                 )
 
+        if isinstance(cmd, menu_aim.WireMove):
+            if not self._can_wire_menu():
+                return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+            item['menu_guard'] = cmd.guard
+        if guarded:
+            if not self._session._skills_allowed() or self._session.ending:
+                return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
+            if guard != wire_input_guard(cmd_id, self.input_activity):
+                return ActionResult(command=cmd, ok=False, error='user_takeover')
+            item['input_guard'] = guard
+        if changed and changed.is_set():
+            return ActionResult(command=cmd, ok=False, error='dispatch_target_changed')
         t_dispatch = time.perf_counter()
         reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)
         err = None if ok else ((reply or {}).get("error") or "no acknowledgement")
+        if guarded and (not reply or (ok and not accept_wire_input(cmd_id, self.input_activity, reply.get('input_ack')))):
+            ok, err = False, 'input_unverified'
         raw_exec_ms = (reply or {}).get("exec_ms")
         client_exec_ms = (
             round(float(raw_exec_ms), 1)
@@ -536,7 +663,8 @@ class _SkydiveWireExecutor:
         )
         local_fb_ms: float | None = None
 
-        if not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
+        if (not guarded and not ok and err in ("no_frame_mapping", "accessibility_not_granted")
+                and not isinstance(cmd, menu_aim.WireMove) and self._session.mode != "dry-run"):
             # App ScreenCaptureKit / Accessibility TCC not granted on ad-hoc bundle -> fall back seamlessly to local executor.
             print(f"[EXEC] App returned {err} for `{cmd.raw}`; falling back to local executor", flush=True)
             t_fb0 = time.perf_counter()
@@ -603,6 +731,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self.mode: str = "dry-run"
         self.modes: set[str] = {"dry-run"}
         self.drive_consent: bool = False
+        self.collaboration = 'execute'
+        self.teaching_screen = False
+        self.control_epoch = 0
         self.display_id: int = 0
         self.target_app: str | None = None
         self.status_label: str = "Listening"
@@ -611,6 +742,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
         self.live_on: bool = True
         self._ptt_audio = bytearray()
+        self._ptt_turn = None
+        self._ptt_last = 0
+        self._ptt_seq = 0
+        self._ptt_deadline = 0.
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
         self._speech_cancel_gen = 0
@@ -619,8 +754,11 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._wake_lock = asyncio.Lock()
         self._asr_in_flight: int = 0
         self._speech_focus = None
+        self._speech_stamp = None
+        self._speech_point_reads = 0
         self._speech_between_tasks = False
         self._reviews = deque(maxlen=3)
+        self._review_generation = 0
         self._review_worker = self._review_call = None
         self._quiet_since = time.monotonic()
         self._point_sampled = False
@@ -639,12 +777,16 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._last_live_frame_push_at: float = 0.0
         self._watch_paused_by_escape: bool = False
         self._cmd_serial: int = 0
+        self._command_epoch = None
         self._pending: dict[str, asyncio.Future[Any]] = {}
 
         self.latest_app_frame: ScreenFrame | None = None
         self.latest_app_seq: int = 0
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
+        self._audio_epoch = None
+        self._audio_seq = 0
+        self._mic_request = 0
         self.reasoning_mode = None
         self.review_mode = "default"
         self._voice_targets = None
@@ -653,6 +795,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self.saved_tasks = []
         self.saved_versions = {}
         self.clear_token = ""
+        self._memory_review = None
+        self._history_review = None
         self.ending = False
         self.pump = None
         self.dispatch_lock = asyncio.Lock()
@@ -673,6 +817,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._esc_monitor: GlobalEscMonitor | None = None
         self._realtime: RealtimeSessionBridge | None = None
         self.foreground: MiniCPMForeground | None = None
+        self.minicpm_budget = UploadBudget()
         self._foreground_consent = None
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
@@ -699,10 +844,12 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 cfg.context.runs_dir,
                 session_id=memory_id,
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
+                summary_only=base_runtime._resolved_target() == 'windows',
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
         )
+        self.runtime.skills_allowed = lambda: not self.ending and self._skills_allowed()
         self.runtime.on_event(self._on_runtime_event)
 
     def _now(self) -> float:
@@ -710,6 +857,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
     def next_cmd_id(self) -> str:
         self._cmd_serial += 1
+        if self._command_epoch:
+            return f'c_{self._command_epoch}_{self._cmd_serial:012d}'
         return f"c_{self._cmd_serial:012d}"
 
     def _realtime_active(self) -> bool:
@@ -720,7 +869,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         return (self._foreground_consent == (cfg.minicpm, cfg.llm.vision) and cfg.minicpm.enabled
                 and cfg.asr.mode == "local" and cfg.llm.dialect == "deepseek"
                 and {"minicpm_duplex_v1", "desktop_consent_v1", "task_plan_v1"} <= self.client_capabilities
-                and self._local_windows_capture() and self._skills_allowed())
+                and self._local_windows_capture() and self._desktop_authorized())
 
     def _opt_in(self, data):
         # Global configuration alone must never start a cloud microphone or screen.
@@ -738,11 +887,15 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         return False
 
     async def _end_foreground(self):
+        # Never route late cloud microphone packets to the ordinary ASR path.
+        if self.foreground or self._foreground_consent:
+            self.live_on = False
+            self._reset_voice_input()
         self._foreground_consent = None
         current, self.foreground = self.foreground, None
         if current:
             await current.close()
-            if not self.ending:
+            if not self.ending and not self.live_on and not self.foreground:
                 await self.emit("live.audio.clear")
 
     def _begin_foreground(self):
@@ -753,14 +906,47 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
     async def notify_config_updated(self) -> None:
         if self._foreground_consent and not self._foreground_allowed():
             await self._end_foreground()
-            self.live_on = False
-            self._reset_voice_input()
-            await self.emit("live.state", on=False)
+            if not self.live_on and not self.wake_standby:
+                await self.emit("live.state", on=False)
         if self.wake_standby and not self._can_listen_for_wake():
             self._reset_voice_input()
             await self.emit("live.state", on=False)
         if self._realtime is not None:
             await self._realtime.on_config_updated()
+
+    async def _execute_rt_action(self, cmd, frame):
+        from ..actions.local_windows import bind_dispatch
+        from ..actions.parser import POINTER_FIELDS
+
+        if self._resolved_target() != "windows" or self.mode == "dry-run":
+            return await self._wire_executor.execute(cmd, frame)
+        pointer = cmd.verb in POINTER_FIELDS
+        keyboard = cmd.verb in ("type", "press", "hotkey")
+        if not (pointer or keyboard or cmd.verb in ("open_app", "open_url")):
+            return await self._wire_executor.execute(cmd, frame)
+
+        tid = self._active_task_id
+        def current():
+            return bool(tid and tid == self._active_task_id and not self.ending
+                        and self.mode == "drive" and self.drive_consent and not self.runtime.cfg.agent.dry_run)
+
+        if not current():
+            return ActionResult(cmd, ok=False, error="windows_drive_unavailable")
+        guard = None
+        if self._local_windows_capture() and (keyboard or (pointer and cmd.verb != "mouse_up")):
+            guard = self.runtime._window_guard(frame)
+            if not guard or not guard():
+                return ActionResult(cmd, ok=False, error="dispatch_target_changed")
+            if pointer:
+                preview = await self._capture_fresh_frame(frame.seq + 1)
+                if (not preview or preview.ts <= frame.ts or not current()
+                        or await self.runtime._pointer_stale(cmd, frame, preview=preview, guard=guard)):
+                    return ActionResult(cmd, ok=False, error="dispatch_target_changed")
+        if not current() or (guard and not guard()):
+            return ActionResult(cmd, ok=False, error="dispatch_target_changed")
+        pointed = self.runtime.layers.desktop.pointed_action(cmd, frame) if pointer else None
+        with bind_dispatch(current, pointer_guard=guard, control=pointed.control if pointed else None):
+            return await self._wire_executor.execute(cmd, frame)
 
     def _ensure_realtime_bridge(self) -> RealtimeSessionBridge:
         if self._realtime is None:
@@ -774,8 +960,13 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 await self.emit("task.updated", **rec)
 
             async def _close_rt_task(outcome: str, reason: str) -> None:
+                tid = self._active_task_id
+                if outcome == "executed":
+                    await self.emit("say", text="已执行操作，结果尚未核实。")
+                if not tid or tid != self._active_task_id:
+                    return
                 await self._close_active_tasks(
-                    "done" if outcome == "completed" else "stopped",
+                    "done" if outcome in ("completed", "executed") else "stopped",
                     outcome=outcome,
                     reason=reason,
                 )
@@ -786,7 +977,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
                 latest_frame_getter=lambda: self.latest_app_frame or self._provide_latest_frame(self.latest_app_seq),
                 fresh_frame_capturer=self._capture_fresh_frame,
-                action_executor=self._wire_executor.execute,
+                action_executor=self._execute_rt_action,
                 event_emitter=self.emit,
                 label_setter=self.set_label,
                 on_task_open=_open_rt_task,
@@ -820,13 +1011,19 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         # its current primary display even when the microphone/stream is off.
         # A cached frame may be minutes old after a text-only idle period.
         if self._local_windows_capture():
-            frame = self._capture_local_target(
-                max_edge=max_edge, jpeg_quality=quality, seq=seq,
-            )
-            if getattr(self.runtime, "layers", None):
-                from ..context.layers import desktop_snapshot
-                self.runtime.layers.see(frame, desktop_snapshot())
-            return frame
+            from ..context.desktop import same_view
+            from ..context.layers import desktop_snapshot
+            # A foreground switch during capture can pair old pixels with a
+            # new window. Retry the read once, never the desktop command.
+            for _ in range(2):
+                before = desktop_snapshot()
+                frame = self._capture_local_target(max_edge=max_edge, jpeg_quality=quality, seq=seq)
+                after = desktop_snapshot()
+                if same_view(before, after):
+                    if getattr(self.runtime, "layers", None):
+                        self.runtime.layers.see(frame, after)
+                    return frame
+            raise RuntimeError("desktop_changed_during_capture")
         if target != "android" and self.latest_app_frame is not None:
             f = self.latest_app_frame
             f = SkyDiveRuntime._downscale_frame(f, max_edge)
@@ -869,7 +1066,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
     async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
-        if self.runtime.cfg.agent.dry_run:
+        if self.runtime.cfg.agent.dry_run and not (self.teaching_screen and self.collaboration == 'teach'):
             return None
         t_cf0 = time.perf_counter()
         if self._local_windows_capture():
@@ -944,7 +1141,25 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         finally:
             self._fresh_frame_futures.pop(req_id, None)
 
-    async def emit(self, kind: str, **data: Any) -> None:
+    def _output_epochs(self):
+        return {'live_audio_epoch_v1', 'live_output_epoch_v1'} <= self.client_capabilities
+
+    async def emit(self, kind: str, *, _send_if: Callable[[], bool] | None = None, **data: Any) -> None:
+        output_epoch = None
+        if self._output_epochs() and (kind in ('live.audio', 'live.audio.clear') or
+                                      (kind in ('say', 'say.preview') and data.get('voice_reply'))):
+            output_epoch = self._audio_epoch
+            if not output_epoch:
+                return
+            data['audio_epoch'] = output_epoch.hex()
+        if kind == 'live.state' and 'live_audio_epoch_v1' in self.client_capabilities:
+            data['mic_request'] = self._mic_request
+            self._audio_epoch = None
+            if data.get('on') or data.get('standby'):
+                # A wake must not promote queued standby PCM to cloud input.
+                self._audio_epoch = uuid.uuid4().bytes
+                self._audio_seq = 0
+                data['audio_epoch'] = self._audio_epoch.hex()
         if self.receipts_enabled and kind in ("say", "say.preview") and self._active_task_id:
             data.setdefault("task_id", self._active_task_id)
         if kind == "ink.draw":
@@ -965,7 +1180,19 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             allow_nan=False,
         )
         async with self._send_lock:
+            # A queued voice fragment can lose its turn or consent while waiting.
+            if output_epoch and output_epoch != self._audio_epoch:
+                return
+            if _send_if is not None and not _send_if():
+                return
             if kind == "computer.commands":
+                hover = _wire_hover.get()
+                if hover and hover.is_set():
+                    raise RuntimeError('dispatch_target_changed')
+                if any('input_guard' in item for item in data.get('cmds', ())):
+                    if (self.ending or 'input_turn_v1' not in self.client_capabilities
+                            or not self._local_windows_capture() or not self._skills_allowed()):
+                        raise RuntimeError('dispatch_target_changed')
                 check_dispatch()
             await self.ws.send_text(payload)
 
@@ -986,7 +1213,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             await self.emit("computer.commands", cmds=[item], frame_seq=item.get("frame_seq"))
             return await asyncio.wait_for(fut, timeout=timeout)
         except RuntimeError as exc:
-            if str(exc) != "dispatch_target_changed":
+            if str(exc) not in ("dispatch_target_changed", "user_takeover"):
                 raise
             return {"ok": False, "error": str(exc)}
         except TimeoutError:
@@ -1022,13 +1249,18 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         reason: str | None = None,
     ) -> None:
         eff_outcome = outcome or ("completed" if final_state == "done" else "cancelled")
-        closed_ids: list[str] = []
+        # Emitting an outcome can start a new task. Only close this snapshot.
+        active_id = self._active_task_id
+        pending = [(tid, rec) for tid, rec in self._tasks.items() if rec.get("state") == "active"]
+        pending.sort(key=lambda pair: pair[0] != active_id)
 
         async def _finalize_rec(tid: str, rec: dict[str, Any]) -> None:
             rec["state"] = final_state
-            if self.foreground and self.foreground.config.background:
+            if self.foreground and (self.foreground.config.background or self.foreground.turn_task == tid):
                 self.foreground.outcome(tid, eff_outcome)
             rec["outcome"] = eff_outcome
+            if eff_outcome == "executed":
+                rec["review_pending"] = any(entry[0] == tid for entry in getattr(self, "_reviews", ()))
             if reason:
                 rec["reason"] = reason
             await self.emit("task.updated", **rec)
@@ -1039,23 +1271,30 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 state=final_state,
                 outcome=eff_outcome,
                 reason=reason,
+                **({"review_pending": rec["review_pending"]} if eff_outcome == "executed" else {}),
                 **({"timing": timing} if timing else {}),
             )
 
-        if self._active_task_id and self._active_task_id in self._tasks:
-            rec = self._tasks[self._active_task_id]
-            if rec.get("state") == "active":
-                await _finalize_rec(self._active_task_id, rec)
-                closed_ids.append(self._active_task_id)
-        for tid, rec in list(self._tasks.items()):
-            if tid not in closed_ids and rec.get("state") == "active":
+        for tid, rec in pending:
+            if self._tasks.get(tid) is rec and rec.get("state") == "active":
                 await _finalize_rec(tid, rec)
-        self._active_task_id = None
+        if active_id == self._active_task_id:
+            self._active_task_id = None
+
+    def _discard_review(self):
+        tid, *_ = self._reviews.popleft()
+        record = self._tasks.get(tid)
+        if record and record.get("outcome") == "executed" and record.get("review_pending"):
+            record.update(outcome="unverified", review_pending=False)
+            if not self.ending:
+                asyncio.create_task(self.emit("task.review", task_id=tid, confirmed=False))
 
     def _interrupt_review(self, *, discard=False):
         self._quiet_since = time.monotonic()
+        self._review_generation += 1
         if discard:
-            self._reviews.clear()
+            while self._reviews:
+                self._discard_review()
         if self._review_call and not self._review_call.done():
             self._review_call.cancel()
 
@@ -1065,11 +1304,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return False
         self._interrupt_review()
         if len(self._reviews) == self._reviews.maxlen:
-            old, *_ = self._reviews.popleft()
-            record = self._tasks.get(old)
-            if record and record.get("outcome") == "executed":
-                record["outcome"] = "unverified"
-                asyncio.create_task(self.emit("task.review", task_id=old, confirmed=False))
+            self._discard_review()
         self._reviews.append((self._active_task_id, goal, before, after, time.monotonic()))
         if not self._review_worker or self._review_worker.done():
             self._review_worker = asyncio.create_task(self._review_when_idle())
@@ -1085,17 +1320,13 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         while self._reviews and not self.ending:
             await asyncio.sleep(self.REVIEW_DELAY)
             if not self._skills_allowed():
-                self._reviews.clear()
+                self._interrupt_review(discard=True)
                 return
             if not self._reviews:
                 return
             tid, goal, before, after, created = self._reviews[0]
             if time.monotonic() - created > 60:
-                self._reviews.popleft()
-                record = self._tasks.get(tid)
-                if record and record.get("outcome") == "executed":
-                    record["outcome"] = "unverified"
-                    await self.emit("task.review", task_id=tid, confirmed=False)
+                self._discard_review()
                 continue
             if (not self.runtime.is_idle or self._active_task_id or self._asr_in_flight
                     or self._ptt_audio or getattr(self.runtime.vad, "in_speech", False)
@@ -1103,30 +1334,37 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     or time.monotonic() - self._quiet_since < self.REVIEW_DELAY):
                 continue
             record = self._tasks.get(tid)
-            if not record or record.get("outcome") != "executed":
+            if not record or record.get("outcome") != "executed" or not record.get("review_pending"):
                 self._reviews.popleft()
                 continue
+            generation = self._review_generation
             self._review_call = asyncio.create_task(self._review_once(goal, before, after))
             started = time.perf_counter()
             try:
                 result, = await asyncio.gather(self._review_call, return_exceptions=True)
             finally:
                 self._review_call = None
+            current = bool(self._reviews and self._reviews[0][0] == tid
+                           and self._tasks.get(tid) is record and record.get("outcome") == "executed"
+                           and record.get("review_pending") is True and not self.ending and self._skills_allowed())
+            interrupted = (isinstance(result, asyncio.CancelledError) or not current
+                           or generation != self._review_generation)
+            confirmed = not interrupted and result is True and time.monotonic() - created <= 60
             with suppress(OSError):
                 self.runtime.history.log_timing(
-                    "idle_review", "interrupted" if isinstance(result, asyncio.CancelledError) else
-                    "confirmed" if result is True else "unverified",
+                    "idle_review", "interrupted" if interrupted else "confirmed" if confirmed else "unverified",
                     dict(elapsed_ms=round((time.perf_counter() - started) * 1000, 1), task_id=tid))
-            if isinstance(result, asyncio.CancelledError) or not self._reviews or self._reviews[0][0] != tid:
+            if interrupted:
                 continue
             self._reviews.popleft()
-            if not self.ending and self._skills_allowed():
-                record["outcome"] = "completed" if result is True else "unverified"
-                if self.foreground and self.foreground.last_task == str(tid):
-                    self.foreground.outcome(tid, record["outcome"])
-                await self.emit("task.review", task_id=tid, confirmed=result is True)
+            record.update(outcome="completed" if confirmed else "unverified", review_pending=False)
+            if self.foreground and self.foreground.last_task == str(tid):
+                self.foreground.outcome(tid, record["outcome"])
+            await self.emit("task.review", task_id=tid, confirmed=confirmed)
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
+        if self.foreground and ev.type == 'task.plan' and 'permission' in ev.data:
+            self.foreground.begin_local_approval()
         if self.runtime.shelf and ev.type == "task.plan":
             self.runtime.shelf.snapshot(self.runtime.plan, self.runtime.policy)
         try:
@@ -1157,6 +1395,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 if self.foreground and ev.data.get("permission"):
                     await self.emit("live.audio.clear")
                 await self.emit("task.plan", task_id=self._active_task_id, **ev.data)
+            elif ev.type == 'skill.output':
+                if self._active_task_id and self._active_task_id == ev.data['task_id'] and self._skills_allowed():
+                    await self.emit('task.tool_output', **ev.data)
             elif ev.type == "skill.result":
                 await self.emit("say", text=ev.data["text"])
                 self.append_task_note(ev.data["text"])
@@ -1210,7 +1451,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 if dec.get("should_continue") and not dec.get("task_completed"):
                     await self.set_label("Working", detail="Action")
             elif ev.type == "task.completed":
-                status = str(ev.data.get("status", "completed"))
+                status = str(ev.data.get("status") or "error")
                 if status in ("early_acted", "early_noop"):
                     if self.runtime._state != "running" and self._asr_in_flight == 0:
                         await self.set_label("Listening" if self.live_on else "Idle")
@@ -1223,7 +1464,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     "stopped": "cancelled",
                 }
                 mapped_outcome = outcome_map.get(status, status)
-                await self.terminal(mapped_outcome, ev.data.get("detail") or status)
+                takeover = status == 'paused' and ev.data.get('takeover') is True
+                if takeover:
+                    self._watch_paused_by_escape = True
+                await self.terminal(mapped_outcome, '已交给你操作' if takeover else ev.data.get("detail") or status)
                 await self._close_active_tasks(
                     "done" if status in ("completed", "executed") else "stopped",
                     outcome=mapped_outcome,
@@ -1262,12 +1506,52 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             pass
 
     def _skills_allowed(self):
+        return self.collaboration == 'execute' and self._desktop_authorized()
+
+    def _desktop_authorized(self):
         if ("windows_skills_v1" not in self.client_capabilities or self.mode != "drive"
                 or not self.drive_consent or self.runtime.cfg.agent.dry_run
                 or self._resolved_target() != "windows" or self._realtime_active()
                 or getattr(self.ws.client, "host", "") not in ("127.0.0.1", "::1")
                 or self.ws.headers.get("origin")):
             return False
+        return True
+
+    async def _collaborate(self, text, *, cloud=False):
+        from ..actions.voice_interaction import collaboration_mode
+        if self._resolved_target() != 'windows':
+            return False
+        mode = collaboration_mode(text)
+        if mode == 'execute' and not self._desktop_authorized():
+            await self.emit('say', text='桌面控制未授权，请先在本机开启。')
+            return True
+        if mode:
+            self.control_epoch += 1
+            epoch = self.control_epoch
+            self.collaboration = 'manual'
+            self._watch_paused_by_escape = True
+            self._discard_pending_speech(keep=asyncio.current_task())
+            if self.runtime.shelf:
+                self.runtime.shelf.detach_queue()
+            if not await self.runtime.stop_current(reason='takeover'):
+                return True
+            await self._clear_choices()
+            if epoch != self.control_epoch or self.ending:
+                return True
+            self.collaboration = mode
+            if mode == 'execute':
+                await self.emit('say', text='请说新的任务，之前的操作不会自动继续。')
+                return True
+        if self.collaboration == 'execute':
+            return False
+        if self.collaboration == 'manual':
+            await self.emit('say', text='由你操作。需要交还控制时请说「你来做」。')
+        elif voice_control(text):
+            await self.runtime.stop_current(reason='user_stop')
+        elif cloud or self.foreground or not (self.teaching_screen or self._desktop_authorized()) or text.strip(' 。！') == '教我':
+            await self.emit('say', text='教学模式，不执行桌面操作。')
+        else:
+            await self.runtime.submit_text(text, source='teaching', wait=False)
         return True
 
     def _match_skill(self, text, *, partial=False):
@@ -1288,10 +1572,11 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
     async def _start_task(self, text, *, source, prepared_voice=None, restored=None, queued=None):
         started = time.perf_counter()
+        epoch = self.control_epoch
         self._interrupt_review()
         async with self.dispatch_lock:
             shelf = self.runtime.shelf
-            if self.ending:
+            if self.ending or epoch != self.control_epoch or self.collaboration != 'execute':
                 return
             if source == "voice":
                 from ..agent.visual_handoff import origin
@@ -1310,10 +1595,22 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 return
             if (restored or queued) and not self._skills_allowed():
                 return
-            return await self._dispatch(text, source=source, prepared_voice=prepared_voice, restored=restored,
-                                        queued=queued, started=started)
+            started_task = False
+            try:
+                started_task = await self._dispatch(text, source=source, prepared_voice=prepared_voice,
+                                                     restored=restored, queued=queued, started=started)
+                return started_task
+            finally:
+                if (restored and not started_task and self.runtime.shelf is shelf
+                        and shelf.current is restored and self.runtime.is_idle):
+                    shelf.finish(False, '恢复前控制权已变化，请重新核对')
+                    await self._close_active_tasks('stopped', outcome='paused')
+                    await self.publish_tasks()
 
     async def _dispatch(self, text, *, source, prepared_voice=None, restored=None, queued=None, started=None, selection=None):
+        from ..actions.voice_interaction import collaboration_mode
+        if self.collaboration != 'execute' or (self._resolved_target() == 'windows' and collaboration_mode(text)):
+            return False
         goal = text.strip()
         if not goal:
             return
@@ -1381,7 +1678,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             skill = None
         if setup:
             skill = setup
-        if restored and (restored["steps"] or restored.get("executed") or restored["actions"]):
+        if restored and any(restored.get(k) for k in (
+                'steps', 'executed', 'actions', 'updates', 'facts', 'prior_facts', 'handled', 'checks', 'contract')):
             if self.reasoning_mode == "speed":
                 await self.publish_tasks("请切换至自动、标准或深度模式以恢复计划")
                 return
@@ -1441,6 +1739,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 await asyncio.wait_for(self._frame_ready.wait(), timeout=0.4)
             except TimeoutError:
                 pass
+        if (restored or queued) and (self.ending or not eligible or not self._skills_allowed()
+                                    or not self.runtime.is_idle or self._active_task_id or not self.runtime.shelf):
+            return False
         if not local and self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return True
@@ -1448,17 +1749,18 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         voice = origin.get() if source == "voice" else None
         if voice and not voice.valid():
             return False
+        shelf = self.runtime.shelf if eligible else None
+        if (restored or queued) and not shelf.claim(restored or queued, resume=bool(restored)):
+            await self.publish_tasks('任务已变化，请核对最新要求后重新选择。')
+            return False
+        if shelf and not (restored or queued or local or skill or private_document):
+            shelf.make(goal, self.reasoning_mode)
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
         if voice:
             voice.bind_task(tid)
         self.runtime.timing_task_id = tid
-        if shelf := (self.runtime.shelf if eligible else None):
-            if restored or queued:
-                shelf.claim(restored or queued)
-            elif not local and not skill and not private_document:
-                shelf.make(goal, self.reasoning_mode)
         with trace.bind(), measure("setup"):
             await self.runtime.begin_policy(policy, goal)
         self.runtime.desktop_consent = eligible and "desktop_consent_v1" in self.client_capabilities
@@ -1503,15 +1805,24 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             rec["can_pause"] = bool(desktop_job)
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
+        if self._active_task_id != tid or rec['state'] != 'active':
+            return False
         if match_note:
             await self.emit("say", task_id=tid, text=match_note)
         if shelf:
             await self.publish_tasks()
         await self.set_label("Working", detail="Action")
+        if self._active_task_id != tid or rec['state'] != 'active':
+            return False
+        if restored and not shelf.resume_current(restored):
+            return False
+        if self.ending or (eligible and not self._skills_allowed()) or (voice and not voice.valid()):
+            await self._close_active_tasks('stopped', outcome='cancelled')
+            return False
         private = {"private_open": (private_document, self._private_open(private_document))} if private_document else {}
-        await self.runtime.submit_text(goal, source=source, wait=False, skill=skill, **private,
-                                       prepared_voice=prepared_voice, timing=trace)
-        return True
+        result = await self.runtime.submit_text(goal, source=source, wait=False, skill=skill, **private,
+                                                prepared_voice=prepared_voice, timing=trace)
+        return not (isinstance(result, dict) and result.get('status') == 'stopped')
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1528,6 +1839,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         utterance_gen: int | None = None,
     ) -> None:
         self._interrupt_review()
+        if await self._collaborate(transcript):
+            return
         plan = self.runtime.plan
         if plan and plan.pending and self._skills_allowed():
             if plan.respond(transcript):
@@ -1567,8 +1880,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         if not self._windows_duplex():
             await self._start_task(transcript, source="voice")
             return
-        # A preparation may have been dispatched just before VAD speech_end.
-        # Let it finish before the full request is processed, so it isn't repeated.
+        # Only completed simulations carry a reusable early result.
         if prepared_voice is None:
             prepared_voice = self.runtime._voice_prepared
             prep = self._voice_prepare_task
@@ -1582,18 +1894,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 await self.emit("say", text="已取消文件选择。")
             await self.runtime.stop_current(reason="user_stop")
             return
-        if prep is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(prep), timeout=0.8)
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-            except TimeoutError:
-                prep.cancel()
-                await asyncio.gather(prep, return_exceptions=True)
-            except Exception:
-                # A failed speculative preparation must not lose the final request.
-                pass
+        if prep is not None and not prep.done():
+            prep.cancel()  # Read-only prefetch never holds up the final instruction.
         if control == "pause":
             self.runtime.set_voice_pause(True)
             await self.set_label("Paused", detail="Task paused")
@@ -1620,6 +1922,42 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         else:
             await self._start_task(transcript, source="voice")
 
+    def _sample_speech_point(self):
+        from ..context.layers import desktop_snapshot
+        from ..agent.observation import voice_point_stamp
+        focus = time.time(), desktop_snapshot()
+        if not (self._windows_duplex() and self._skills_allowed() and self._local_windows_capture()
+                and self.runtime.cfg.agent.early_action_on_partial and not self.wake_standby):
+            return focus, None
+        if self._speech_stamp and self._speech_focus and focus[1] == self._speech_focus[1]:
+            return self._speech_focus, self._speech_stamp
+        if self._speech_point_reads >= 3:
+            missing = asyncio.get_running_loop().create_future()
+            missing.set_result(None)
+            return focus, missing
+        self._speech_point_reads += 1
+        epoch = self._speech_cancel_gen
+        sampled = time.monotonic()
+
+        async def read():
+            owner = asyncio.current_task()
+            def allowed():
+                return (not owner.cancelling() and not self.ending and epoch == self._speech_cancel_gen
+                        and time.monotonic() - sampled < .35 and self._skills_allowed()
+                        and self._local_windows_capture())
+            return await asyncio.to_thread(voice_point_stamp, focus, allowed)
+
+        return focus, asyncio.create_task(read())
+
+    def _begin_speech_point(self):
+        if self._speech_stamp:
+            self._speech_stamp.cancel()
+        self._speech_focus = self._speech_stamp = None
+        self._point_sampled = False
+        self._speech_point_reads = 0
+        if not self.wake_standby and self.drive_consent and self._local_windows_capture():
+            self._speech_focus, self._speech_stamp = self._sample_speech_point()
+
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
         if self.wake_standby:
             return  # Never speculate on speech before the wake check.
@@ -1629,11 +1967,12 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         cancel_gen = self._speech_cancel_gen
 
         async def _run_partial() -> None:
+            stamp = None
+            previous_stamp = self._speech_stamp
             try:
                 focus = None
                 if self._speech_focus and not self._point_sampled:
-                    from ..context.layers import desktop_snapshot
-                    focus = time.time(), desktop_snapshot()
+                    focus, stamp = self._sample_speech_point()
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
@@ -1646,10 +1985,16 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     from ..context.desktop import reference_kind
                     pointing = reference_kind(partial)
                     if focus and pointing == "current":
+                        if self._speech_stamp and self._speech_stamp is not stamp:
+                            self._speech_stamp.cancel()
+                        self._speech_stamp, stamp = stamp, None
                         self._speech_focus = focus
                         self._point_sampled = True
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
+                from ..actions.voice_interaction import collaboration_mode
+                if self.collaboration != 'execute' or collaboration_mode(partial):
+                    return
                 if (self._windows_duplex() and self.runtime.is_idle and self._skills_allowed()
                         and self.runtime.cfg.agent.early_action_on_partial):
                     self.runtime.warm_model()
@@ -1682,7 +2027,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                             if self._voice_prepare_task is None or self._voice_prepare_task.done():
                                 self._voice_prepare_task = asyncio.create_task(_prepare())
                             await asyncio.shield(self._voice_prepare_task)
-                            return
+                    return  # Do not fall through to legacy speculative GUI actions.
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
@@ -1728,6 +2073,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 raise
             except Exception as exc:
                 print(f"[ASR PARTIAL WARN] {exc}", flush=True)
+            finally:
+                if stamp and stamp is not previous_stamp:
+                    stamp.cancel()
 
         t = asyncio.create_task(_run_partial())
         self._partial_asr_task = t
@@ -1740,6 +2088,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         self._discard_pending_speech()
 
     def _discard_pending_speech(self, *, keep=None) -> None:
+        if self._speech_stamp:
+            self._speech_stamp.cancel()
+        self._speech_focus = self._speech_stamp = None
         self._speech_choice = None
         self._interrupt_review(discard=True)
         self._speech_between_tasks = False
@@ -1754,13 +2105,15 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             if task is not keep:
                 task.cancel()
         self._ptt_audio.clear()
+        self._ptt_turn = None
         self.runtime.vad.reset()
         self.runtime.set_soft_pause(False)
 
     async def _wake_command(self, pcm16k: bytes) -> tuple[str, float]:
         # Keep separate utterances in order even when the first ASR call is cold.
         async with self._wake_lock:
-            if not self._can_listen_for_wake():
+            # A queued local-only utterance cannot become a cloud follow-up.
+            if self.foreground or not self._can_listen_for_wake():
                 return "", 0.0
             cancel_gen = self._speech_cancel_gen
             ev = await self.runtime.asr.transcribe(pcm16k, 16000)
@@ -1776,6 +2129,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             self.wake_standby = False
             self.live_on = True
             self._watch_paused_by_escape = False
+            if self._foreground_consent:
+                self.runtime.vad.reset()
             self._begin_foreground()
             await self.emit("live.state", on=True, awakened=True)
             await self.set_label("Listening")
@@ -1783,6 +2138,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
 
     async def _preview_desktop(self):
         """Pull one transient local frame during ASR or action generation."""
+        from ..context.desktop import same_view
         from ..context.layers import desktop_snapshot
         try:
             focus = desktop_snapshot()
@@ -1792,6 +2148,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             cfg = self.runtime.cfg.agent
             frame = await asyncio.to_thread(self._capture_local_target, max_edge=max(640, cfg.watch_max_edge),
                                             jpeg_quality=cfg.jpeg_quality, seq=seq + 1)
+            if not same_view(focus, desktop_snapshot()):
+                return None
             return frame, focus, seq
         except Exception:
             return None  # The normal foreground pull remains available.
@@ -1801,6 +2159,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         between_tasks = self._speech_between_tasks or self.runtime.finishing
         self._speech_between_tasks = False
         focus = getattr(self, "_speech_focus", None)
+        stamp = self._speech_stamp
+        self._speech_focus = self._speech_stamp = None
         self._asr_in_flight += 1
         standby = self.wake_standby
         cancel_gen = self._speech_cancel_gen
@@ -1830,6 +2190,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             try:
                 if standby:
                     transcript, elapsed_ms = await self._wake_command(pcm16k)
+                    if cancel_gen != self._speech_cancel_gen or asyncio.current_task().cancelling():
+                        return
                     if not transcript:
                         return  # No transcript, task, history or model call for ambient speech.
                     if self.foreground:
@@ -1847,8 +2209,32 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     self._pending_asr_elapsed_ms = float(elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
-                        from ..context.desktop import speech_focus, speech_frame
-                        token = speech_focus.set(focus)
+                        from ..context.desktop import speech_focus, speech_frame, reference_kind
+                        bound_focus = focus
+                        if stamp and reference_kind(transcript) in ('current', 'that'):
+                            from ..agent.observation import voice_point_stamp
+                            owner = asyncio.current_task()
+                            deadline = time.monotonic() + .35
+                            def allowed():
+                                return (not owner.cancelling() and not owner.done() and time.monotonic() <= deadline
+                                        and cancel_gen == self._speech_cancel_gen and not self.ending
+                                        and self._skills_allowed() and self._local_windows_capture())
+                            try:
+                                async with asyncio.timeout(.35):
+                                    before = await stamp
+                                    after = await asyncio.to_thread(voice_point_stamp, focus, allowed) if before and allowed() else None
+                            except TimeoutError:
+                                before = after = None
+                            if cancel_gen != self._speech_cancel_gen:
+                                return
+                            if not before or before != after or not allowed():
+                                if not self.runtime.is_idle:
+                                    self.runtime.set_voice_pause(True)
+                                await self.emit('say', text='无法确认刚才指向的位置，请重新指一下，或说出控件名称。')
+                                return
+                            if before[1] is not None:
+                                bound_focus = focus[0], dict(focus[1], control=before[1])
+                        token = speech_focus.set(bound_focus)
                         cached = None
                         if (preview and preview.done() and not preview.cancelled()
                                 and generation == self._utterance_gen and self.runtime.is_idle
@@ -1900,6 +2286,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 else:
                     await _process()
             finally:
+                if stamp:
+                    stamp.cancel()
                 if recognition is not None:
                     recognition.cancel()
                     await asyncio.gather(recognition, return_exceptions=True)
@@ -1925,7 +2313,21 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         kind, ts, seq = MEDIA_HEADER.unpack_from(raw)
         if not math.isfinite(ts) or ts < 0:
             return
+        # Config updates can precede this session's shutdown notification.
+        # Old packets must not be reinterpreted under a new provider.
+        if self._foreground_consent and not self._foreground_allowed():
+            return
         payload = raw[MEDIA_HEADER.size :]
+
+        if kind == 4:
+            if (not self._audio_epoch or not (self.live_on or self.wake_standby)
+                    or len(payload) <= 16 or len(payload) % 2 or payload[:16] != self._audio_epoch
+                    or seq <= self._audio_seq):
+                return
+            self._audio_seq = seq
+            kind, payload = 2, payload[16:]
+        elif kind == 2 and 'live_audio_epoch_v1' in self.client_capabilities:
+            return
 
         if kind == 1:
             # Ignore host desktop App ScreenCaptureKit stream while controlling an Android phone via ADB
@@ -1952,7 +2354,19 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             self._frame_ready.set()
             return
 
-        if kind == 2:
+        if kind == 3:
+            # Explicit Windows one-shot frames carry a turn ID before PCM. They
+            # must never enter a live stream, even if mute changed in transit.
+            if (self._ptt_turn is None or self.live_on or self.wake_standby or len(payload) < 4
+                    or int.from_bytes(payload[:4], 'big') != self._ptt_turn):
+                return
+            payload = payload[4:]
+            if (time.monotonic() >= self._ptt_deadline or not payload or len(payload) % 2 or seq != self._ptt_seq
+                    or len(self._ptt_audio) + len(payload) > 24000 * 2 * 120):
+                self._discard_pending_speech()
+                return
+            self._ptt_seq += 1
+        if kind in (2, 3):
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
@@ -1979,11 +2393,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                         self._utterance_gen += 1
                         self._interrupt_review()
                         self._speech_between_tasks = self.runtime.finishing or self.runtime.is_idle
-                        self._speech_focus = None
-                        self._point_sampled = False
-                        if self._local_windows_capture() and self.live_on:
-                            from ..context.layers import desktop_snapshot
-                            self._speech_focus = time.time(), desktop_snapshot()
+                        self._begin_speech_point()
                         if self._windows_duplex():
                             self.runtime.begin_voice_utterance()
                         self._last_partial_text = ""
@@ -2010,7 +2420,10 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                             await self.emit("live.activity", who="user", active=False)
                         self._spawn_asr_job(ev.pcm)
             else:
+                if kind == 2 and 'windows_skills_v1' in self.client_capabilities:
+                    return
                 if not self._ptt_audio:
+                    self._begin_speech_point()
                     self._speech_choice = self._choice_token
                     self._interrupt_review()
                     self._speech_between_tasks = self.runtime.finishing or self.runtime.is_idle
@@ -2043,7 +2456,80 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             return
         await self._handle_event(etype, d)
 
+    async def _history_control(self, event, data):
+        async with self.dispatch_lock:
+            review, self._history_review = self._history_review, None
+            store = self.runtime.history
+            if self.ending or not self._desktop_authorized() or not store.summary_only:
+                return await self.emit('history.result', status='unavailable')
+            if not self.runtime.is_idle or self._active_task_id or self._asr_in_flight:
+                return await self.emit('history.result', status='busy')
+
+            def allowed():
+                return (not self.ending and self._desktop_authorized() and self.runtime.is_idle
+                        and not self._active_task_id and not self._asr_in_flight
+                        and (event == 'history.review' or time.monotonic() < review[2]))
+
+            status = 'stale'
+            try:
+                if event == 'history.review':
+                    snapshot, version = await asyncio.to_thread(store.summary_review)
+                    if not allowed():
+                        return await self.emit('history.result', status='unavailable')
+                    token = uuid.uuid4().hex
+                    self._history_review = (token, version, time.monotonic() + 60)
+                    return await self.emit('history.result', status='review', token=token, **snapshot)
+                enabled = None if event == 'history.clear' else data.get('enabled')
+                if (review and data.get('token') == review[0] and time.monotonic() < review[2]
+                        and (event == 'history.clear' or type(enabled) is bool)):
+                    status = await asyncio.to_thread(store.change_summary, review[1], enabled, allowed)
+            except OSError:
+                status = 'unavailable'
+            await self.emit('history.result', status=status)
+
+    async def _memory_control(self, event, data):
+        import sqlite3
+
+        async with self.dispatch_lock:
+            review, self._memory_review = self._memory_review, None
+            layers = self.runtime.layers
+            status = 'unavailable'
+            if self.ending or not self._desktop_authorized():
+                return await self.emit('memory.result', status=status)
+            if not self.runtime.is_idle or self._active_task_id or self._asr_in_flight:
+                return await self.emit('memory.result', status='busy')
+
+            def allowed():
+                return (not self.ending and self._desktop_authorized() and self.runtime.is_idle
+                        and not self._active_task_id and not self._asr_in_flight
+                        and (event == 'memory.review' or time.monotonic() < review[2]))
+
+            try:
+                if event == 'memory.review':
+                    count, version = await asyncio.to_thread(layers.snapshot)
+                    if not allowed():
+                        return await self.emit('memory.result', status='unavailable')
+                    if not count:
+                        return await self.emit('memory.result', status='empty')
+                    token = uuid.uuid4().hex
+                    self._memory_review = (token, version, time.monotonic() + 60)
+                    return await self.emit('memory.result', status='review', count=count, token=token)
+                status = 'stale'
+                if review and data.get('token') == review[0] and time.monotonic() < review[2]:
+                    if await asyncio.to_thread(layers.clear_if_current, review[1], allowed):
+                        self.runtime.memory.clear()
+                        self.runtime._initial_frame_recorded = False
+                        status = 'cleared'
+            except sqlite3.Error:
+                status = 'unavailable'
+            await self.emit('memory.result', status=status)
+
     async def _handle_event(self, etype, d):
+
+        if etype in ('history.review', 'history.clear', 'history.record'):
+            return await self._history_control(etype, d)
+        if etype in ('memory.review', 'memory.clear'):
+            return await self._memory_control(etype, d)
 
         if etype == "target.pick":
             return await self._pick_candidate(d)
@@ -2061,6 +2547,7 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     self.runtime.online_help = d["online_help"] is True
                 return
         if etype == "session.create":
+            self._audio_epoch = None
             if self._foreground_consent:
                 await self._end_foreground()
             modes = d.get("modes") or []
@@ -2081,6 +2568,17 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.teaching_screen = (d.get('teaching_screen') is True and d.get('drive_consent') is False
+                                    and self._resolved_target() == 'windows' and 'fresh_frame' in self.client_capabilities
+                                    and getattr(self.ws.client, 'host', '') in ('127.0.0.1', '::1')
+                                    and not self.ws.headers.get('origin'))
+            if self.teaching_screen:
+                self.collaboration = 'teach'
+            epoch = d.get('command_epoch')
+            if (self._command_epoch is None and 'input_turn_v1' in self.client_capabilities
+                    and self._local_windows_capture() and self._skills_allowed()
+                    and isinstance(epoch, str) and re.fullmatch('[0-9a-f]{32}', epoch)):
+                self._command_epoch = epoch
             # Only the local Windows driver opts in. Recheck consent at each
             # dispatch, including direct MiniCPM operations and skill installs.
             self.runtime.auto_approve_tasks = (
@@ -2105,6 +2603,14 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                 "session.created",
                 session=self.session_id,
                 input_receipts=self.receipts_enabled,
+                command_epoch=self._command_epoch,
+                frame_guard='frame_guard_v1' in self.client_capabilities,
+                input_turn=('input_turn_v1' in self.client_capabilities and self._local_windows_capture()
+                            and self._skills_allowed()),
+                live_audio_epoch='live_audio_epoch_v1' in self.client_capabilities,
+                live_output_epoch=self._output_epochs(),
+                one_shot_audio=('windows_skills_v1' in self.client_capabilities and self._can_listen_for_wake()
+                                and not self.runtime.cfg.minicpm.enabled),
                 brain="skydive-agent/0.1",
                 local_capture=self._local_windows_capture() and not self._realtime_active(),
                 provider=f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
@@ -2136,6 +2642,9 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             if not shelf or not self._skills_allowed():
                 return
             ident = d.get("id")
+            if etype in ('task.resume', 'task.discard') and 'revision' in d and d['revision'] != self.clear_token:
+                await self.publish_tasks('任务列表已变化，请核对后重试。')
+                return
             if etype == "task.takeover":
                 await self.takeover(d.get("task_id"))
             elif etype == "task.checkpoint":
@@ -2144,8 +2653,12 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             elif etype == "task.resume":
                 await self.resume_job(ident, d.get("checked") is True)
             elif etype == "task.discard":
-                if any(j["id"] == ident for j in [*shelf.available(), *shelf.queue]):
+                if any(j['id'] == ident for j in shelf.queue):
                     shelf.remove(ident)
+                elif isinstance(ident, str) and ident in self.saved_versions:
+                    if not shelf.clear_saved({ident: self.saved_versions[ident]}):
+                        await self.publish_tasks('任务状态已变化，未删除，请核对最新列表。')
+                        return
                 await self.publish_tasks()
             else:
                 goal = str(d.get("text", "")).strip()
@@ -2190,10 +2703,11 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
                 if not self.drive_consent and self.mode == "drive":
+                    self._discard_pending_speech()
                     if self._foreground_consent:
                         self.live_on = False
                         await self._end_foreground()
-                        self._reset_voice_input()
+                        self.wake_standby = False
                         await self.emit("live.state", on=False)
                     await self._clear_choices()
                     self.runtime.online_help = False
@@ -2247,21 +2761,60 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
                     and text.startswith(("排队", "加入队列", "插队"))):
                 await self.publish_tasks("队列已满，请先完成或移除任务")
                 return False
+            if await self._collaborate(text):
+                return True
             if await self.task_command(text):
                 return True
             return await self._start_task(text, source="text")
 
+        if etype == 'input.audio.start':
+            turn, seq = d.get('turn'), d.get('seq')
+            if ('windows_skills_v1' not in self.client_capabilities or self.live_on or self.wake_standby
+                    or self.ending or self.foreground or not self._can_listen_for_wake() or self.runtime.cfg.minicpm.enabled
+                    or type(turn) is not int or not self._ptt_last < turn <= 0xffffffff
+                    or type(seq) is not int or not 0 <= seq <= 0xffffffff):
+                return False
+            self._discard_pending_speech()
+            self._ptt_last = self._ptt_turn = turn
+            self._ptt_seq = seq
+            self._ptt_deadline = time.monotonic() + 120
+            # The push-to-talk gesture precedes the first audio packet and final ASR.
+            if self.runtime._state in ('running', 'watching'):
+                self.runtime.set_soft_pause(True)
+            return True
+
+        if etype in ('input.audio.end', 'input.audio.cancel') and 'windows_skills_v1' in self.client_capabilities:
+            if type(d.get('turn')) is not int or d['turn'] != self._ptt_turn:
+                return False
+            self._ptt_turn = None
+            if (etype == 'input.audio.cancel' or type(d.get('last')) is not int or d['last'] != self._ptt_seq - 1
+                    or time.monotonic() >= self._ptt_deadline or not self._can_listen_for_wake() or self.runtime.cfg.minicpm.enabled):
+                self._discard_pending_speech()
+                return etype == 'input.audio.cancel'
+
         if etype == "input.audio.end":
             if not self._ptt_audio:
+                if 'windows_skills_v1' in self.client_capabilities:
+                    self.runtime.set_soft_pause(False)
                 return
             pcm24k = bytes(self._ptt_audio)
             self._ptt_audio.clear()
+            generation = self._speech_cancel_gen
             await self.set_label("Working", detail="Action")
+            if generation != self._speech_cancel_gen or self.ending:
+                return False
             pcm16k = resample_pcm16(pcm24k, 24000, self.runtime.cfg.vad.sample_rate)
             self._spawn_asr_job(pcm16k)
             return
 
+        if etype in ('live.start', 'live.stop', 'live.standby'):
+            self._audio_epoch = None
+            request = d.get('mic_request', 0)
+            self._mic_request = request if type(request) is int and 0 <= request < 2**53 else 0
+
         if etype == "live.start":
+            if self._ptt_turn is not None:
+                self._discard_pending_speech()
             if self.foreground:
                 await self._end_foreground()
             if not self._opt_in(d):
@@ -2364,6 +2917,8 @@ class SkydiveAppSession(TaskControl, VoiceChoices):
         frame_override: ScreenFrame | None = None,
     ) -> None:
         """Unified visual trigger: streams fast live updates into active loops OR starts reactive inference when idle."""
+        if self.collaboration != 'execute':
+            return
         ag = self.runtime.cfg.agent
         watch_frame = frame_override or self.latest_app_frame
         if watch_frame is None:

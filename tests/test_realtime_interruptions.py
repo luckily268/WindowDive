@@ -5,6 +5,89 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
+from skydive_agent.types import ActionResult, ScreenFrame
+
+
+@pytest.mark.parametrize("provider", ["openai_realtime", "gemini_live"])
+def test_realtime_coordinates_use_the_sent_frame(provider):
+    async def run():
+        bridge = make_bridge()
+        bridge.provider = provider
+        bridge.ensure_connected = AsyncMock(return_value=True)
+        bridge._ws_send = AsyncMock(return_value=True)
+        bridge._get_coord_space = lambda: "pixel"
+        sent = ScreenFrame(b"sent", 801, 401)
+        bridge._get_latest_frame = Mock(return_value=sent)
+        assert await bridge.submit_text("点击中间")
+        bridge._get_latest_frame.return_value = ScreenFrame(b"later", 1601, 801)
+        called = asyncio.Event()
+        async def execute(cmd, frame):
+            called.set()
+            return ActionResult(cmd)
+        bridge._execute_action.side_effect = execute
+        worker = asyncio.create_task(bridge._action_worker_loop())
+        try:
+            bridge._enqueue_text_delta("click 500 500 left\n")
+            await asyncio.wait_for(called.wait(), 1)
+            cmd, frame = bridge._execute_action.await_args.args
+            assert frame is sent and (cmd.args["x"], cmd.args["y"]) == (400, 200)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt_at", ["say", "task.updated", "task.outcome"])
+def test_closing_realtime_task_preserves_new_input(interrupt_at):
+    from skydive_agent.api.skydive_session import SkydiveAppSession
+
+    async def run():
+        session = object.__new__(SkydiveAppSession)
+        session.foreground = None
+        session._realtime = None
+        session._wire_executor = Mock()
+        session._active_task_id = "1"
+        session._tasks = {"1": {"task_id": "1", "state": "active"}}
+
+        async def emit(kind, **data):
+            if kind == interrupt_at:
+                session._tasks["1"]["state"] = "stopped"
+                session._active_task_id = "2"
+                session._tasks["2"] = {"task_id": "2", "state": "active"}
+
+        session.emit = emit
+        await session._ensure_realtime_bridge()._close_task("executed", "unverified")
+        assert session._tasks["2"]["state"] == "active"
+        assert session._active_task_id == "2"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_action_cannot_be_followed_by_success_or_another_click(raises):
+    async def run():
+        bridge = make_bridge()
+        closed = asyncio.Event()
+
+        async def fail(cmd, frame):
+            if raises:
+                raise OSError("input unavailable")
+            return ActionResult(command=cmd, ok=False, error="focus changed")
+
+        bridge._execute_action.side_effect = fail
+        bridge._close_task.side_effect = lambda *_: closed.set()
+        worker = asyncio.create_task(bridge._action_worker_loop())
+        try:
+            bridge._enqueue_text_delta('click 10 20 left\nclick 30 40 left\nsay "已完成"\ndone "ok"\n')
+            bridge._enqueue_turn_complete()
+            await asyncio.wait_for(closed.wait(), 1)
+            bridge._execute_action.assert_awaited_once()
+            assert bridge._close_task.await_args.args[0] == "failed"
+            assert not worker.done() and bridge._exec_queue.empty()
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    asyncio.run(run())
 
 
 def make_bridge():

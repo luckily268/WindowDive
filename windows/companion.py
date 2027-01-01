@@ -18,14 +18,14 @@ if __package__:
     from .account_usage import fetch_usage
     from .native_pet import NativePet, PET_MODELS, KEYBOARDS
     from .pet_motion import PetMotion
-    from .pet_bubbles import task_progress, elapsed_label
+    from .pet_bubbles import task_progress, elapsed_label, review_pending
     from .voice_wave import VoiceWave
 else:
     from light_art import orb_image, panel_image, liquid_orb
     from account_usage import fetch_usage
     from native_pet import NativePet, PET_MODELS, KEYBOARDS
     from pet_motion import PetMotion
-    from pet_bubbles import task_progress, elapsed_label
+    from pet_bubbles import task_progress, elapsed_label, review_pending
     from voice_wave import VoiceWave
 
 BG, CARD, EDGE = "#0D2635", "#193947", "#39606B"
@@ -131,6 +131,8 @@ class Turn:
     preview: str = ""
     can_pause: bool = False
     can_takeover: bool = False
+    pending_review: bool = False
+    tool_output: str = ''
 
     @property
     def latest(self):
@@ -144,7 +146,7 @@ class Turn:
             return self.detail if self.detail in TASK_ERRORS.values() or self.detail.startswith("已达到 ") else FAILURE
         if self.replies:
             return self.replies[-1]
-        return "操作已完成。" if self.result else self.prompt
+        return "操作已完成。" if self.result == "已完成" else self.result or self.prompt
 
 
 class Conversation:
@@ -203,16 +205,24 @@ class Conversation:
             self.active.can_takeover = value.get("can_takeover") is True
         elif kind == "task.review":
             turn = next((t for t in reversed(self.turns) if t.task == str(value["task_id"])), None)
-            if turn and turn is not self.active and turn.result == "已执行 · 未核实":
+            if turn and turn is not self.active and turn.pending_review and turn.result == "已执行 · 未核实":
+                turn.pending_review = False
                 if value.get("confirmed") is True:
                     turn.result = "已完成"
                 else:
                     turn.detail = "未能从操作画面确认结果，请核对。没有重试操作。"
+        elif kind == 'task.tool_output' and self.active and self.active.task == str(value['task_id']):
+            self.active.tool_output = value['text'][:4000]
         elif kind == "task.voice_update" and self.active and self.active.task == str(value["task_id"]):
             self.active.prompt += "\n" + value["text"]
         elif kind == "task.outcome":
-            if self.active and self.active.task == str(value["task_id"]) and isinstance(value.get("timing"), dict):
-                self.active.timing = value["timing"]
+            if self.active and self.active.task == str(value["task_id"]):
+                self.active.pending_review = review_pending(value)
+                if self.active.tool_output and value.get('outcome') == 'executed':
+                    self.active.replies.append('外部工具原文（未核实）\n' + self.active.tool_output)
+                self.active.tool_output = ''
+                if isinstance(value.get("timing"), dict):
+                    self.active.timing = value["timing"]
             self.finish(value.get("outcome"), str(value["task_id"]), value.get("reason", ""))
         elif kind == "status":
             self.phase = PHASES.get(value.lower(), value)
@@ -448,6 +458,7 @@ class Companion:
                 "minicpm_background": "0",
                 "minicpm_screen": "0",
                 "minicpm_region": "cn",
+                "minicpm_upload_mib": "128",
                 "minicpm_api_key": "",
                 "vision_enabled": "0",
                 "vision_url": "",
@@ -460,7 +471,8 @@ class Companion:
             }.items()
         }
         self.fields = {}
-        for name in ("url", "model", "token", "asr_api_key", "minicpm_api_key", "vision_url", "vision_model", "vision_api_key", "capture_max_edge", "capture_jpeg_quality"):
+        for name in ("url", "model", "token", "asr_api_key", "minicpm_api_key", "minicpm_upload_mib",
+                     "vision_url", "vision_model", "vision_api_key", "capture_max_edge", "capture_jpeg_quality"):
             self.fields[name] = tk.Entry(
                 root,
                 bg=CARD,
@@ -707,7 +719,7 @@ class Companion:
             try:
                 now = time.monotonic()
                 bounds = self.hud.tick(native.rect, now)
-                self.bubbles.tick(bounds, now)
+                self.bubbles.tick(bounds, now, target=self.pet.target)
             except OSError as exc:
                 self.bubbles.hide()
                 self.bubbles.items.clear()
@@ -722,9 +734,10 @@ class Companion:
 
     def agent_mouse_passthrough(self, enabled):
         native = self.native
+        hud_ready = self.hud.passthrough(enabled)
         if native:
-            return native.passthrough(enabled)
-        return True
+            return native.passthrough(enabled) and hud_ready
+        return hud_ready
 
     def p(self, n):
         return round(n * self.scale)
@@ -1145,8 +1158,9 @@ class Companion:
     def manage_task(self, ident, discard=False):
         if not self.task_control:
             return
+        revision = {'revision': self.clear_token} if self.clear_token else {}
         if discard:
-            self.task_control("task.discard", {"id": ident})
+            self.task_control("task.discard", {"id": ident, **revision})
             return
         if self.chat.active:
             return
@@ -1157,7 +1171,7 @@ class Companion:
             self.confirm_resume = ident
             self.draw()
             return
-        self.task_control("task.resume", {"id": ident, "checked": self.confirm_resume == ident})
+        self.task_control("task.resume", {"id": ident, "checked": self.confirm_resume == ident, **revision})
         self.confirm_resume = None
 
     def _close_permission(self):
@@ -1247,6 +1261,7 @@ class Companion:
             token = value.get("clear_token", "")
             if token != self.clear_token or value.get("clear_ack") == self.clear_token:
                 self._end_clear_saved()
+                self.confirm_resume = None
             self.clear_token = token
             if not any(job["id"] == self.confirm_resume for job in self.saved_tasks):
                 self.confirm_resume = None
@@ -1271,7 +1286,9 @@ class Companion:
                     and value.get("task_id") != self.plan.get("task_id"))):
             self._close_permission()
         if self.native and kind == "task.outcome" and self.bubbles.current == str(value["task_id"]):
-            self.hud.finish(value.get("outcome", "error"))
+            self.hud.finish("pending" if review_pending(value) else value.get("outcome", "error"), value["task_id"])
+        if self.native and kind == "task.review":
+            self.hud.review(value)
         if self.native and kind == "error" and value != "audio" and self.chat.active:
             self.hud.finish("error")
         if not self.preview and not (kind == "error" and value == "audio") and not (self.native and kind == "task.plan"):
@@ -1309,7 +1326,8 @@ class Companion:
             return
         if kind == "task.updated" and value.get("state") == "active" and value.get("task_id") != self.plan.get("task_id"):
             self.plan = {}
-        if kind == "task.review" and self.plan and value.get("task_id") == self.plan.get("task_id"):
+        if (kind == "task.review" and self.plan.get("status") == "已执行 · 待核实"
+                and value.get("task_id") == self.plan.get("task_id")):
             if value.get("confirmed") is True:
                 self.plan.pop("milestones", None)
                 self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
@@ -1323,7 +1341,7 @@ class Companion:
                 self.plan.pop("milestones", None)
                 self.plan.update(status="已完成", completed=len(self.plan.get("steps") or []))
             elif outcome == "executed":
-                self.plan["status"] = "已执行 · 未核实"
+                self.plan["status"] = "已执行 · 待核实" if review_pending(value) else "已执行 · 未核实"
             elif outcome in ("paused", "max_steps", "error"):
                 fallback = {"paused": "已暂停", "max_steps": "已达到步数上限", "error": "执行失败"}
                 if reason and reason != outcome:
@@ -1404,7 +1422,8 @@ class Companion:
             self.pet.begin()
         elif kind == "task.outcome" and was_busy and not self.chat.active:
             outcome = value.get("outcome")
-            self.pet.phase("done" if outcome in ("completed", "executed") else
+            self.pet.phase("done" if outcome == "completed" else
+                           "idle" if outcome in ("executed", "needs_input", "choose_file") else
                            "stopped" if outcome in ("cancelled", "superseded", "paused", "stopped") else "error")
         elif kind == "status":
             if value in ("Offline", "Task paused"):
@@ -1768,7 +1787,7 @@ class Companion:
             data = dict(data, url="https://api.deepseek.com", model="deepseek-flash")
         for key in ("url", "model", "dialect", "asr_mode", "device_target", "virtual_cursor",
                     "vision_enabled", "vision_url", "vision_model", "minicpm_enabled", "minicpm_region", "minicpm_screen", "minicpm_background",
-                    "thinking_mode", "capture_max_edge", "capture_jpeg_quality", "wake_word", "auto_update_check"):
+                    "thinking_mode", "capture_max_edge", "capture_jpeg_quality", "wake_word", "auto_update_check", "minicpm_upload_mib"):
             if key in data:
                 value = data[key]
                 self.vars[key].set(str(int(value)) if isinstance(value, bool) else value)
@@ -1844,6 +1863,7 @@ class Companion:
         data["auto_update_check"] = data["auto_update_check"] == "1"
         data["completion_sound"] = self.chat.sound
         for key, low, high, label in (
+            ("minicpm_upload_mib", 1, 1024, "上传限额"),
             ("capture_max_edge", 640, 3840, "截图长边"),
             ("capture_jpeg_quality", 30, 95, "JPEG 质量"),
         ):
@@ -1853,7 +1873,7 @@ class Companion:
                     raise ValueError
                 data[key] = value
             except ValueError:
-                self.page = "画面"
+                self.page = "双工" if key == "minicpm_upload_mib" else "画面"
                 self.tip = f"{label}请填 {low}–{high} 的整数"
                 self.draw()
                 return
@@ -1901,6 +1921,26 @@ class Companion:
         except OSError:
             self.tip = "无法打开技能目录"
             self.draw()
+
+    def review_draft(self, skill):
+        from tkinter import messagebox
+        from skydive_agent import agent_skills
+        from skydive_agent.windows_skills import SkillError
+        if self.preview or skill not in self.skills or not getattr(skill, 'learned', False):
+            return
+        try:
+            body = agent_skills.preview(skill)
+            if not messagebox.askyesno('本地学习 · ' + ('已启用' if skill.enabled else '未启用'),
+                                       body + '\n\n要删除这份草稿吗？', default='no', parent=self.root):
+                return
+            if not messagebox.askyesno('确认删除', skill.manifest.description + '\n删除后将同时撤销启用。',
+                                       default='no', parent=self.root):
+                return
+            agent_skills.delete_learned(skill)
+            self.tip = '已删除本地学习草稿'
+        except SkillError as exc:
+            self.tip = str(exc)
+        self.reload_skills()
 
     def toggle_skill(self, skill):
         from skydive_agent.agent_skills import Guide
@@ -2017,12 +2057,15 @@ class Companion:
             y = 182 + 57 * index
             spec = item.manifest
             self.box(18, y, 332, 51, CARD, 10)
-            self.text(29, y + 15, spec.name, WHITE, 13, True, limit=226)
+            learned = getattr(item, 'learned', False)
+            self.text(29, y + 15, spec.name, WHITE, 13, True, limit=155 if learned else 226)
+            if learned:
+                self.button(191, y + 11, 64, 29, '审阅', lambda s=item: self.review_draft(s), AQUA)
             mode = "规划参考" if spec.id.startswith("guide:") else "截图 + 模型" if spec.output == "translate" and spec.screen else (
                 "含截图" if spec.screen else "文本")
             if item.folder.parent == bundled():
                 mode = {"hands": "摄像头", "clipboard": "剪贴板", "multiclick": "窗口点击", "uia": "原生控件"}.get(item.folder.name, mode)
-            self.text(29, y + 35, f"{spec.prefixes[0]}  ·  {mode}", MUTED, 12, limit=223)
+            self.text(29, y + 35, f"{spec.prefixes[0]}  ·  {mode}", MUTED, 12, limit=155 if learned else 223)
             self.button(264, y + 11, 77, 29, "停用" if item.enabled else "启用",
                         lambda s=item: self.toggle_skill(s), BG, LILAC if item.enabled else AQUA)
         if self.skill_errors:
@@ -2266,10 +2309,10 @@ class Companion:
             self.options(269, "minicpm_background", [("0", "独立"), ("1", "双模型")], 145, 205)
             self.text(20, 319, "共享屏幕", WHITE, 13)
             self.options(304, "minicpm_screen", [("0", "关闭"), ("1", "开启")], 145, 205)
-            self.text(20, 347, "语音发往 ModelBest，独立视觉仅回传识别结果，可能计费。"
-                      if self.vars["vision_enabled"].get() == "1" else
-                      "开麦后语音和选定的屏幕画面发往 ModelBest，可能计费。", MUTED, 12)
-            self.text(20, 364, "文字用 HTTP。双模型可委托 HTTP 模型处理复杂任务。", MUTED, 12)
+            self.text(20, 348, "连接上传限额（1–1024 MiB）", WHITE, 12)
+            self.box(242, 337, 108, 23, CARD, 6, EDGE)
+            self.fields['minicpm_upload_mib'].place(x=self.p(249), y=self.p(339), width=self.p(94), height=self.p(19))
+            self.text(20, 368, "语音与已授权画面可能上传计费，重开麦不重置。", MUTED, 12)
         elif self.page == "画面":
             field(166, "截图长边（640–3840 像素）", "capture_max_edge")
             field(237, "JPEG 质量（30–95）", "capture_jpeg_quality")

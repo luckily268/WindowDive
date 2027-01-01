@@ -52,6 +52,11 @@ def test_real_excel_delivery(tmp_path, monkeypatch):
         await plan.advance(rt)
         assert not plan.denied and plan.calls == plan.confirm.await_count == 4, plan.status
         assert plan.checks and not plan.final_check()
+        assert not agent_skills.learn(plan, 'completed')
+        rt.llm.reflect_low_thinking = AsyncMock(return_value=NS(content=json.dumps(dict(
+            observations=['工作簿已创建', '价格4500', '已嵌入图片', '独立检查通过', '工作簿可读'],
+            missing='', blocked=False))))
+        assert await plan.review(rt, '工作簿独立检查通过', None, '') == ('', False)
         book = load_workbook(path)
         try:
             assert book.active["B2"].value == 4500 and len(book.active._images) == 1

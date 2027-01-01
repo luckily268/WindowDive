@@ -255,9 +255,11 @@ else:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    # A .pth in the parent venv can supply dependencies from another site-packages.
+    packages = [p for p in sys.path if Path(p).name == 'site-packages']
     env = dict(os.environ, PORT_BRAIN=str(port), TEST_CRASH=str(int(crash)),
                SKYDIVE_ASR_MODE="mock", PYTHONUTF8="1",
-               PYTHONPATH=os.pathsep.join([str(launcher.ROOT / "src"), sysconfig.get_path("purelib")]))
+               PYTHONPATH=os.pathsep.join(dict.fromkeys([str(launcher.ROOT / "src"), sysconfig.get_path("purelib"), *packages])))
     jobs = [subprocess.Popen(
         ["cmd.exe", "/d", "/c", r"windows\start_windows.bat", *([mode] if mode else [])],
         cwd=root, env=dict(env, TEST_MIC_ARG=mode),

@@ -122,4 +122,6 @@ def controls(query):
         return {"target": token, "window": target[3][:120], "role": role}
     if token != approved:
         raise InputError(CHANGED)
-    return perform(target, node, role, pattern, value)
+    message = perform(target, node, role, pattern, value)
+    # Invoke can change focus without completing the requested operation.
+    return dict(message=message, effect_verified=role in SELECT or role in ('Edit', 'CheckBox'))

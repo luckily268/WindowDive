@@ -1,5 +1,6 @@
 """Bounded read-only help retrieval. Only public documentation paths leave the device."""
 import asyncio
+from dataclasses import dataclass
 from html.parser import HTMLParser
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -11,6 +12,20 @@ from ..context.layers import private_request, terms
 
 
 MS = "https://support.microsoft.com/zh-cn/"
+
+
+@dataclass(frozen=True)
+class LocalReference:
+    text: str
+    guides: tuple[agent_skills.Guide, ...]
+
+
+def unpack_reference(value):
+    if isinstance(value, LocalReference):
+        return value.text, value.guides
+    return value, ()
+
+
 # Match product indexes locally and optionally search using fixed support topics.
 # Never interpolate user/model text into a network request.
 _PRODUCTS = {
@@ -216,7 +231,7 @@ async def lookup(runtime, plan, goal, hint):
             reference = await asyncio.to_thread(agent_skills.app_reference, guides)
             if reference:
                 await plan.show(runtime, "已找到本机操作指南，正在核对当前界面")
-                return reference
+                return LocalReference(reference, tuple(guides))
     if (not name or private_request(request) or _OFFLINE.search(request) or plan.visible()
             or getattr(plan, "private_document", False)):
         return ""

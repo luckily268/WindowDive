@@ -13,6 +13,7 @@ import io
 import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -25,6 +26,27 @@ from .realtime_bridge import resolve_ws_proxy
 
 class MiniCPMError(RuntimeError):
     """Safe to display. Never expose upstream payloads, URLs or auth headers."""
+
+
+class UploadLimit(MiniCPMError):
+    """The next message would exceed this app session's upload allowance."""
+
+
+@dataclass
+class UploadBudget:
+    used: int = 0
+    exhausted_at: int = 0
+
+
+@dataclass
+class UploadUsage:
+    # UTF-8 application payload, excluding HTTP upgrade, TLS and WS framing.
+    attempted_bytes: int = 0
+    sent_bytes: int = 0
+    audio_b64_bytes: int = 0
+    video_b64_bytes: int = 0
+    media_units: int = 0
+    blocked: int = 0
 
 
 def _endpoint(url: str, model: str, video: bool) -> str:
@@ -78,22 +100,41 @@ class MiniCPMClient:
 
     def __init__(self, *, api_key: str, instructions: str, tools: list[dict],
                  url: str = "https://api.modelbest.cn", model: str = "MiniCPM-o-5.5",
-                 video: bool = False):
+                 video: bool = False, budget: UploadBudget | None = None, upload_limit: int = 128 << 20):
+        self.budget = budget or UploadBudget()
+        self.upload_limit = upload_limit
+        self.usage = UploadUsage()
         self._url = _endpoint(url, model, video)
         self._key = api_key.strip()
         self._video = video
         self._instructions = instructions
         self._tools = tools
         self._ws = None
+        self._generation = 0
+        self._revoked = False
+        self._connecting = False
         self._pcm = bytearray()
         self._frame: bytes | None = None
         self._serial = 0
         self._calls: set[str] = set()
         self._speaking = False
 
+    def _require_ready(self):
+        if self._revoked or self._ws is None or self._connecting:
+            raise MiniCPMError('MiniCPM-o 会话尚未就绪。')
+
+    def _require_current(self, generation):
+        if self._revoked or generation != self._generation:
+            raise MiniCPMError('MiniCPM-o 会话已失效。')
+
     async def connect(self) -> None:
-        if self._ws is not None:
+        if self._revoked:
+            raise MiniCPMError('MiniCPM-o 会话已撤销。')
+        if self._ws is not None or self._connecting:
             raise MiniCPMError("MiniCPM-o 会话已连接。")
+        if self.budget.exhausted_at >= self.upload_limit or self.budget.used >= self.upload_limit:
+            self.usage.blocked += 1
+            raise UploadLimit('MiniCPM-o 本次会话上传预算不足。')
         if not self._key or not self._key.isascii() or not self._key.isprintable():
             raise MiniCPMError("请填写有效的 ModelBest API Key。")
         params = inspect.signature(websockets.connect).parameters
@@ -103,11 +144,20 @@ class MiniCPMClient:
             "subprotocols": ["map.realtime"], "max_size": 4 * 1024 * 1024,
             "open_timeout": 10, "close_timeout": 2, "compression": None,
         }
+        generation = self._generation
+        self._connecting = True
         try:
             async with asyncio.timeout(30):
                 if "proxy" in params:
                     options["proxy"] = await asyncio.to_thread(resolve_ws_proxy, self._url)
-                self._ws = await websockets.connect(self._url, **options)
+                    self._require_current(generation)
+                ws = await websockets.connect(self._url, **options)
+                if self._revoked or generation != self._generation:
+                    # close() could not see a socket that was still dialing.
+                    with suppress(Exception):
+                        await ws.close()
+                    self._require_current(generation)
+                self._ws = ws
                 await self._send({
                     "type": "session.init",
                     "payload": {
@@ -122,27 +172,53 @@ class MiniCPMClient:
                 # The gateway may emit session.queued / queue_update / queue_done first.
                 while (await self._read())["type"] != "session.created":
                     pass
+                self._connecting = False
         except (MiniCPMError, asyncio.CancelledError):
-            await self.close()
+            if generation == self._generation:
+                await self.close()
             raise
         except TimeoutError:
-            await self.close()
+            if generation == self._generation:
+                await self.close()
             raise MiniCPMError("MiniCPM-o 连接或排队超时，请稍后重试。") from None
         except Exception as exc:
-            await self.close()
+            if generation == self._generation:
+                await self.close()
             status = getattr(getattr(exc, "response", exc), "status_code", None)
             raise _server_error(status) from None
 
+    async def _write(self, ws, raw, media=None):
+        size = len(raw.encode('utf-8'))
+        # Reserve without yielding: concurrent tools and media share the cap.
+        # A failed/cancelled write may already have reached the provider.
+        if self.budget.exhausted_at >= self.upload_limit or self.budget.used + size > self.upload_limit:
+            self.budget.exhausted_at = max(self.budget.exhausted_at, self.upload_limit)
+            self.usage.blocked += 1
+            raise UploadLimit('MiniCPM-o 本次会话上传预算不足。')
+        self.budget.used += size
+        self.usage.attempted_bytes += size
+        if media:
+            self.usage.media_units += 1
+            self.usage.audio_b64_bytes += len(media['audio_base64'])
+            self.usage.video_b64_bytes += sum(map(len, media.get('video_frames', ())))
+        await ws.send(raw)
+        self.usage.sent_bytes += size
+
     async def _send(self, event: dict) -> None:
-        if self._ws is None:
-            raise MiniCPMError("MiniCPM-o 尚未连接。")
+        if event['type'] != 'session.init':
+            self._require_ready()
+        generation = self._generation
         try:
             async with asyncio.timeout(8):
-                await self._ws.send(json.dumps(event, ensure_ascii=False))
+                await self._write(self._ws, json.dumps(event, ensure_ascii=False), event.get('input'))
+        except UploadLimit:
+            raise
         except Exception:
             raise MiniCPMError("MiniCPM-o 发送失败，请检查连接。") from None
+        self._require_current(generation)
 
     async def _read(self) -> dict:
+        generation = self._generation
         try:
             async with asyncio.timeout(30):
                 event = json.loads(await self._ws.recv())
@@ -150,6 +226,7 @@ class MiniCPMClient:
             raise MiniCPMError("MiniCPM-o 响应超时。") from None
         except Exception:
             raise MiniCPMError("MiniCPM-o 连接中断或响应无效。") from None
+        self._require_current(generation)
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             raise MiniCPMError("MiniCPM-o 事件格式无效。")
         if event["type"] in ("error", "session.closed"):
@@ -159,10 +236,12 @@ class MiniCPMClient:
         return event
 
     async def push_frame(self, jpeg: bytes) -> None:
+        self._require_ready()
         if self._video:
             self._frame = jpeg
 
     async def push_audio_24k(self, pcm: bytes) -> str | None:
+        self._require_ready()
         self._pcm.extend(pcm)
         sent = None
         while len(self._pcm) >= 48000:
@@ -193,13 +272,17 @@ class MiniCPMClient:
 
     async def events(self) -> AsyncIterator[dict]:
         """Emit speech and completed tool calls. Never expose think tokens or partial calls."""
-        while self._ws is not None:
+        self._require_ready()
+        generation = self._generation
+        while self._ws is not None and generation == self._generation:
             try:
                 event = await self._read()
             except MiniCPMError:
-                if self._ws is None:
+                if self._ws is None or generation != self._generation:
                     return
                 raise
+            if generation != self._generation:
+                return
             kind = event["type"]
             if kind == "response.spoken.delta":
                 steps = event.get("steps", [])
@@ -211,6 +294,8 @@ class MiniCPMClient:
                 if isinstance(text, str) and text:
                     self._speaking = True
                     yield {"type": "text", "text": text}
+                if generation != self._generation:
+                    return
                 if event.get("audio"):
                     pcm = _audio_output(event["audio"], event.get("sample_rate", 24000))
                     self._speaking = True
@@ -241,16 +326,27 @@ class MiniCPMClient:
                     continue
                 yield {"type": "tool", "name": name, "call_id": call_id, "arguments": args}
 
-    async def close(self) -> None:
-        ws, self._ws = self._ws, None
+    def revoke(self) -> None:
+        # Invalidate even late callbacks while the foreground waits for jobs to drain.
+        self._revoked = True
+        self.discard_media()
+
+    def discard_media(self) -> None:
         self._pcm.clear()
         self._frame = None
+
+    async def close(self) -> None:
+        self._generation += 1
+        self._connecting = False
+        ws, self._ws = self._ws, None
+        self.discard_media()
         self._serial = 0
         self._speaking = False
         self._calls.clear()
         if ws is not None:
-            with suppress(Exception):
-                async with asyncio.timeout(1):
-                    await ws.send('{"type":"session.close"}')
+            if not self.usage.blocked:
+                with suppress(Exception):
+                    async with asyncio.timeout(1):
+                        await self._write(ws, '{"type":"session.close"}')
             with suppress(Exception):
                 await ws.close()

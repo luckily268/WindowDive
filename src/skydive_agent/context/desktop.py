@@ -14,6 +14,17 @@ from PIL import Image
 speech_focus = ContextVar("speech_focus", default=None)
 speech_frame = ContextVar("speech_frame", default=None)
 
+_GEOMETRY = ("pid", "monitor", "window_rect", "window_dpi")
+
+
+def view_geometry(sample):
+    return tuple(sample.get(k) for k in ('window', 'size', *_GEOMETRY))
+
+
+def same_view(before, after):
+    """Cursor motion alone does not invalidate a screen-space action."""
+    return view_geometry(before) == view_geometry(after)
+
 
 def reference_kind(text):
     text = re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"|\x60[^\x60]*\x60', " ", text)
@@ -30,12 +41,48 @@ def reference_kind(text):
 
 
 @dataclass(frozen=True)
+class ControlIdentity:
+    window: int
+    pid: int
+    runtime_id: tuple
+    bounds: tuple
+    role: str
+
+
+def control_at(x, y):
+    """One native hit-test. No UIA objects, names or values leave the worker."""
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return None
+    with auto.UIAutomationInitializerInThread():
+        return control_identity(auto.ControlFromPoint(x, y), x, y)
+
+
+def control_identity(node, x, y):
+    if not node:
+        return None
+    if node.IsPassword or not node.IsEnabled or node.IsOffscreen:
+        raise ValueError('unavailable control')
+    rect = node.BoundingRectangle
+    if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+        raise ValueError('outside control')
+    rid = node.GetRuntimeId()
+    if not rid:
+        return None
+    return ControlIdentity(node.GetTopLevelControl().NativeWindowHandle, node.ProcessId, tuple(rid),
+                           (rect.left, rect.top, rect.right, rect.bottom), node.ControlTypeName)
+
+
+@dataclass(frozen=True)
 class Point:
     ts: float
     window: str
     size: tuple
     xy: tuple
     source: str
+    geometry: tuple = (None,) * len(_GEOMETRY)
+    control: ControlIdentity | None = None
 
     def project(self, frame, space):
         return [round(value * limit / max(1, extent - 1))
@@ -48,7 +95,7 @@ def point(data, ts, source):
     xy, size = tuple(data["cursor"]), tuple(data["size"])
     if len(xy) != 2 or len(size) != 2 or not all(0 <= x < bound for x, bound in zip(xy, size)):
         return None
-    return Point(ts, data["window"], size, xy, source)
+    return Point(ts, data["window"], size, xy, source, tuple(data.get(k) for k in _GEOMETRY), data.get('control'))
 
 
 def _appearance(frame, target):
@@ -70,13 +117,14 @@ class Desktop:
         self.last_target = None
         self.signature = None
         self.target = None
+        self.direct_point = False
         self.space = "pixel"
 
     def observe(self, frame, data):
         if frame and isinstance(data, dict):
             # Multiple Windows captures can share a wall-clock tick, even
             # across a foreground window change.
-            self.samples.append(((frame.ts, frame.seq), {k: data[k] for k in ("window", "size", "cursor") if k in data}))
+            self.samples.append(((frame.ts, frame.seq), {k: data[k] for k in ("window", "size", "cursor", *_GEOMETRY) if k in data}))
 
     def sample(self, frame):
         if frame is None or not 0 <= time.time() - frame.ts <= 5:
@@ -86,6 +134,7 @@ class Desktop:
 
     def resolve(self, text, frame, space, *, voice=False, amendment=False):
         self.target = None
+        self.direct_point = False
         self.space = space
         kind = reference_kind(text)
         if not amendment and re.fullmatch(r"你来操作吧?[。！! ]*", text):
@@ -115,11 +164,25 @@ class Desktop:
         else:
             self.signature = signature
         self.target = self.last_target = candidate
+        self.direct_point = bool(re.fullmatch(
+            r'(?:请|帮我|请帮我)?(?:左键|右键|双击|点击?|选中|打开)(?:一下)?(?:这|那)(?:个|里|项|儿)(?:吧|。|！|!| )*', text.strip()))
         return ""
+
+    def pointed_action(self, cmd, frame):
+        target = self.target
+        if not target or not frame or cmd.verb not in ('click', 'right_click', 'double_click', 'mouse_down'):
+            return None
+        # A direct pointing command may not escape the binding by predicting a distant click.
+        if (self.direct_point and target.control) or all(abs(cmd.args[k] - v) * n <= 48 * limit for k, v, n, limit in
+                                    zip(('x', 'y'), target.project(frame, self.space), target.size,
+                                        frame.coordinate_limits(self.space))):
+            return target
+        return None
 
     @staticmethod
     def compatible(target, data):
         return bool(data and 0 <= time.time() - target.ts <= 30
+                    and tuple(data.get(k) for k in _GEOMETRY) == target.geometry
                     and data.get("window") == target.window and tuple(data.get("size", ())) == target.size)
 
     def remember_mark(self, cmd, frame):

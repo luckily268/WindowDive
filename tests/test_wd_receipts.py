@@ -483,6 +483,52 @@ def test_auto_context_read_never_opens_desktop_action_loop(tmp_path, monkeypatch
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("case", ["unchanged", "missing", "unrelated", "invalid", "confirmed", "late"])
+def test_approved_input_is_not_proof_of_effect(tmp_path, monkeypatch, case):
+    from skydive_agent.llm.client import LLMCallResult
+
+    async def run():
+        base = base_runtime(tmp_path)
+        s = await connect(base)
+        rt = s.runtime
+        s.client_capabilities.add("desktop_consent_v1")
+        rt.cfg.agent.post_action_settle_ms = 0
+        actions = iter(["hotkey ctrl+s", "hotkey ctrl+s", 'done "ok"'])
+        async def stream(messages):
+            yield next(actions) + "\n"
+        async def confirm(*args, checks):
+            checks.append(lambda: True)
+            return True
+        async def capture(seq):
+            await asyncio.sleep(.01)
+            if seq > 1 and case == "missing":
+                return None
+            changed = seq > (2 if case == "late" else 1) and case != "unchanged"
+            return ScreenFrame(b"changed" if changed else b"original", 20, 20, seq)
+        rt._fresh_frame_provider = capture
+        rt.llm.stream_fast_action = stream
+        rt._confirm_dispatch = AsyncMock(side_effect=confirm)
+        confirmed = case in ("confirmed", "late")
+        reply = dict(confirmed=confirmed, task_completed=confirmed, observation="保存状态已更新" if confirmed else "")
+        rt.llm.verify_outcome = AsyncMock(return_value=LLMCallResult("{" if case == "invalid" else json.dumps(reply)))
+        try:
+            await send(s, "input.text.append", text="按下 Ctrl + S")
+            result = await asyncio.wait_for(rt._active_task, 3)
+            assert [cmd.raw for cmd in rt.executor.executed] == ["hotkey ctrl+s"]
+            rt._confirm_dispatch.assert_awaited_once()
+            assert result["status"] == ("completed" if confirmed else "paused"), result
+            assert rt.llm.verify_outcome.await_count == int(case not in ("unchanged", "missing"))
+            if not confirmed:
+                assert s.saved_tasks[0]["inflight"]
+                assert "结果未知" in events(s, "task.outcome")[-1]["reason"]
+                await s.resume_job(s.saved_tasks[0]["id"])
+                assert rt.is_idle
+        finally:
+            await rt.aclose()
+            await base.aclose()
+    asyncio.run(run())
+
+
 def test_confirmed_but_unacknowledged_write_requires_review(tmp_path, monkeypatch):
     from skydive_agent.actions.local_windows import bind_dispatch
     from skydive_agent.types import ActionResult

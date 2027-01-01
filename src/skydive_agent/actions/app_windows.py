@@ -146,16 +146,35 @@ class _Desktop:
                        for vk in (1, 2, 4, 9, 16, 17, 18, 91, 92))
 
 
-async def reuse(mapped, show_task_view):
-    """Return False only for a normal launch. Stop on any uncertain switch."""
+def _hosts(mapped):
     key = mapped.casefold().removesuffix(".exe")
-    hosts = _HOSTS.get(key, (key,) if key in _APPS else ())
+    return _HOSTS.get(key, (key,) if key in _APPS else ())
+
+
+async def preview(mapped):
+    hosts = _hosts(mapped)
+    if hosts and os.name == 'nt':
+        def lookup():
+            check_dispatch()
+            return _Desktop().find(hosts)
+
+        return await asyncio.to_thread(lookup)
+
+
+async def reuse(mapped, show_task_view, hint=None):
+    """Return False only for a normal launch. Stop on any uncertain switch."""
+    hosts = _hosts(mapped)
     if not hosts or os.name != "nt":
         return False
     desktop = _Desktop()
     u = desktop.user
     original = u.GetForegroundWindow()
-    target = await asyncio.to_thread(desktop.find, hosts)
+    # Only a still-foreground match can safely bypass a new z-order search.
+    if (hint and hint.hwnd == original and hint.image in hosts and not hint.cloaked
+            and desktop.identify(original) == hint):
+        target = hint
+    else:
+        target = await asyncio.to_thread(desktop.find, hosts)
     check_dispatch()
     if not target:
         return False

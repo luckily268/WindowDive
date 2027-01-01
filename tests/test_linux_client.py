@@ -310,7 +310,14 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                         saw_voice_transcript = True
                     elif ev["type"] == "say" and "OpenAI Realtime 已连接" in ev["data"]["text"]:
                         saw_voice_reply = True
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_voice_reply:
+                    elif ev["type"] == "computer.commands":
+                        # The greeting also dispatches a terminal command. A missing
+                        # acknowledgement must never be treated as success.
+                        assert [c["line"] for c in ev["data"]["cmds"]] == ['done "greeted"']
+                        ws.send_json({"type": "computer.command.results", "data": {
+                            "results": [{"cmd_id": c["cmd_id"], "ok": True} for c in ev["data"]["cmds"]]}})
+                    elif ev["type"] == "task.outcome":
+                        assert ev["data"]["outcome"] == "completed" and saw_voice_reply
                         break
                 assert saw_voice_transcript and saw_voice_reply
 
@@ -337,9 +344,11 @@ def test_openai_realtime_websocket_bridge_voice_and_multistep_gui(tmp_path):
                         saw_fresh_pull = True
                         ws.send_bytes(MEDIA_HEADER.pack(1, 0.4, 2) + _make_jpeg(800, 500, (80, 120, 160)))
                         ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": 2}})
-                    elif ev["type"] == "say" and "已完成点击确认" in ev["data"]["text"]:
-                        saw_final_say = True
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and saw_final_say:
+                    elif ev["type"] == "say":
+                        assert "已完成点击确认" not in ev["data"]["text"]
+                        saw_final_say = "尚未核实" in ev["data"]["text"]
+                    elif ev["type"] == "task.outcome":
+                        assert ev["data"]["outcome"] == "executed" and saw_final_say
                         break
 
                 assert executed_lines == ["click 400 250", 'done "clicked"']
@@ -464,9 +473,11 @@ def test_gemini_live_websocket_bridge_bidi_audio_video_and_gui(tmp_path):
                     elif ev["type"] == "media.frame.request":
                         ws.send_bytes(MEDIA_HEADER.pack(1, 0.3, 2) + _make_jpeg(800, 500, (90, 60, 40)))
                         ws.send_json({"type": "media.frame.result", "data": {"request_id": ev["data"]["request_id"], "ok": True, "seq": 2}})
-                    elif ev["type"] == "say" and "Gemini Live 多步执行成功" in ev["data"]["text"]:
-                        gem_said = True
-                    elif ev["type"] == "task.outcome" and ev["data"]["outcome"] == "completed" and gem_said:
+                    elif ev["type"] == "say":
+                        assert "多步执行成功" not in ev["data"]["text"]
+                        gem_said = "尚未核实" in ev["data"]["text"]
+                    elif ev["type"] == "task.outcome":
+                        assert ev["data"]["outcome"] == "executed" and gem_said
                         break
 
                 # 250/1000 of 800 -> 200, 500/1000 of 500 -> 250 (`X` horizontal first, `Y` vertical second!)

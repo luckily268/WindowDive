@@ -2,19 +2,48 @@
 from collections import deque
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import time
 from uuid import uuid4
 
-from ..context.layers import _PRIVATE
+from ..context.layers import _PRIVATE, private_request
 from .delivery import capture_name, capture_session
 
 WEEK = 7 * 86400
 # The service can have several connected desktop clients. Never offer a live job.
 _live = set()
 # Resume can yield to another client before the runtime claims its checkpoint.
-_resuming = set()
+_resuming = {}
+
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    _kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel.CreateMutexW.restype = _kernel.OpenMutexW.restype = wintypes.HANDLE
+    _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def _owner_name(ident):
+    return 'Global\\WindowDive.Checkpoint.' + ident
+
+
+def _busy(ident):
+    if ident in _live:
+        return True
+    if os.name != 'nt':
+        return False
+    if not isinstance(ident, str) or not re.fullmatch('[a-f0-9]{32}', ident):
+        return True
+    handle = _kernel.OpenMutexW(0x00100000, False, _owner_name(ident))  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 2  # Only ERROR_FILE_NOT_FOUND proves absence.
+    _kernel.CloseHandle(handle)
+    return True
 
 
 def clean(value):
@@ -38,6 +67,18 @@ def clean_captures(records):
     return cleaned
 
 
+def unresolved_effect(job):
+    if job.get('external_pending') or job.get('uncertain_effect'):
+        return True
+    inflight = job.get('inflight') or ''
+    if not inflight:
+        return False
+    # Older GUI checkpoints only had a verb; a review is not replay permission.
+    return bool(job.get('pending_key') or ('external_pending' not in job and (
+        inflight.startswith('直接调用技能 · ') or inflight.rsplit(' · ', 1)[-1] in {
+            'hotkey', 'press', 'type', 'click', 'double_click', 'right_click', 'mouse_down', 'mouse_up', 'drag'})))
+
+
 def resume_number(text):
     text = text.replace("继续执行", "继续").replace("恢复执行", "恢复")
     match = re.fullmatch(r"(?:请)?(?:继续|恢复)(?:刚才|上次|之前|昨天)?的?(?:未完成的?)?(?:任务)?(?:第?([一二三四五六七八九\d]+)(?:个任务|号)?)?", text.strip(" 。！"))
@@ -54,17 +95,49 @@ class TaskShelf:
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, stamp REAL, payload TEXT)")
         self.queue = deque()
         self.current = None
+        self._owners = {}
         self.prune()
+
+    def _reserve(self, ident):
+        # Keep a non-inheritable handle for the job lifetime, not a thread lock.
+        # Windows closes it on process exit even when no cleanup code runs.
+        if ident in _live:
+            return False
+        handle = None
+        if os.name == 'nt':
+            ctypes.set_last_error(0)
+            handle = _kernel.CreateMutexW(None, False, _owner_name(ident))
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                _kernel.CloseHandle(handle)
+                return False
+        self._owners[ident] = handle
+        _live.add(ident)
+        return True
+
+    def release(self, ident):
+        if ident in self._owners:
+            handle = self._owners.pop(ident)
+            if handle:
+                _kernel.CloseHandle(handle)
+            _live.discard(ident)
 
     def prune(self):
         cutoff = time.time() - WEEK
         with self.db:
             expired = self.db.execute("SELECT id FROM jobs WHERE stamp <= ?", (cutoff,)).fetchall()
             self.db.executemany("DELETE FROM jobs WHERE id=? AND stamp <= ?",
-                                ((ident, cutoff) for ident, in expired if ident not in _live and ident not in _resuming))
+                                ((ident, cutoff) for ident, in expired if not _busy(ident) and ident not in _resuming))
 
-    def put(self, job):
+    def put(self, job, *, expected=None):
         with self.db:
+            if any(private_request(text) for text in (job['goal'], *job['updates'])):
+                # Do not let a private task leak through facts, check keys or tool outputs.
+                job = {key: job[key] for key in ('id', 'created', 'mode') if key in job} | dict(
+                    external_pending=unresolved_effect(job),
+                    goal='[敏感内容已省略]', reason='私密任务，不可恢复', steps=[], updates=[], facts=[], results=[],
+                    actions=[], completed=0, calls=0, inflight='请核对未决操作' if job.get('inflight') else '')
             payload = {k: v if k in ("id", "handled", "pending_key") else clean(v)
                        for k, v in job.items() if k != "evidence"}
             if "evidence" in job:
@@ -82,25 +155,36 @@ class TaskShelf:
                 name = receipt.get("file")
                 if isinstance(name, str) and re.fullmatch(CAPTURE_FILE, name):
                     payload["desktop_receipt"]["file"] = name
-            self.db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?)",
-                            (job["id"], time.time(), json.dumps(payload, ensure_ascii=False)))
+            values = (job['id'], time.time(), json.dumps(payload, ensure_ascii=False))
+            if expected is not None:
+                # Never recreate a discarded checkpoint or replace a newer revision.
+                return self.db.execute('INSERT OR REPLACE INTO jobs SELECT ?,?,? FROM jobs '
+                                       'WHERE id=? AND rowid=? AND stamp=?',
+                                       (*values, job['id'], *expected)).rowcount == 1
+            self.db.execute('INSERT OR REPLACE INTO jobs VALUES(?,?,?)', values)
+            return True
 
     def make(self, goal, mode, queued=False):
         job = dict(id=uuid4().hex, goal=goal, mode=mode, created=time.time(), reason="等待执行" if queued else "运行中断",
                    actions=[], inflight="", steps=[], updates=[], facts=[], results=[], completed=0, calls=0)
-        self.put(job)
+        if not self._reserve(job['id']):
+            raise RuntimeError('checkpoint already in use')
+        try:
+            self.put(job)
+        except BaseException:
+            self.release(job['id'])
+            raise
         if queued:
             self.queue.append(job)
         else:
             self.current = job
-        _live.add(job["id"])
         return job
 
     def available(self, *, versions=None):
         self.prune()
         jobs = []
         for ident, row_id, stamp, raw in self.db.execute("SELECT id,rowid,stamp,payload FROM jobs ORDER BY stamp DESC"):
-            if ident not in _live:
+            if not _busy(ident):
                 try:
                     jobs.append(json.loads(raw))
                 except ValueError:
@@ -113,26 +197,46 @@ class TaskShelf:
 
     def clear_saved(self, versions):
         """Delete only displayed checkpoints that haven't changed or been claimed."""
-        # All live shelves share one event loop. Keep this check, the conditional
-        # writes and the commit together without yielding to another session.
+        # A competing claim replaces the row. Check both ownership and version.
         with self.db:
             removed = self.db.executemany(
                 "DELETE FROM jobs WHERE id=? AND rowid=? AND stamp=?",
                 ((ident, *version) for ident, version in versions.items()
-                 if ident not in _live and ident not in _resuming))
+                 if not _busy(ident) and ident not in _resuming))
         return removed.rowcount
 
     def remove(self, ident):
+        if ident not in self._owners and _busy(ident):
+            return
         with self.db:
             self.db.execute("DELETE FROM jobs WHERE id=?", (ident,))
         self.queue = deque(j for j in self.queue if j["id"] != ident)
-        _live.discard(ident)
+        self.release(ident)
 
-    def claim(self, job):
+    def resume_current(self, job):
+        ticket = _resuming.get(job['id'])
+        return bool(ticket and ticket[0] is self and ticket[2]())
+
+    def claim(self, job, *, resume=False):
+        expected = None
+        if resume:
+            if not self.resume_current(job) or job['id'] in _live or self.current:
+                return False
+            expected = _resuming[job['id']][1]
+        reserved = job['id'] not in self._owners
+        if reserved and not self._reserve(job['id']):
+            return False
+        saved = False
+        try:
+            saved = self.put(dict(job, reason='运行中断'), expected=expected)
+            if not saved:
+                return False
+        finally:
+            if not saved and reserved:
+                self.release(job['id'])
+        job['reason'] = '运行中断'
         self.current = job
-        _live.add(job["id"])
-        job["reason"] = "运行中断"
-        self.put(job)
+        return True
 
     def snapshot(self, plan, policy):
         job = self.current
@@ -150,15 +254,16 @@ class TaskShelf:
                        control_scan_done=plan.control_scan_done, controls_unavailable=plan.controls_unavailable,
                        verification_issue=plan.failed_check(), results=plan.results[-6:], checks=plan.checks, evidence=plan.evidence,
                        updates=plan.updates, calls=plan.calls,
-                       status=plan.status, handled=list(plan.handled)[-256:])
+                       status=plan.status, handled=list(plan.handled), uncertain_effect=plan.uncertain_effect)
         if policy:
             job.update(mode=policy.key, executed=policy.steps)
         self.put(job)
 
-    def before(self, description, key=""):
+    def before(self, description, key="", *, external=False):
         if self.current:
             self.current["pending_key"] = key
             self.current["inflight"] = description
+            self.current["external_pending"] = external
             self.put(self.current)
 
     def after(self, description):
@@ -167,6 +272,7 @@ class TaskShelf:
             job["actions"] = (job["actions"] + [description])[-32:]
             job["inflight"] = ""
             job.pop("pending_key", None)
+            job.pop("external_pending", None)
             self.put(job)
 
     def finish(self, discard, reason):
@@ -177,17 +283,17 @@ class TaskShelf:
             else:
                 job["reason"] = reason or "任务中断"
                 self.put(job)
-                _live.discard(job["id"])
+                self.release(job['id'])
             self.current = None
 
     def detach_queue(self):
         while self.queue:
-            _live.discard(self.queue.popleft()["id"])
+            self.release(self.queue.popleft()['id'])
 
     def close(self):
-        if self.current:
-            _live.discard(self.current["id"])
         self.detach_queue()
+        for ident in list(self._owners):
+            self.release(ident)
         self.db.close()
 
 
@@ -280,8 +386,10 @@ class TaskControl:
                     await self.emit("say", task_id=tid, text="没能确认这句要求，任务已暂停。请再说一次，或说「继续」。")
                 return True
             contract = decision
+        revising = worker is not None and not worker.done() and rt._state == 'running'
         if not await rt.revise_voice_task(text, contract=contract):
-            return False
+            # A stop that won during cancellation must not turn the amendment into a new task.
+            return revising
         # submit_text opens the dispatch gate. A later utterance still owns its
         # pause, even if its recognition finishes before this coroutine returns.
         if rt.vad.in_speech or utterance_gen != self._utterance_gen:
@@ -359,7 +467,7 @@ class TaskControl:
                 await self.publish_tasks("当前没有可接管的桌面任务")
             return True
         if command.lower() in ("交还ai", "交还 ai", "交还给你", "你接着操作"):
-            jobs = [job for job in self.saved_tasks if job["reason"] == "已交给你操作"]
+            jobs = [job for job in self.saved_tasks if job.get('takeover') or job['reason'] == '已交给你操作']
             if len(jobs) == 1:
                 await self.resume_job(jobs[0]["id"])
             else:
@@ -408,9 +516,17 @@ class TaskControl:
         if not self.runtime.is_idle or self._active_task_id:
             await self.publish_tasks("请等当前任务结束再恢复")
             return
-        job = next((j for j in shelf.available() if j["id"] == ident), None)
+        versions = {}
+        job = next((j for j in shelf.available(versions=versions) if j["id"] == ident), None)
         if not job or ident in _resuming:
             await self.publish_tasks("该任务已过期或正在运行")
+            return
+        version = versions[ident]
+        if ident in self.saved_versions and self.saved_versions[ident] != version:
+            await self.publish_tasks('任务已变化，请核对最新要求后重新选择。')
+            return
+        if unresolved_effect(job):
+            await self.publish_tasks('上次操作结果未知，已保留任务且不会重发。请核对目标应用后单独提出剩余要求。')
             return
         if job["inflight"] and not checked:
             index = next((i for i, row in enumerate(self.saved_tasks, 1) if row["id"] == ident), 1)
@@ -424,11 +540,33 @@ class TaskControl:
                 job.setdefault("handled", []).append(job.pop("pending_key"))
             job["actions"].append("用户已核对，禁止重复上次操作：" + job["inflight"])
             job["inflight"] = ""
-        _resuming.add(ident)
+        epoch = self._speech_cancel_gen, self.control_epoch
+        turn = None
+
+        def current():
+            return (not self.ending and self._skills_allowed() and self.runtime.shelf is shelf
+                    and epoch == (self._speech_cancel_gen, self.control_epoch)
+                    and (turn is None or (not turn.changed() and 0 <= time.time() - frame.ts < 1)))
+
+        _resuming[ident] = (shelf, version, current)
         try:
+            if job['reason'] == '已交给你操作' or job.get('takeover'):
+                job['takeover'] = True
+                # An explicit hand-back is not permission to reuse the pre-handoff frame.
+                from ..actions.local_windows import InputTurn
+                turn = InputTurn.from_executor(self.runtime.executor)
+                started = time.time()
+                if not self._skills_allowed():
+                    return
+                frame, fresh = await self.runtime._capture_post_action_frame('handoff', fresh_after=started)
+                if (not fresh or frame is None or frame.ts <= started or not current()
+                        or not self.runtime.is_idle or self._active_task_id
+                        or not any(j['id'] == ident for j in shelf.available())):
+                    await self.publish_tasks('未确认交还后的新画面或控制权，任务保持暂停。')
+                    return
             await self._start_task(job["goal"], source="text", restored=job)
         finally:
-            _resuming.discard(ident)
+            _resuming.pop(ident, None)
 
     async def terminal(self, status, reason):
         shelf = self.runtime.shelf
@@ -440,6 +578,11 @@ class TaskControl:
         reason = {"shutdown": "程序退出或连接中断", "checkpoint": "已手动保存",
                   "live_stop": "语音会话结束", "drive_consent_revoked": "桌面控制已关闭",
                   "superseded_by_new_input": "收到新任务"}.get(reason, reason)
+        if shelf.current and reason == '已交给你操作':
+            shelf.current['takeover'] = True
+        if shelf.current and unresolved_effect(shelf.current) and status != 'completed':
+            done = cancelled = False
+            reason = '外部操作结果未核实，请核对目标，禁止自动重发。'
         shelf.finish(done or cancelled, reason)
         if not done:
             shelf.detach_queue()
@@ -467,4 +610,4 @@ class TaskControl:
             await self._start_task(job["goal"], source="text", queued=job)
         finally:
             if shelf.current is not job and job not in shelf.queue:
-                _live.discard(job["id"])
+                shelf.release(job['id'])

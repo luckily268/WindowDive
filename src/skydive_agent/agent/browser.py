@@ -34,15 +34,19 @@ def single_url(text):
     return url
 
 
+_OPERATIONS = {"打开": "playwright.navigate", "搜索": "playwright.search", "快照": "playwright.snapshot",
+               "查找": "playwright.find", "点击": "playwright.click",
+               "向下滚动": "playwright.scroll_down", "向上滚动": "playwright.scroll_up",
+               "截图": "playwright.capture_viewport", "整页截图": "playwright.capture_page"}
+PUBLIC_OPERATIONS = frozenset((*_OPERATIONS.values(), 'playwright.capture_element'))
+
+
 def operation_name(query):
     """Describe a successful browser step without retaining its URL, keyword or reference."""
     verb, _, value = query.strip().removeprefix("再次").partition(" ")
     if verb == "截图" and value.strip():
         return "playwright.capture_element"
-    return {"打开": "playwright.navigate", "搜索": "playwright.search", "快照": "playwright.snapshot",
-            "查找": "playwright.find", "点击": "playwright.click",
-            "向下滚动": "playwright.scroll_down", "向上滚动": "playwright.scroll_up",
-            "截图": "playwright.capture_viewport", "整页截图": "playwright.capture_page"}.get(verb, "playwright")
+    return _OPERATIONS.get(verb, 'playwright')
 
 
 def progress_key(text, url_digest, image_digest=""):

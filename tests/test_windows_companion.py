@@ -177,6 +177,10 @@ def test_pet_overlay_uses_active_monitor_and_keeps_newest_words():
             assert ty+39 <= vy or vy+50 <= ty
             if l == -256:
                 assert vx+244 < l+128
+    rect = (-1000, 410, -744, 678)
+    (vx, vy), _ = place(rect, area, (244, 50), (218, 39), 6)
+    (other, height), _ = place(rect, area, (244, 50), (218, 39), 6, target=(vx+100, vy+20))
+    assert other+244 < -872 < vx and height == vy
     rows = caption("这是较长的语音补充" * 12 + "最后一句",font(13),182)
     assert len(rows)==2 and rows[-1].endswith("最后一句")
 
@@ -503,6 +507,87 @@ def test_preview_ball_stop_resubmit_and_settings(monkeypatch, tk_host):
         root.destroy()
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows layered windows')
+@pytest.mark.parametrize('case', ['existing', 'created_during_action', 'worker', 'failed', 'wave', 'task', 'subtitle'])
+def test_native_pet_overlays_follow_and_avoid_target(tk_host, case, record_property):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    import tkinter as tk
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def bounds(panel):
+        rect = wt.RECT()
+        assert ct.windll.user32.GetWindowRect(panel.surface.hwnd, ct.byref(rect))
+        return rect.left, rect.top, rect.right, rect.bottom
+
+    root = tk.Toplevel(tk_host)
+    try:
+        view = Preview(root).view
+        native = view.native = SimpleNamespace(ready=True, closed=False, rect=(120, 230, 360, 470),
+            close=lambda: None, passthrough=Mock(return_value=True), poll=lambda: [], pose=Mock())
+        view.chat.sound = False
+        view.receive('task.updated', {'title':'Preview', 'state':'active', 'task_id':'1'})
+        if case == 'created_during_action':
+            assert view.agent_mouse_passthrough(True)
+        view.set_live(True)
+        view.receive('pet.transcript', ('补充说明', False))
+        view.bubbles.update('say', '核对目标', time.monotonic() - 1)
+        view.hud.progress = 1
+        view.hud.last -= .05
+        def tick():
+            view._native_tick()
+            root.after_cancel(view.pet_timer)
+            root.update_idletasks()
+        tick()
+        panels = {'wave':view.hud.voice, 'task':view.hud.task, 'subtitle':view.bubbles}
+        if case == 'failed':
+            view.hud.voice.passthrough = Mock(return_value=False)
+            assert view.agent_mouse_passthrough(True) is False
+            return
+        if case in ('existing', 'created_during_action', 'worker'):
+            def transparent():
+                return bool(ct.windll.user32.GetWindowLongW(view.hud.voice.surface.hwnd, -20) & 0x20)
+            def switch(enabled):
+                if case != 'worker':
+                    return view.agent_mouse_passthrough(enabled)
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    start = time.perf_counter()
+                    pending = pool.submit(view.agent_mouse_passthrough, enabled)
+                    while not pending.done():
+                        root.update()
+                    record_property(f'worker_{enabled}_ms', round(1000*(time.perf_counter()-start), 2))
+                    return pending.result()
+            if case != 'created_during_action':
+                assert not transparent()
+                assert switch(True)
+            assert transparent()
+            assert switch(False)
+            assert not transparent()
+            return
+        panel = panels[case]
+        before = bounds(panel)
+        native.rect = (200, 260, 440, 500)
+        tick()
+        moved = bounds(panel)
+        assert moved != before
+        x, y = (moved[0]+moved[2])//2, (moved[1]+moved[3])//2
+        view.pet.start(dict(id=8, verb='click', point=(x, y)))
+        started = time.perf_counter()
+        tick()
+        record_property('target_tick_ms', round((time.perf_counter()-started)*1000, 2))
+        for name, overlay in panels.items():
+            l,t,r,b = bounds(overlay)
+            record_property(name, [l,t,r,b])
+            assert not (l <= x < r and t <= y < b), (name, x, y)
+            if name == 'wave' and r-l <= 272:
+                assert not l <= 320 < r
+    finally:
+        root.destroy()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop preview")
 def test_pet_notice_pause_resume_and_stop(tk_host):
     import tkinter as tk
@@ -642,6 +727,90 @@ def test_appearance_selection_persists_and_falls_back(tk_host, monkeypatch):
         root.destroy()
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows desktop')
+def test_real_pet_move_with_voice_and_task(tk_host, record_property):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    import time
+    import tkinter as tk
+    from windows.companion import Companion
+    from windows.native_pet import RENDERER
+    from windows.pet_bubbles import monitor_area
+
+    if not RENDERER.exists():
+        pytest.skip('requires compiled renderer')
+    user = ct.WinDLL('user32')
+    user.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT]
+    root = tk.Toplevel(tk_host)
+
+    def wait_for(condition, timeout=3):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            root.update()
+            if condition():
+                return
+            time.sleep(.01)
+        pytest.fail('Native window geometry did not settle')
+
+    def rect(hwnd):
+        r = wt.RECT()
+        assert user.GetWindowRect(hwnd, ct.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    try:
+        view = Companion(root, send=lambda _: True, stop=lambda: None, close=root.destroy)
+        view.chat.sound = False
+        view.switch_appearance('dafeiyu')
+        child = view.native
+        assert child
+        wait_for(lambda: child.ready, 15)
+        handles = []
+
+        @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def find(hwnd, _):
+            owner = wt.DWORD()
+            handle = wt.HWND(hwnd)
+            user.GetWindowThreadProcessId(handle, ct.byref(owner))
+            if owner.value == child.process.pid and user.IsWindowVisible(handle) and rect(handle) == child.rect:
+                handles.append(handle)
+            return True
+
+        user.EnumWindows(find, 0)
+        handle, = handles
+        left, top, right, bottom = monitor_area(child.rect)
+        width, height = child.rect[2]-child.rect[0], child.rect[3]-child.rect[1]
+        x, y = (left+right-width)//2, (top+bottom-height)//2
+        view.receive('task.updated', {'state':'active', 'task_id':'9', 'title':'测试'})
+        view.set_live(True)
+        view.receive('pet.transcript', ('输入草稿', False))
+        view.receive('say.preview', '核对目标')
+        wait_for(lambda: view.hud.progress == 1 and view.hud.task and view.bubbles.surface)
+        panels = [view.hud.voice, view.hud.task, view.bubbles]
+        def positions():
+            return [rect(p.surface.hwnd) for p in panels if user.IsWindowVisible(p.surface.hwnd)]
+
+        for step in range(2):
+            owner = wt.DWORD()
+            user.GetWindowThreadProcessId(handle, ct.byref(owner))
+            assert child.process.poll() is None and owner.value == child.process.pid
+            started = time.perf_counter()
+            # Do not activate, resize or change z-order. Only move our child window.
+            assert user.SetWindowPos(handle, None, x, y, 0, 0, 0x15)
+            wait_for(lambda: child.rect == rect(handle) and child.rect[:2] == (x, y))
+            if not step:
+                before = positions()
+                assert len(before) == 3
+                record_property('before', before)
+                x, y = x+64, y+32
+            else:
+                expected = [(l+64, t+32, r+64, b+32) for l,t,r,b in before]
+                wait_for(lambda: positions() == expected)
+                record_property('after', positions())
+                record_property('follow_ms', round((time.perf_counter()-started)*1000, 2))
+    finally:
+        root.destroy()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop")
 def test_real_pet_switch_and_reply(tk_host):
     import tkinter as tk
@@ -711,6 +880,12 @@ def test_task_shelf_controls(tk_host):
         assert not sent and "已核对" in view.body.get("1.0", "end")
         view.manage_task("test")
         assert sent.pop() == ("task.resume", {"id":"test","checked":True})
+        for token in ('before', 'after'):
+            view.receive('task.shelf', dict(queue=[], saved=view.saved_tasks, clear_token=token))
+            view.manage_task('test')
+            assert not sent and view.confirm_resume == 'test'
+        view.manage_task('test')
+        assert sent.pop() == ('task.resume', dict(id='test', checked=True, revision='after'))
         view.receive("task.updated", dict(task_id="1", state="active", title="整理报表"))
         view.layout("对话")
         view.entry.insert("end", "另一个任务")

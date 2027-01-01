@@ -42,6 +42,87 @@ def save(client, data):
             return value
 
 
+@pytest.mark.parametrize('available', [True, False])
+def test_panel_shortcut_never_activates_microphone(client, available):
+    user = Mock()
+    user.RegisterHotKey.return_value = available
+    client.stop_flag = Mock()
+    client.stop_flag.wait.side_effect = [False, True]
+
+    def peek(msg, *_):
+        msg._obj.wParam = 1
+        return True
+
+    user.PeekMessageW.side_effect = peek
+    client._panel_shortcut(user)
+    user.RegisterHotKey.assert_called_once_with(None, 1, 0x4006, 0x77)
+    assert client.ui_queue.get_nowait() == (('tray', '对话') if available else ('shortcut_failed', None))
+    assert not client._mic_enabled and not client._post_net.called
+    assert user.UnregisterHotKey.called == available
+
+
+@pytest.mark.parametrize('change', ['unsupported', 'remote', 'minicpm', 'mute', 'timeout', 'wave'])
+def test_one_shot_never_falls_back_or_submits_on_mute(client, change):
+    client._one_shot_supported = change != 'unsupported'
+    client.panel = Mock(ready=True)
+    client.out_queue = Mock()
+    client._live_state_event = client.net_loop = None
+    if change == 'remote':
+        client.ws_url = 'ws://remote.invalid/v1/session'
+    if change == 'minicpm':
+        client._duplex_consent = {'minicpm':True}
+    if change == 'wave':
+        assert client._toggle_one_shot()
+        client._toggle_mic()
+        assert [call.args[1]['type'] for call in client._post_net.call_args_list] == ['input.audio.start', 'input.audio.cancel']
+    elif change in ('mute', 'timeout'):
+        assert client._toggle_one_shot()
+        if change == 'mute':
+            client._mute_mic()
+        else:
+            client._check_mic_idle(client._mic_deadline + 1)
+        assert [call.args[1]['type'] for call in client._post_net.call_args_list] == [
+            'input.audio.start', 'input.audio.cancel', 'live.stop']
+    else:
+        assert not client._toggle_one_shot()
+        client._post_net.assert_not_called()
+    assert not client._mic_enabled
+
+
+@pytest.mark.parametrize('state', ['same', 'reconnected', 'offline'])
+def test_saved_voice_settings_cannot_rearm_another_connection(client, state):
+    client._connection_generation = 1
+    client.panel = Mock(voice_setup=None)
+    client._ink_items = client._cursor_item_ids = client._caption_ids = []
+    client.stop_flag = Mock()
+    client._check_mic_idle = Mock()
+    client._refresh_overlay_platform_mask = Mock()
+    client.wake_word = False
+    if state == 'offline':
+        client._reconnect_request = object()
+    client._save_panel_settings(settings(wake_word=True, minicpm_screen=True))
+    pending = []
+    while True:
+        event = client.ui_queue.get(timeout=3)
+        if event[0] == 'saved':
+            break
+        pending.append(event)
+    for item in pending:
+        client.ui_queue.put(item)
+    if state == 'reconnected':
+        client._connection_generation += 1
+    client._ui_tick()
+    assert win._load_saved_win_settings()['wake_word']
+    if state == 'same':
+        assert client._duplex_consent['minicpm_screen'] and client._want_standby
+        client._post_net.assert_called_once()
+    else:
+        assert not client._duplex_consent and not client._want_standby
+        client._post_net.assert_not_called()
+        if state == 'offline':
+            client._push_settings_to_backend.assert_not_called()
+
+
 def test_standalone_and_dual_settings(client, monkeypatch):
     assert save(client, settings()) == "已保存并应用"
     payload, target = client._push_settings_to_backend.call_args.args
@@ -54,8 +135,9 @@ def test_standalone_and_dual_settings(client, monkeypatch):
     assert "modelbest-example" not in json.dumps(saved)
     assert "minicpm_api_key" not in liquid_panel.FIELDS
     assert save(client, settings(minicpm_api_key="", token="deepseek-example",
-                                 minicpm_background=True, minicpm_screen=True)) == "已保存并应用"
+                                 minicpm_background=True, minicpm_screen=True, minicpm_upload_mib=37)) == "已保存并应用"
     payload, _ = client._push_settings_to_backend.call_args.args
+    assert payload['minicpm']['upload_mib'] == win._load_saved_win_settings()['minicpm_upload_mib'] == 37
     assert payload["minicpm"]["api_key"] == "modelbest-example"
     assert payload["token"] == "deepseek-example" and payload["minicpm"]["screen"]
 

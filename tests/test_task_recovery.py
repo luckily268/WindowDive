@@ -1,5 +1,8 @@
 import asyncio
+import csv
 import json
+import random
+import sys
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
@@ -52,6 +55,139 @@ def test_expiry_and_privacy(tmp_path):
     s.db.execute("UPDATE jobs SET stamp=?", (time.time()-WEEK-1,))
     assert not s.available()
     s.close()
+
+
+def _checkpoint_owner(path, receiver, received, ready, release):
+    import os
+    shelf = TaskShelf(path)
+    saved, = shelf.available()
+    assert shelf.claim(saved) is not False
+    shelf.before('提交 · hotkey', external=True)
+    if received:
+        with receiver.open('ab') as output:
+            output.write(b'1')
+    shelf.make('排队草稿', 'auto', queued=True)
+    ready.set()
+    if release.wait(15):
+        # Simulate loss of the process before a receipt, without running shelf.close().
+        os._exit(23)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows process ownership')
+@pytest.mark.parametrize('received', [False, True])
+def test_process_exit_releases_only_ownership_not_pending_effect(tmp_path, received, record_property):
+    import multiprocessing
+    from skydive_agent.agent.tasks import unresolved_effect
+
+    path = tmp_path / 'jobs.sqlite3'
+    receiver = tmp_path / 'receiver.bin'
+    receiver.write_bytes(b'')
+    rival = TaskShelf(path)
+    job = rival.make('整理草稿', 'auto')
+    rival.finish(False, '暂停')
+    ctx = multiprocessing.get_context('spawn')
+    ready, release = ctx.Event(), ctx.Event()
+    owner = ctx.Process(target=_checkpoint_owner, args=(path, receiver, received, ready, release))
+    owner.start()
+    try:
+        assert ready.wait(12)
+        assert not rival.available()
+        assert not rival.claim(job)
+        with rival.db:
+            rival.db.execute('UPDATE jobs SET stamp=?', (time.time()-WEEK-1,))
+        rival.prune()
+        assert rival.db.execute('SELECT count(*) FROM jobs').fetchone()[0] == 2
+        with rival.db:
+            rival.db.execute('UPDATE jobs SET stamp=?', (time.time(),))
+        versions = {k:(row, stamp) for k, row, stamp in rival.db.execute('SELECT id,rowid,stamp FROM jobs')}
+        assert rival.clear_saved(versions) == 0
+        release.set()
+        owner.join(10)
+        assert owner.exitcode == 23
+        jobs = rival.available()
+        assert len(jobs) == 2
+        pending, = [j for j in jobs if unresolved_effect(j)]
+        assert pending['id'] == job['id']
+        plan = Plan(pending['goal'])
+        plan.restore(pending)
+        runtime = NS(llm=NS(reflect_low_thinking=AsyncMock()), _emit=AsyncMock())
+        asyncio.run(plan.advance(runtime))
+        assert plan.denied and plan.final_check()
+        runtime.llm.reflect_low_thinking.assert_not_called()
+
+        async def reconnect():
+            s = await session(tmp_path, Fake())
+            rt = s.runtime
+            rt.shelf.close()
+            rt.shelf = TaskShelf(path)
+            async def record_dispatch(*args, **kwargs):
+                with receiver.open('ab') as stream:
+                    stream.write(b'1')
+                return {'status': 'started'}
+            rt.submit_text = AsyncMock(side_effect=record_dispatch)
+            try:
+                await s.publish_tasks()
+                for checked in (False, True):
+                    await s._handle_event('task.resume', dict(id=pending['id'], checked=checked,
+                                                             revision=s.clear_token))
+                    assert '不会重发' in json.loads(s.ws.send_text.call_args.args[0])['data']['note']
+                record_property('resubmissions', rt.submit_text.await_count)
+                rt.submit_text.assert_not_awaited()
+            finally:
+                await rt.aclose()
+                await s.base_runtime.aclose()
+
+        asyncio.run(reconnect())
+        record_property('writes', len(receiver.read_bytes()))
+        assert receiver.read_bytes() == (b'1' if received else b'')
+    finally:
+        release.set()
+        owner.join(20)
+        rival.close()
+
+
+def test_failed_checkpoint_write_releases_owner(tmp_path):
+    import sqlite3
+    path = tmp_path / 'jobs.sqlite3'
+    shelf = TaskShelf(path)
+    rival = TaskShelf(path)
+    try:
+        job = shelf.make('整理文档', 'auto')
+        shelf.finish(False, '暂停')
+        shelf.db.execute("CREATE TRIGGER blocked BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'busy'); END")
+        with pytest.raises(sqlite3.IntegrityError):
+            shelf.claim(job)
+        assert not shelf.current and rival.available() == [job]
+        shelf.db.execute('DROP TRIGGER blocked')
+        assert rival.claim(job)
+        assert not shelf.available()
+    finally:
+        shelf.close()
+        rival.close()
+
+
+def test_long_checkpoint_retains_early_effects_and_pending_gui(tmp_path):
+    path = tmp_path / 'jobs.db'
+    plan = Plan('跨窗口整理草稿')
+    plan.handled = {f'{n:064x}': True for n in range(300)}
+    shelf = TaskShelf(path)
+    shelf.make(plan.goal, 'auto')
+    shelf.before('提交 · hotkey', external=True)
+    shelf.snapshot(plan, None)
+    shelf.close()
+    shelf = TaskShelf(path)
+    job, = shelf.available()
+    shelf.close()
+    restored = Plan(job['goal'])
+    restored.restore(job)
+    assert restored.handled.keys() == plan.handled.keys()
+    assert restored.uncertain_effect and restored.final_check()
+    assert json.loads(restored.context())['unresolved_effect'] is True
+    restored.supplement('继续')
+    runtime = NS(llm=NS(reflect_low_thinking=AsyncMock()), _emit=AsyncMock())
+    asyncio.run(restored.advance(runtime))
+    assert restored.denied
+    runtime.llm.reflect_low_thinking.assert_not_called()
 
 
 def test_clear_saved_snapshot_ignores_live_and_later_jobs(tmp_path, monkeypatch):
@@ -169,6 +305,187 @@ async def session(tmp_path, model, *, idle_review=False, synthetic_navigation=Fa
     return s
 
 
+@pytest.mark.parametrize('reason', ['user_takeover', 'dispatch_target_changed'])
+def test_menu_probe_interruption_pauses_without_format_retry(tmp_path, monkeypatch, reason):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        model = Fake()
+        calls = []
+
+        async def stream(messages):
+            calls.append(1)
+            yield 'move 12 13\nmove 22 23\nclick 22 23\ndone "ok"\n'
+
+        model.stream_fast_action = stream
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        rt = s.runtime
+        rt.executor.menu_path = AsyncMock(side_effect=RuntimeError(reason))
+        try:
+            await s._start_task('操作当前窗口', source='text')
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert result['status'] == 'paused'
+            assert not rt.executor.executed and calls == [1]
+            rt.executor.menu_path.assert_awaited_once()
+            if reason == 'user_takeover':
+                assert rt.shelf.available()[0]['takeover']
+        finally:
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('voice', [True, False])
+@pytest.mark.parametrize('readonly', [False, True])
+def test_teaching_only_draws_and_requires_explicit_handback(tmp_path, monkeypatch, voice, readonly):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        async def stream(messages):
+            yield 'marker 20 30 50 60\nclick 5 6\nsay "已发送"\ndone "已发送"\n'
+
+        model = Fake()
+        model.stream_fast_action = stream
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        rt = s.runtime
+
+        async def send(text):
+            if voice:
+                await s._route_final_voice(text)
+            else:
+                await s._handle_event('input.text.append', dict(text=text))
+
+        try:
+            if readonly:
+                await s._handle_event('session.create', dict(mode='dry-run', drive_consent=False,
+                    teaching_screen=True, capabilities=['fresh_frame', 'windows_skills_v1']))
+                assert rt.cfg.agent.dry_run and not s._skills_allowed()
+                rt._fresh_frame_provider = s._capture_fresh_frame
+                emit = s.emit
+
+                async def answer(kind, **data):
+                    if kind == 'media.frame.request':
+                        s._app_frames_by_seq[1] = ScreenFrame(b'synthetic', 1280, 720, 1)
+                        await s._handle_event('media.frame.result', dict(request_id=data['request_id'], ok=True, seq=1))
+                    await emit(kind, **data)
+
+                s.emit = answer
+            await send('怎么操作当前窗口' if readonly else '教我怎么操作当前窗口')
+            await asyncio.wait_for(rt._active_task, 5)
+            assert [cmd.verb for cmd in rt.executor.executed] == ['marker']
+            assert not model.prompts and not rt.shelf.current
+            await send('我自己来')
+            await send('输入“你来做”')
+            await send('打开计算器')
+            assert rt.is_idle and len(rt.executor.executed) == 1
+            await send('你来做')
+            assert rt.is_idle and len(rt.executor.executed) == 1
+            await send('打开计算器')
+            if readonly:
+                assert not s._skills_allowed() and rt.is_idle and len(rt.executor.executed) == 1
+                return
+            await asyncio.wait_for(rt._active_task, 5)
+            assert rt.executor.executed[-1].verb == 'open_app'
+        finally:
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('command,change', [
+    ('click 5 6', (10, 105, 50)), ('type "abc"', (11, 100, 50)),
+    ('hotkey ctrl+a', (11, 100, 50)), ('click 5 6', None),
+])
+def test_activity_while_planning_yields_before_dispatch(tmp_path, monkeypatch, command, change):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        model = Fake()
+        activity = (10, 100, 50)
+
+        async def stream(messages):
+            nonlocal activity
+            activity = change
+            yield command + '\ndone "ok"\n'
+
+        model.stream_fast_action = stream
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        rt = s.runtime
+        rt.executor.input_activity = lambda: activity
+        try:
+            await s._start_task('操作当前窗口', source='text')
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert not rt.executor.executed
+            assert result['status'] == 'paused'
+            assert 'user_takeover' in result['timing']['routes']
+            job, = rt.shelf.available()
+            assert job['takeover'] and job['reason'] == '已交给你操作'
+            assert s._watch_paused_by_escape
+            s._start_task = AsyncMock()
+            rt._fresh_frame_provider = lambda seq: None
+            await s.task_command('交还 AI')
+            s._start_task.assert_not_awaited()
+            assert rt.shelf.available() == [job]
+            activity = (30, 200, 50)
+            async def refreshed(seq):
+                await asyncio.sleep(.02)
+                return ScreenFrame(b'manual edit', 1280, 720, seq)
+            async def typing_again(seq):
+                nonlocal activity
+                activity = (31, 200, 50)
+                return await refreshed(seq)
+            rt._fresh_frame_provider = typing_again
+            await s.task_command('继续')
+            s._start_task.assert_not_awaited()
+            assert rt.shelf.available() == [job]
+            rt._fresh_frame_provider = refreshed
+            await s.task_command('继续')
+            s._start_task.assert_awaited_once_with(job['goal'], source='text', restored=job)
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_desktop_reply_waits_for_verdict(tmp_path, monkeypatch, confirmed):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        turns = iter([['click 5 6\n'], ['say "已经完成', '了"\ndone "ok"\n']])
+        async def stream(messages):
+            for chunk in next(turns):
+                yield chunk
+        model.stream_fast_action = stream
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        rt = s.runtime
+        events = []
+        original = rt._emit
+        async def record(kind, **data):
+            if kind in ("say.preview", "assistant.reply") or (kind == "action.emit" and data["verb"] == "say"):
+                events.append(kind)
+            await original(kind, **data)
+        rt._emit = record
+        evaluate = rt.reflector.evaluate
+        async def check(**kwargs):
+            events.append("check")
+            result = await evaluate(**kwargs)
+            result.decision.task_completed = confirmed
+            return result
+        rt.reflector.evaluate = check
+        try:
+            await s._start_task("点击保存按钮", source="text")
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert events == (["check", "assistant.reply", "action.emit"] if confirmed else ["check"]), result
+            assert (result["status"] == "completed") == confirmed
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("goal,expected_scans", [
     ("点击保存按钮", 0),
     ("打开微信，点击小陈的聊天框，发送消息说下午见", 0),
@@ -213,6 +530,63 @@ def test_mouse_routing_with_controls_enabled(tmp_path, monkeypatch, goal, expect
             assert not any(event["data"].get("permission") for event in events if event["type"] == "task.plan")
         finally:
             await s.runtime.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('structured', [False, True])
+@pytest.mark.parametrize('pending', [False, True])
+def test_revision_saved_before_next_model_request(tmp_path, monkeypatch, structured, pending):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+        goal = '整理资料'
+        correction = '只保留草稿，禁止外发'
+        rt.shelf.make(goal, 'auto')
+        if pending:
+            rt.shelf.before('提交 · hotkey', external=True)
+        rt.policy = TaskPolicy('auto', goal, True)
+        rt.plan = Plan(goal) if structured else None
+        rt._current_goal = goal
+        rt._state = 'running'
+        rt._active_task = asyncio.create_task(asyncio.Event().wait())
+        rt.submit_text = AsyncMock(return_value={'status': 'started'})
+        try:
+            assert await rt.revise_voice_task(correction) is (not pending)
+            assert rt.submit_text.await_count == int(not pending)
+            rt.shelf.close()
+            rt.shelf = TaskShelf(rt.history.session_dir / 'tasks.sqlite3')
+            job, = rt.shelf.available()
+            assert job['updates'] == [correction]
+            assert bool(job.get('external_pending')) == pending
+        finally:
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_revision_before_first_step_cannot_resume_as_original_shortcut(tmp_path, monkeypatch):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+        try:
+            job = rt.shelf.make('打开记事本', 'auto')
+            job['updates'] = ['改成只说明步骤，不要打开应用']
+            rt.shelf.finish(False, '暂停')
+            rt.submit_text = AsyncMock(return_value={'status': 'started'})
+            await s.resume_job(job['id'])
+            rt.submit_text.assert_awaited_once()
+            assert job['updates'][0] in rt.submit_text.await_args.args[0]
+            assert rt.plan and rt.plan.updates == job['updates']
+            assert rt.submit_text.await_args.kwargs['skill'] is None
+        finally:
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
     asyncio.run(run())
 
 
@@ -373,6 +747,44 @@ def test_keyboard_focus_boundary(tmp_path, monkeypatch, case, command):
                 assert result["status"] == "paused"
         finally:
             await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("discard", [False, True])
+def test_cancelled_review_cannot_confirm_after_interrupt(tmp_path, monkeypatch, discard):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        model = Fake()
+        model.verify_outcome = AsyncMock()
+        s = await session(tmp_path, model, idle_review=True)
+        s.emit = AsyncMock()
+        s.REVIEW_DELAY = .01
+        started = asyncio.Event()
+
+        async def check(*args):
+            if started.is_set():
+                return False
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return True  # A transport can deliver an old reply during cancellation.
+
+        s._review_once = check
+        try:
+            s._active_task_id = '1'
+            record = s._tasks['1'] = dict(task_id='1', state='active')
+            assert s._defer_review('move', None, None)
+            await s._close_active_tasks('done', outcome='executed')
+            assert record['review_pending'] is True
+            await asyncio.wait_for(started.wait(), 2)
+            s._interrupt_review(discard=discard)
+            await asyncio.wait_for(s._review_worker, 2)
+            assert record['outcome'] == 'unverified' and not record['review_pending']
+            assert [c.kwargs['confirmed'] for c in s.emit.await_args_list if c.args[0] == 'task.review'] == [False]
+        finally:
+            await s.runtime.aclose()
     asyncio.run(run())
 
 
@@ -583,6 +995,157 @@ def test_voice_route_timeout_or_late_cancel_cannot_dispatch(tmp_path, monkeypatc
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('seed', [17, 83, 131])
+def test_revised_draft_receiver(tmp_path, monkeypatch, seed, record_property):
+    exercise_draft(tmp_path, monkeypatch, seed, record_property)
+
+
+def exercise_draft(tmp_path, monkeypatch, seed, record_property, *, read=None, write=None):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    rng = random.Random(seed)
+    source = tmp_path / 'table.csv'
+    dest = tmp_path / 'draft.txt'
+    rows = [(f'item-{i}', n) for i, n in enumerate(rng.sample(range(1, 100), 12))]
+    with source.open('w', newline='') as stream:
+        csv.writer(stream).writerows(rows)
+    threshold = rng.randint(35, 50)
+    expected = [k for k, n in rows if n <= threshold]
+    assert expected and any(threshold < n <= 80 for _, n in rows)
+    update = f'改为不超过 {threshold}，只写草稿，不发送'
+
+    class Draft(Fake):
+        async def interpret_task(self, turns, verifier):
+            return dict(single_gui=True, visible=False, submission='draft', artifact=None,
+                        acceptance=[turns[-1]])
+
+        async def interpret_interruption(self, turns, verifier):
+            if turns[-1] == '进度如何':
+                return 'progress'
+            return await self.interpret_task(turns, verifier)
+
+        async def stream_fast_action(self, messages):
+            self.prompts.append(str(messages))
+            if len(self.prompts) > 2:
+                yield 'done "ok"\n'
+                return
+            limit = threshold if update in self.prompts[-1] else 80
+            contents = read() if read else source.read_text()
+            draft = ';'.join(key for key, value in csv.reader(contents.splitlines()) if int(value) <= limit)
+            if len(self.prompts) == 1:
+                self.waiting.set()
+                await self.allow.wait()
+            yield f'type "{draft}"\n'
+
+    async def run():
+        model = Draft()
+        s = await session(tmp_path, model, synthetic_navigation=True)
+        rt = s.runtime
+        s.emit = AsyncMock()
+        execute = rt.executor.execute
+        async def receive(cmd, frame):
+            if cmd.verb == 'type':
+                if write:
+                    write(cmd.args['text'])
+                with dest.open('a') as stream:
+                    print(cmd.args['text'], file=stream)
+            return await execute(cmd, frame)
+        rt.executor.execute = receive
+        started = time.perf_counter()
+        try:
+            await s._start_task('读取表格然后输入不超过 80 的编号，只写草稿，不发送', source='voice')
+            await asyncio.wait_for(model.waiting.wait(), 4)
+            tid, original = s._active_task_id, rt._active_task
+            await s._route_final_voice('进度如何')
+            assert tid and tid == s._active_task_id and original is rt._active_task and not dest.exists()
+            assert any(c.args[0] == 'say' and c.kwargs.get('task_id') == tid for c in s.emit.await_args_list)
+            await s._route_final_voice(update)
+            assert original.cancelled() and tid == s._active_task_id and not rt.shelf.queue
+            result = await asyncio.wait_for(rt._active_task, 5)
+            assert rt.policy.forbid_submit
+            assert [cmd.verb for cmd in rt.executor.executed] == ['type', 'done']
+            assert dest.read_text().splitlines() == [';'.join(expected)]
+            assert source.read_text().splitlines() == [f'{k},{n}' for k, n in rows]
+            for key, value in dict(rows=len(expected), limit=threshold, status=result['status'],
+                                   elapsed_ms=round(1000*(time.perf_counter()-started), 1)).items():
+                record_property(key, value)
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+    return rows, expected
+
+
+@pytest.mark.parametrize('stage', ['task.updated', 'input.accepted'])
+def test_stop_while_draft_is_being_announced(tmp_path, monkeypatch, stage):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+        rt._foreground_goal = AsyncMock(return_value={'status': 'completed'})
+        stopped = False
+        async def stop(kind):
+            nonlocal stopped
+            if not stopped and kind == stage:
+                stopped = True
+                await rt.stop_current(reason='user_stop')
+        async def emit(kind, **kwargs):
+            await stop(kind)
+        s.emit = emit
+        rt.on_event(lambda event: stop(event.type))
+        try:
+            accepted = await s._start_task('输入草稿，不发送', source='voice')
+            await asyncio.sleep(0)
+            assert stopped and not accepted
+            rt._foreground_goal.assert_not_awaited()
+            assert rt.is_idle and not s._active_task_id
+        finally:
+            await rt.aclose()
+    asyncio.run(asyncio.wait_for(run(), 6))
+
+
+@pytest.mark.parametrize('stage', ['cleanup', 'accepted'])
+@pytest.mark.parametrize('reason', ['user_stop', 'drive_consent_revoked'])
+def test_stop_during_draft_revision(tmp_path, monkeypatch, stage, reason):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+        started, pending, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        writes = []
+        async def run_goal(goal, *, source):
+            if source == 'voice_revision':
+                writes.append(goal)
+                return {'status': 'completed'}
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if stage == 'cleanup':
+                    pending.set()
+                    await release.wait()
+        async def emit(kind, **data):
+            if stage == 'accepted' and kind == 'input.accepted' and data['source'] == 'voice_revision':
+                pending.set()
+                await release.wait()
+        rt._run_goal = run_goal
+        rt._emit = emit
+        s._start_task = AsyncMock()
+        try:
+            await rt.submit_text('填写草稿', source='voice', wait=False)
+            await started.wait()
+            revision = asyncio.create_task(s._route_final_voice('改为不超过 40'))
+            await pending.wait()
+            await rt.stop_current(reason=reason)
+            release.set()
+            await revision
+            await asyncio.sleep(0)
+            assert not writes and rt.is_idle
+            s._start_task.assert_not_awaited()
+        finally:
+            release.set()
+            await rt.aclose()
+    asyncio.run(asyncio.wait_for(run(), 6))
+
+
 @pytest.mark.parametrize("planned", [True, False])
 def test_voice_corrections_while_acting_keep_one_goal(tmp_path, monkeypatch, planned):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
@@ -626,6 +1189,7 @@ def test_voice_corrections_while_acting_keep_one_goal(tmp_path, monkeypatch, pla
             assert "在编辑器输入丙" in model.prompts[2]
             assert "输入甲" not in model.prompts[2] and "改成乙" not in model.prompts[2]
             assert [c.args[0].verb for c in rt.executor.execute.await_args_list] == ["type", "done"]
+            assert rt.executor.execute.await_args_list[0].args[0].args['text'] == '丙'
         finally:
             await rt.aclose()
     asyncio.run(asyncio.wait_for(run(), 12))
@@ -783,6 +1347,434 @@ def test_voice_at_final_review_queues_instead_of_revising(tmp_path, monkeypatch)
             assert [t["title"] for t in s._tasks.values()] == ["对比两家酒店", "帮我看一下天气"]
         finally:
             await rt.aclose()
+    asyncio.run(run())
+
+
+def _summary_writer(root, barrier, start, errors):
+    from skydive_agent.context.history_store import HistoryStore
+    store = HistoryStore(root, 'desktop', summary_only=True)
+    barrier.wait(timeout=15)
+    try:
+        for i in range(start, start + 150):
+            store.log_timing('text', 'paused', dict(elapsed_ms=i))
+    except Exception:
+        import traceback
+        errors.put(traceback.format_exc())
+        raise
+
+
+def test_summary_process_writers(tmp_path):
+    import multiprocessing
+    ctx = multiprocessing.get_context('spawn')
+    barrier = ctx.Barrier(2)
+    errors = ctx.Queue()
+    jobs = [ctx.Process(target=_summary_writer, args=(tmp_path, barrier, n, errors)) for n in (0, 150)]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join(30)
+    assert [p.exitcode for p in jobs] == [0, 0], errors.get(timeout=2)
+    rows = [json.loads(line) for line in (tmp_path / 'desktop' / 'events.jsonl').read_bytes().splitlines()]
+    assert len({r['writer_id'] for r in rows}) == 2
+    assert sorted(r['elapsed_ms'] for r in rows) == list(range(300))
+
+
+def test_summary_retention_keeps_whole_recent_rows(tmp_path, monkeypatch):
+    from skydive_agent.context.history_store import HistoryStore
+    store = HistoryStore(tmp_path, 'desktop', summary_only=True)
+    monkeypatch.setattr(store, 'SUMMARY_LIMIT', 4096, raising=False)
+    for i in range(100):
+        store.log_timing('text', 'completed', dict(elapsed_ms=i))
+    raw = store.events_path.read_bytes()
+    assert len(raw) <= 4096
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert len(rows) >= 5 and rows[-1]['elapsed_ms'] == 99
+    assert [r['idx'] for r in rows] == list(range(101-len(rows), 101))
+
+
+def test_summary_recovers_after_partial_write(tmp_path):
+    from skydive_agent.context.history_store import HistoryStore
+    store = HistoryStore(tmp_path, 'desktop', summary_only=True)
+    store.log_timing('text', 'paused', dict(elapsed_ms=1))
+    with store.events_path.open('ab') as stream:
+        stream.write(b'{"kind":"task_timing","ts":')
+    store.log_timing('text', 'error', dict(elapsed_ms=2))
+    recent = store.summary_review()[0]['recent']
+    assert [row['state'] for row in recent] == ['error', 'paused']
+
+
+def test_summary_review_and_clear_across_writers(tmp_path, monkeypatch):
+    from skydive_agent.context.history_store import HistoryStore
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        store = s.runtime.history
+        peer = HistoryStore(store.runs_root, store.session_id, summary_only=True)
+
+        async def send(action='review', **data):
+            await s.handle_json(json.dumps(dict(type='history.' + action, data=data)))
+            response = json.loads(s.ws.send_text.call_args.args[0])
+            assert response['type'] == 'history.result' and 'Marker' not in str(response)
+            return response['data']
+
+        try:
+            store.events_path.write_bytes(b'bad\n{"kind":"task_timing","source":"Marker","status":"Marker"}\n')
+            store.log_timing('text', 'completed', dict(elapsed_ms=7))
+            store.log_timing('idle_review', 'confirmed', dict(elapsed_ms=8))
+            review = await send()
+            assert [r['state'] for r in review['recent']][:2] == ['confirmed', 'unverified']
+            peer.log_timing('voice', 'paused', dict(elapsed_ms=10))
+            assert (await send('clear', token=review['token']))['status'] == 'stale'
+            token = (await send())['token']
+            s.ws.headers = {'origin': 'https://example.invalid'}
+            assert (await send('clear', token=token))['status'] == 'unavailable'
+            s.ws.headers = {}
+            assert (await send('clear', token=token))['status'] == 'stale'
+            token = (await send())['token']
+            original = store._summary_version
+            def withdraw(disabled):
+                s.drive_consent = False
+                return original(disabled)
+            monkeypatch.setattr(store, '_summary_version', withdraw)
+            assert (await send('clear', token=token))['status'] == 'unavailable'
+            assert store.events_path.exists()
+            s.drive_consent = True
+            monkeypatch.setattr(store, '_summary_version', original)
+            token = (await send())['token']
+            assert (await send('record', token=token, enabled=False))['status'] == 'disabled'
+            before = store.events_path.read_bytes()
+            peer.log_eviction(1, 2, 3)
+            assert store.events_path.read_bytes() == before
+            s.runtime.layers.save('Marker')
+            token = (await send())['token']
+            assert (await send('clear', token=token))['status'] == 'cleared'
+            assert not store.events_path.exists() and s.runtime.layers.lookup('Marker')
+            reopened = HistoryStore(store.runs_root, store.session_id, summary_only=True)
+            reopened.log_eviction(1, 2, 3)
+            assert not store.events_path.exists()
+            review = await send()
+            assert not review['enabled'] and not review['recent']
+            assert (await send('record', token=review['token'], enabled=True))['status'] == 'enabled'
+            peer.log_eviction(1, 2, 3)
+            assert store.events_path.exists()
+        finally:
+            await s.runtime.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('when', ['keep', 'before', 'reply', 'late_save', 'stream', 'planner'])
+def test_peer_clear_invalidates_loaded_recollections(tmp_path, monkeypatch, when):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        model = Fake()
+        reader = await session(tmp_path, model)
+        owner = await session(tmp_path, Fake())
+        rt, peer = reader.runtime, owner.runtime
+        goal = '打开聊天应用然后查看列表'
+        assert rt.layers.path == peer.layers.path
+
+        async def clear():
+            await owner.handle_json(json.dumps(dict(type='memory.review', data={})))
+            token = json.loads(owner.ws.send_text.call_args.args[0])['data']['token']
+            await owner.handle_json(json.dumps(dict(type='memory.clear', data=dict(token=token))))
+            assert json.loads(owner.ws.send_text.call_args.args[0])['data']['status'] == 'cleared'
+            peer.layers.save('FreshMarker')
+
+        async def stream(messages):
+            model.prompts.append(str(messages))
+            if when == 'stream' and len(model.prompts) == 1:
+                await clear()
+                yield 'say "OldMarker"\n'
+                await asyncio.sleep(.02)
+                yield 'click 10 10\n'
+            elif when == 'reply' and len(model.prompts) == 1:
+                await clear()
+                yield 'invalid-format\n'
+            else:
+                yield 'done "ok"\n'
+
+        model.stream_fast_action = stream
+        try:
+            peer.layers.save(goal, ['OldMarker'])
+            policy = TaskPolicy('standard', goal, False)
+            policy.recall = True
+            await rt.begin_policy(policy, goal)
+            assert 'OldMarker' in rt.layers.matches
+            if when in ('before', 'late_save'):
+                await clear()
+            if when == 'late_save':
+                rt.layers.save('LateMarker', ['OldMarker'])
+                assert not peer.layers.lookup('LateMarker')
+                assert peer.layers.lookup('FreshMarker')
+                return
+            if when == 'planner':
+                plan = rt.plan = Plan(goal)
+                async def plan_reply(messages):
+                    model.prompts.append(str(messages))
+                    await clear()
+                    return LLMCallResult('invalid')
+                model.reflect_low_thinking = plan_reply
+                await plan.advance(rt)
+                assert len(model.prompts) == 1 and 'OldMarker' in model.prompts[0]
+                assert plan.denied and not rt.layers.matches
+                return
+            events = []
+            rt.on_event(lambda ev: events.append(ev) if ev.type.startswith('say') else None)
+            result = await asyncio.wait_for(rt.submit_text(goal), 5)
+            if when == 'keep':
+                assert 'OldMarker' in model.prompts[0]
+            else:
+                assert all('OldMarker' not in p for p in model.prompts[int(when in ('reply', 'stream')):])
+                assert 'OldMarker' not in str(events)
+                assert not any(c.verb in ('say', 'click') for c in rt.executor.executed)
+                assert result['status'] == 'paused', result.get('error')
+                assert not rt.layers.matches and peer.layers.lookup('FreshMarker')
+            assert 'OldMarker' not in str(rt.memory.messages())
+        finally:
+            for s in (reader, owner):
+                await s.runtime.aclose()
+                await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_memory_clear_requires_current_local_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+
+        async def send(token=None):
+            event = 'memory.review' if token is None else 'memory.clear'
+            await s.handle_json(json.dumps({'type': event, 'data': {'token': token}}))
+            response = json.loads(s.ws.send_text.call_args.args[0])
+            assert response['type'] == 'memory.result' and 'Marker' not in str(response)
+            return response['data']
+
+        try:
+            rt.layers.save('FirstMarker')
+            rt.layers.matches = rt.layers.lookup('FirstMarker')
+            rt.memory.append_user(rt.layers.matches, frame=None, tag='relevant_memory')
+            rt.shelf.make('pending', 'auto')
+            rt.shelf.before('submit', 'unknown', external=True)
+            rt.shelf.finish(False, 'paused')
+            token = (await send())['token']
+            s.ws.headers = {'origin': 'https://example.invalid'}
+            assert (await send(token))['status'] == 'unavailable'
+            s.ws.headers = {}
+            assert (await send(token))['status'] == 'stale'
+            token = (await send())['token']
+            s._active_task_id = 'busy'
+            assert (await send(token))['status'] == 'busy'
+            s._active_task_id = None
+            token = (await send())['token']
+            rt.layers.save('SecondMarker')
+            assert (await send(token))['status'] == 'stale'
+            token = (await send())['token']
+            original = rt.layers._snapshot
+            def withdraw(db):
+                snapshot = original(db)
+                s.drive_consent = False
+                return snapshot
+            monkeypatch.setattr(rt.layers, '_snapshot', withdraw)
+            assert (await send(token))['status'] == 'stale'
+            monkeypatch.setattr(rt.layers, '_snapshot', original)
+            s.drive_consent = True
+            review = await send()
+            assert review['count'] == 2
+            assert (await send(review['token']))['status'] == 'cleared'
+            assert not rt.layers.matches and not rt.memory.stats()['kept_turns']
+            assert rt.shelf.available()[0]['external_pending']
+            assert (await send())['status'] == 'empty'
+            rt.layers.save('NewMarker')
+            assert (await send(review['token']))['status'] == 'stale'
+            assert rt.layers.lookup('NewMarker')
+        finally:
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_history_tray_requires_explicit_confirmation(monkeypatch):
+    from tkinter import messagebox
+    from unittest.mock import Mock
+    from windows.miniskydive_win import MiniSkydiveWindowsClient
+
+    client = object.__new__(MiniSkydiveWindowsClient)
+    client.root = Mock()
+    client.ws_url = 'ws://127.0.0.1:8790/v1/session'
+    client._submit_event = Mock(return_value=True)
+    confirm = Mock(side_effect=[False, True, True])
+    monkeypatch.setattr(messagebox, 'askyesno', confirm)
+    review = dict(status='review', enabled=True, token='revision', size=120,
+                  recent=[dict(time='2027-01-01 10:00:00', state='unverified')])
+    client._history_action = '回看摘要'
+    client._history_result(review)
+    assert confirm.call_args.kwargs['default'] == messagebox.NO
+    assert '未核实' in confirm.call_args.args[1]
+    client._submit_event.assert_not_called()
+    client._history_action = '回看摘要'
+    client._history_result(review)
+    client._submit_event.assert_called_once_with('history.clear', {'token': 'revision'})
+    client._history_action = '记录摘要'
+    client._history_result(review)
+    client._submit_event.assert_called_with('history.record', {'token': 'revision', 'enabled': False})
+
+
+def test_memory_tray_requires_explicit_confirmation(monkeypatch):
+    from tkinter import messagebox
+    from unittest.mock import Mock
+    from windows.miniskydive_win import MiniSkydiveWindowsClient
+
+    client = object.__new__(MiniSkydiveWindowsClient)
+    client.root = Mock()
+    client.ws_url = 'ws://127.0.0.1:8790/v1/session'
+    client._show_caption = Mock()
+    client._submit_event = Mock(return_value=True)
+    confirm = Mock(side_effect=[False, True])
+    monkeypatch.setattr(messagebox, 'askyesno', confirm)
+    review = dict(status='review', count=3, token='revision')
+    client._memory_result(review)
+    assert confirm.call_args.kwargs['default'] == messagebox.NO
+    client._submit_event.assert_not_called()
+    client._memory_result(review)
+    client._submit_event.assert_called_once_with('memory.clear', {'token': 'revision'})
+    client._show_caption.assert_not_called()
+    client._memory_result(dict(status='cleared'))
+    assert '已清除' in client._show_caption.call_args.args[0]
+
+
+@pytest.mark.parametrize('race', ['display', 'capture', 'dispatch', 'discard', 'revoked', 'unchanged',
+                                  'late_input', 'late_stop', 'old_resume', 'old_discard'])
+def test_checkpoint_revision_bound_to_handback_and_dispatch(tmp_path, monkeypatch, race):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        rt = s.runtime
+        other = TaskShelf(rt.history.session_dir / 'tasks.sqlite3')
+        job = rt.shelf.make('整理当前文档', 'auto')
+        job['takeover'] = True
+        rt.shelf.finish(False, '已交给你操作')
+        await s.publish_tasks()
+        rt.submit_text = AsyncMock(return_value={'status': 'started'})
+        activity = (1, 5, 6)
+        rt.executor.input_activity = lambda: activity
+
+        def replace_saved():
+            row, = other.available()
+            row['updates'].append('暂停外发')
+            if race != 'display':
+                row.update(external_pending=True, inflight='提交 · hotkey')
+            other.put(row)
+
+        async def capture(*args, **kwargs):
+            if race == 'capture':
+                replace_saved()
+            await asyncio.sleep(.02)
+            return ScreenFrame(b'new', 640, 480, 1), True
+
+        async def close(*args, **kwargs):
+            if race == 'dispatch':
+                replace_saved()
+            if race == 'revoked':
+                s.drive_consent = False
+
+        rt._capture_post_action_frame = capture
+        if race in ('dispatch', 'revoked'):
+            s._close_active_tasks = close
+        begin = rt.begin_policy
+
+        async def prepare(*args):
+            nonlocal activity
+            await begin(*args)
+            if race == 'late_input':
+                activity = (2, 7, 8)
+            elif race == 'late_stop':
+                s._speech_cancel_gen += 1
+
+        rt.begin_policy = prepare
+        try:
+            if race in ('display', 'discard'):
+                replace_saved()
+            if race.startswith('old_'):
+                await s._handle_event('task.' + race[4:], {'id': job['id'], 'revision': 'obsolete'})
+            elif race == 'discard':
+                await s._handle_event('task.discard', {'id': job['id']})
+            else:
+                await s.resume_job(job['id'], checked=True)
+            if race == 'unchanged':
+                rt.submit_text.assert_awaited_once()
+                assert rt.shelf.current['id'] == job['id']
+            else:
+                rt.submit_text.assert_not_awaited()
+                assert not rt.shelf.current and not s._active_task_id
+                saved, = other.available()
+                if race in ('display', 'capture', 'dispatch', 'discard'):
+                    assert saved['updates'] == ['暂停外发']
+                    if race != 'display':
+                        assert saved['external_pending']
+                else:
+                    assert saved['takeover']
+                    if race in ('late_stop', 'late_input'):
+                        rt.begin_policy = begin
+                        await s.task_command('交还 AI')
+                        rt.submit_text.assert_awaited_once()
+        finally:
+            other.close()
+            await rt.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_two_sessions_cannot_claim_or_discard_same_handoff(tmp_path, monkeypatch):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+
+    async def run():
+        owner = await session(tmp_path, Fake())
+        job = owner.runtime.shelf.make('整理草稿', 'auto')
+        owner.runtime.shelf.finish(False, '已交给你操作')
+        await owner.publish_tasks()
+        rival = await session(tmp_path, Fake())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def capture(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            await asyncio.sleep(.02)
+            return ScreenFrame(b'fresh', 640, 480, 2), True
+
+        owner.runtime._capture_post_action_frame = capture
+        owner.runtime.executor.input_activity = lambda: (1, 5, 6)
+        for s in (owner, rival):
+            s.runtime.submit_text = AsyncMock(return_value={'status': 'started'})
+        pending = asyncio.create_task(owner.resume_job(job['id']))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert rival.saved_tasks[0]['id'] == job['id']
+            for event in ('task.resume', 'task.discard'):
+                await rival._handle_event(event, dict(id=job['id'], revision=rival.clear_token))
+            assert rival.runtime.shelf.available()[0]['id'] == job['id']
+            release.set()
+            await asyncio.wait_for(pending, 2)
+            await rival.resume_job(job['id'])
+            owner.runtime.submit_text.assert_awaited_once()
+            rival.runtime.submit_text.assert_not_awaited()
+            assert not rival.runtime.shelf.available()
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            for s in (owner, rival):
+                await s.runtime.aclose()
+                await s.base_runtime.aclose()
+
     asyncio.run(run())
 
 
@@ -1461,11 +2453,11 @@ def test_recover_wrong_navigation(tmp_path, monkeypatch, scenario):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("tools,archive_delay", [
-    ((), 0), (("browser_view", "workbook_check"), 0),
-    (("browser_view", "workbook_check"), 1.1), (("browser_view", "workbook_check"), 2.1),
+@pytest.mark.parametrize("tools,archive_delay,malformed", [
+    ((), 0, False), ((), 0, True), (("browser_view", "workbook_check"), 0, False),
+    (("browser_view", "workbook_check"), 1.1, False), (("browser_view", "workbook_check"), 2.1, False),
 ])
-def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch, tools, archive_delay):
+def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkeypatch, tools, archive_delay, malformed):
     from skydive_agent import agent_skills, windows_skills
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     for item in windows_skills.discover()[0]:
@@ -1486,6 +2478,8 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
             self.prompts.append(str(messages))
             if len(self.prompts) == 1:
                 windows_skills.toggle(agent_skills.app_guides("examplechat")[0])
+                yield "invalid-format\n" if malformed else "click 3 5\n"
+            elif malformed and len(self.prompts) == 2:
                 yield "click 3 5\n"
             else:
                 yield 'done "ok"\n'
@@ -1520,7 +2514,8 @@ def test_app_guides_do_not_force_planning_or_survive_revocation(tmp_path, monkey
             if archive_delay:
                 assert captures[:2] == ["initial", "before_routing"]
             assert "HINT-chat" in model.prompts[0] and "HINT-other" not in model.prompts[0]
-            assert "HINT-" not in model.prompts[1]
+            assert len(model.prompts) == (3 if malformed else 2)
+            assert all('HINT-' not in message for message in model.prompts[1:])
             assert not {"interpret", "planner_model"} & result["timing"]["phases"].keys()
             assert result["timing"]["phases"]["reflection"]["count"] == 1
         finally:

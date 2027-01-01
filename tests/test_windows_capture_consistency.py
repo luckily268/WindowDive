@@ -16,6 +16,86 @@ from skydive_agent.api import skydive_session as session
 from skydive_agent.types import ScreenFrame
 
 
+@pytest.mark.parametrize("case", ["stable", "moved", "revoked", "superseded", "missing", "resized"])
+def test_realtime_rechecks_before_click(tmp_path, monkeypatch, case):
+    from test_adaptive_execution import Replay
+    from test_task_recovery import session as make_session
+    from skydive_agent.actions.parser import parse_action_line
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    async def run():
+        app = await make_session(tmp_path, Replay([]))
+        app._active_task_id = "1"
+        app._local_windows_capture = lambda: True
+        rt = app.runtime
+        rt.cfg.agent.dry_run = False
+        rt.executor = app._wire_executor
+        dispatch = AsyncMock(wraps=None)
+        app._wire_executor.execute = dispatch
+        view = dict(window="A", size=[800, 400], window_dpi=96)
+        monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: view)
+        frame = ScreenFrame(b"frame", 800, 400, 1, ts=time.time() - .1)
+        rt.layers.see(frame, view)
+        async def fresh(seq):
+            if case == "revoked":
+                app.drive_consent = False
+            if case == "superseded":
+                app._active_task_id = "2"
+            if case == "moved":
+                view["window_dpi"] = 144
+            return ScreenFrame(b"frame", 900 if case == "resized" else 800, 400, seq)
+        app._capture_fresh_frame = fresh
+        try:
+            result = await app._execute_rt_action(parse_action_line("click 5 6"), None if case == "missing" else frame)
+            if case == "stable":
+                dispatch.assert_awaited_once()
+            else:
+                assert not result.ok
+                dispatch.assert_not_awaited()
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
+def test_preview_rejects_transition_during_capture(monkeypatch):
+    app = object.__new__(session.SkydiveAppSession)
+    app.runtime = SimpleNamespace(_frame_seq=3, cfg=SimpleNamespace(agent=SimpleNamespace(
+        watch_max_edge=1280, jpeg_quality=65)))
+    app._capture_local_target = lambda **kwargs: ScreenFrame(b'mixed', 8, 6, 4)
+    views = iter([dict(window='A', window_dpi=96), dict(window='A', window_dpi=144)])
+    monkeypatch.setattr('skydive_agent.context.layers.desktop_snapshot', lambda: next(views))
+    assert asyncio.run(app._preview_desktop()) is None
+
+
+@pytest.mark.parametrize('space', ['normalized', 'pixel'])
+@pytest.mark.parametrize('case', ['stable', 'changed', 'masked_error', 'focus_lost'])
+def test_pointed_click_uses_bounded_native_detail(monkeypatch, space, case):
+    from PIL import Image, ImageDraw
+    from skydive_agent.actions import windows_executor as win
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.agent.observation import pointed_target_changed
+
+    original = Image.new('RGB', (1920, 1080), 'white')
+    frame = win.encode_windows_frame(original, max_edge=960, jpeg_quality=60)
+    current = original.copy()
+    if case == 'changed':
+        ImageDraw.Draw(current).rectangle((1910, 1070, 1919, 1079), fill='black')
+    regions = []
+    def capture(bounds):
+        regions.append(bounds)
+        if case == 'masked_error':
+            raise win.CaptureMaskError('invalid mask')
+        x, y, w, h = bounds
+        return current.crop((x, y, x+w, y+h))
+    monkeypatch.setattr(win, 'capture_windows_image', capture)
+    monkeypatch.setattr(win, 'get_windows_primary_bounds', lambda: (0, 0, 1920, 1080))
+    cmd = parse_action_line('click 959 539' if space == 'pixel' else 'click 1000 1000')
+    assert pointed_target_changed(frame, cmd, space, lambda: not regions or case != 'focus_lost') == (case != 'stable')
+    assert len(regions) == 1
+    x, y, w, h = regions[0]
+    assert x+w == 1920 and y+h == 1080 and 0 < max(w, h) <= 256
+
+
 def test_window_sample_belongs_to_capture_even_on_same_clock_tick():
     from skydive_agent.context.desktop import Desktop
     desktop = Desktop()
@@ -104,6 +184,28 @@ def test_loopback_windows_pulls_current_frame_instead_of_old_app_frame(monkeypat
     assert [c["seq"] for c in calls] == [2, 3]
 
 
+@pytest.mark.parametrize("stable", [False, True])
+def test_window_switch_during_capture_retries_only_the_image(monkeypatch, stable):
+    app = object.__new__(session.SkydiveAppSession)
+    agent = SimpleNamespace(watch_max_edge=1280, jpeg_quality=65)
+    observed = []
+    app.runtime = SimpleNamespace(cfg=SimpleNamespace(agent=agent),
+                                  layers=SimpleNamespace(see=lambda frame, meta: observed.append((frame, meta))))
+    app._resolved_target = lambda: "windows"
+    app._local_windows_capture = lambda: True
+    frames = iter([ScreenFrame(b"mixed", 8, 6), ScreenFrame(b"second", 8, 6)])
+    app._capture_local_target = lambda **kwargs: next(frames)
+    windows = iter("ABBB" if stable else "ABBC")
+    monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: {"window": next(windows)})
+    if stable:
+        frame = app._provide_latest_frame(1)
+        assert frame.jpeg_bytes == b"second" and observed == [(frame, {"window": "B"})]
+    else:
+        with pytest.raises(RuntimeError, match="desktop_changed"):
+            app._provide_latest_frame(1)
+        assert not observed
+
+
 @pytest.mark.parametrize("space", ["normalized", "pixel"])
 @pytest.mark.parametrize("size", [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)])
 def test_desktop_reference_round_trips_at_screenshot_scale(space, size):
@@ -130,6 +232,7 @@ def test_monitor_topologies():
 
 
 @pytest.mark.parametrize("case", ["resized", "identical", "moved", "capture_failed", "focus", "cursor", "dpi",
+                                  "monitor", "window_rect", "window_dpi", "pid", "pointed_change",
                                   "slow_moved", "slow_stable", "slow_expired", "slow_interrupted", "fast_stable"])
 def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, case):
     from test_adaptive_execution import Replay
@@ -204,14 +307,26 @@ def test_pending_click_uses_the_frame_seen_by_the_model(tmp_path, monkeypatch, c
                     return
                 # The live feed advances while the model is still generating.
                 await asyncio.sleep(.01)
-                if case in ("focus", "cursor", "dpi"):
+                if case == 'pointed_change':
+                    sample = dict(window='app', cursor=[100, 90], size=size)
+                    rt.layers.see(original, sample)
+                    rt.cfg.agent.coord_space = 'pixel'
+                    assert not rt.layers.desktop.resolve('点击这里', original, 'pixel', voice=True)
+                    rt.executor.can_native_desktop = lambda: True
+                    monkeypatch.setattr('skydive_agent.context.layers.desktop_snapshot', lambda: sample)
+                    monkeypatch.setattr(win, 'get_windows_primary_bounds', lambda: (0, 0, *size))
+                    monkeypatch.setattr(win, 'capture_windows_image', lambda bounds: Image.new('RGB', bounds[2:], 'white'))
+                elif case in ("focus", "cursor", "dpi", "monitor", "window_rect", "window_dpi", "pid"):
                     sample = dict(window="App #1", size=[1920, 1080], cursor=[1, 2])
+                    sample.update(monitor=1, window_dpi=96, window_rect=(0, 0, 800, 600), pid=123)
                     rt.layers.see(original, sample)
                     live = dict(sample, cursor=[10, 20])
                     if case == "focus":
                         live["window"] = "App #2"
                     if case == "dpi":
                         live["size"] = [2560, 1440]
+                    if case in ("monitor", "window_rect", "window_dpi", "pid"):
+                        live[case] = dict(monitor=2, window_dpi=144, window_rect=(150, 0, 950, 600), pid=456)[case]
                     monkeypatch.setattr("skydive_agent.context.layers.desktop_snapshot", lambda: live)
                 else:
                     # The transient live view differs from the settled recapture.

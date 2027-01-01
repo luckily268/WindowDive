@@ -209,6 +209,7 @@ def test_clear_saved_rejects_stale_ui_and_waits_for_receipt(tk_host):
         v.confirm_resume = "older"
         assert liquid_panel.snapshot(v)["clearToken"] == "v1"
         panel.dispatch(dict(action="clearSaved", value="stale"))
+        panel.dispatch(dict(action='discard', value='older', revision='stale'))
         control.assert_not_called()
         request = dict(action="clearSaved", value="v1")
         panel.dispatch(request)
@@ -357,6 +358,7 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
           all('.pref')[0].click()
           const select=name=>all('#detail .segments button').find(b=>b.textContent===name).click()
           select('MiniCPM-o')
+          $('#mini-upload').value='37'
           select('独立 API')
           if(!$('#vision-url').offsetWidth || $('#detail').textContent.includes('经典菜单'))throw Error('model roles')
           $('#vision-url').value='https://vision.example/v1'
@@ -403,6 +405,7 @@ def test_webview2_roundtrip(tmp_path, monkeypatch, tk_host):
         assert not v.tab and v.web_draft=="draft"
         assert v.reasoning_mode=="deep" and v.vars["model"].get()=="demo-custom"
         assert v.vars["vision_model"].get()=="demo-vision" and v.vars["minicpm_enabled"].get()=="1"
+        assert v.vars['minicpm_upload_mib'].get() == '37'
         assert v.review_mode=="always"
         assert v.chat.turns[-1].prompt=="框选翻译第一段"
         assert v.chat.turns[-1].result=="已完成"

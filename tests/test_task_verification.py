@@ -182,6 +182,49 @@ def test_long_plan_keeps_candidates_and_repair_limits_on_resume(tmp_path):
     asyncio.run(run())
 
 
+def test_revision_survives_rollover_and_two_restarts(tmp_path):
+    from skydive_agent.agent.tasks import TaskShelf
+    from skydive_agent.config import ContextConfig
+    from skydive_agent.context.memory import SharedKVCacheMemory32K
+
+    path = tmp_path / 'jobs.db'
+    plan = Plan('整理清单，只生成草稿')
+    plan.steps = ['核对来源', '整理草稿']
+    facts = [f'来源第{i}行' for i in range(40)]
+    plan.facts = facts.copy()
+    updates = ['只取甲组', '改成乙组', '禁止外发，保留原顺序']
+    memory = SharedKVCacheMemory32K('system', ContextConfig(max_tokens=4096, reserve_output_tokens=512))
+    for change in updates:
+        plan.supplement(change)
+        for i in range(20):
+            memory.append_user('evidence ' * 120, task_context=plan.context())
+            memory.append_assistant(f'step {i}')
+            memory.rollover_for_prefill()
+    assert memory.stats()['eviction_events'] > 1
+    assert any(plan.context() in row['content'] for row in memory.messages())
+    runtime = NS(llm=NS(reflect_low_thinking=AsyncMock(return_value=reply(
+        steps=plan.steps, completed=1))), _emit=AsyncMock())
+    for _ in range(2):
+        shelf = TaskShelf(path)
+        if shelf.available():
+            shelf.claim(shelf.available()[0])
+        else:
+            shelf.make(plan.goal, 'auto')
+        shelf.snapshot(plan, None)
+        shelf.close()
+        shelf = TaskShelf(path)
+        job, = shelf.available()
+        shelf.close()
+        plan = Plan(job['goal'])
+        plan.restore(job)
+        asyncio.run(plan.advance(runtime, '重新观察窗口'))
+        state = json.loads(plan.context())
+        assert state['amendments'] == updates and state['goal'] == job['goal']
+        assert not state['completed']
+        assert not state['verified_facts'] and state['facts_to_recheck'] == facts
+        assert not plan.verified_for_learning()
+
+
 def test_bad_repair_plan_never_falls_through_to_execution():
     async def run():
         plan = Plan("整理资料")

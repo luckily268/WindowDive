@@ -25,6 +25,61 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
 
+@pytest.mark.parametrize("outcome", ["failed", "unknown", "needs_input", "choose_file", None])
+def test_non_success_cannot_promote_a_plan_to_completed(outcome):
+    stack = pet_bubbles.Stack()
+    stack.update("task.updated", dict(state="active", task_id="1"), 0)
+    stack.update("task.plan", dict(steps=["检查"], completed=0), 1)
+    stack.update("task.outcome", dict(task_id="1", outcome=outcome), 2)
+    assert stack.items[-1].progress != "已完成"
+
+
+def test_unverified_dispatch_does_not_promise_a_review():
+    stack = pet_bubbles.Stack()
+    stack.update("task.updated", dict(state="active", task_id="1"), 0)
+    stack.update("task.outcome", dict(task_id="1", outcome="executed", reason="unverified"), 1)
+    assert stack.items[0].progress == "已执行 · 未核实"
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_review_requires_pending_and_is_final(pending):
+    from windows.companion import Conversation
+    chat = Conversation(lambda: pytest.fail('review should remain silent'))
+    stack = pet_bubbles.Stack()
+    events = [('task.updated', dict(state='active', task_id='1')),
+              ('task.outcome', dict(task_id='1', outcome='executed', review_pending=pending)),
+              ('task.review', dict(task_id='1', confirmed=False)),
+              ('task.review', dict(task_id='1', confirmed=True))]
+    for now, (kind, data) in enumerate(events):
+        chat.receive(kind, data)
+        stack.update(kind, data, now)
+        if now == 1:
+            assert ('待核实' in stack.items[0].progress) is pending
+    assert chat.turns[0].result != '已完成'
+    assert stack.items[0].progress != '已完成'
+
+
+def test_pet_review_does_not_revive_or_replace_a_result(monkeypatch):
+    from windows import pet_hud
+    clock = Mock(return_value=1.)
+    monkeypatch.setattr(pet_hud, 'time', NS(monotonic=clock))
+    owner = NS(chat=NS(active=None), plan={})
+    hud = pet_hud.PetHUD(owner)
+    hud.finish('pending', '1')
+    hud.review(dict(task_id='2', confirmed=True))
+    assert '待核实' in hud.task_state(1)[0]
+    hud.review(dict(task_id='1', confirmed=False))
+    hud.review(dict(task_id='1', confirmed=True))
+    assert '未核实' in hud.task_state(1)[0]
+    hud.finish('pending', '2')
+    hud.review(dict(task_id='2', confirmed=True))
+    assert hud.task_state(1)[0] == '已完成'
+    hud.finish('pending', '3')
+    clock.return_value = 10.
+    hud.review(dict(task_id='3', confirmed=True))
+    assert hud.task_state(10) is None
+
+
 def test_bubble_review_updates_only_original_task_and_keeps_lifetime():
     stack = pet_bubbles.Stack()
     stack.update("task.updated", dict(state="active", task_id="1"), 0)
@@ -65,6 +120,24 @@ def test_stream_lifetime_and_fifo():
     for i in range(4):
         s.update("say", str(i), 134+i)
     assert [i.text for i in s.items] == ["1", "2", "3"]
+
+
+def test_subtitles_follow_across_displays_and_avoid_click(monkeypatch):
+    b = pet_bubbles.Bubbles(None, 1.25)
+    areas = [(0, 0, 1920, 1040), (-1600, -240, 0, 660), (-1600, -240, 0, 500)]
+    b.present = Mock()
+    b.update('say', '核对当前窗口', 0)
+    for i, area in enumerate(areas):
+        monkeypatch.setattr(pet_bubbles, 'monitor_area', lambda _: area)
+        rect = (600, 300, 900, 600) if not i else (-980, 100, -680, 400)
+        b.tick(rect, i+1)
+        frame, x, y = b.present.call_args.args
+        target = x+frame.width//2, y+frame.height//2
+        b.tick(rect, i+1.1, target=target)
+        frame, x, y = b.present.call_args.args
+        assert area[0] <= x < x+frame.width <= area[2]
+        assert area[1] <= y < y+frame.height <= area[3]
+        assert not (x <= target[0] < x+frame.width and y <= target[1] < y+frame.height)
 
 
 def test_subtitles_fit_negative_monitor(monkeypatch):

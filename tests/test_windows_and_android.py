@@ -553,8 +553,9 @@ class _FakeWin32Env:
 
         class User32:
             def GetCursorPos(self, ptr):
-                move = next(item for item in reversed(env.sent_inputs)
-                            if item["type"] == "mouse" and item["flags"] & win_mod.MOUSEEVENTF_MOVE)
+                move = next((item for item in reversed(env.sent_inputs)
+                             if item["type"] == "mouse" and item["flags"] & win_mod.MOUSEEVENTF_MOVE),
+                            {'dx': 0, 'dy': 0})
                 ptr._obj.x = round(move["dx"] * (env.width - 1) / 65535)
                 ptr._obj.y = round(move["dy"] * (env.height - 1) / 65535)
                 return 1
@@ -692,6 +693,61 @@ def test_click_checks_physical_landing_before_button_down(monkeypatch, failure, 
     res = asyncio.run(WindowsExecutor().execute(cmd, ScreenFrame(b"fake", 320, 180)))
     assert not res.ok and res.error == ("partial_input" if expected else "pointer_moved")
     assert buttons == expected
+
+
+@pytest.mark.parametrize('case', ['own', 'typing', 'chord', 'pointer', 'release'])
+def test_task_activity_guard_between_native_batches(monkeypatch, case):
+    from skydive_agent.actions.local_windows import InputTurn, input_changed
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(win_mod, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(ctypes, 'windll', fake.windll, raising=False)
+    monkeypatch.setattr(win_mod, 'check_windows_uipi_target', lambda *a: (True, ''))
+    user = fake.windll.user32
+    stamp = 100
+    batches = []
+
+    def last(ptr):
+        assert ptr._obj.cbSize == 8
+        ptr._obj.dwTime = stamp
+        return 1
+
+    original = user.SendInput
+    def send(count, arr, size):
+        nonlocal stamp
+        stamp += 1
+        batches.append((count, arr[0].u.ki.dwFlags if arr[0].type == win_mod.INPUT_KEYBOARD else arr[0].u.mi.dwFlags))
+        return original(count, arr, size)
+
+    def interrupt(delay):
+        nonlocal stamp
+        if case != 'own':
+            stamp += 1
+
+    monkeypatch.setattr(user, 'GetLastInputInfo', last, raising=False)
+    monkeypatch.setattr(user, 'SendInput', send)
+    monkeypatch.setattr(win_mod, 'time', SimpleNamespace(sleep=interrupt, perf_counter=time.perf_counter, monotonic=time.monotonic))
+    ex = WindowsExecutor()
+    command = {'pointer': 'click 50 60', 'chord': 'hotkey ctrl+a', 'release': 'drag 50 60 120 100'}.get(case, 'type "' + '测'*40 + '"')
+    if case == 'release':
+        def during_drag(delay):
+            if len(batches) >= 3:
+                interrupt(delay)
+        monkeypatch.setattr(win_mod.time, 'sleep', during_drag)
+    with InputTurn(ex.input_activity).bind():
+        result = asyncio.run(ex.execute(parse_action_line(command), ScreenFrame(b'fake', 320, 180)))
+        assert input_changed() == (case != 'own')
+    assert not input_changed()
+    assert result.ok == (case == 'own')
+    if case == 'chord':
+        assert batches == [(1, 0), (1, win_mod.KEYEVENTF_KEYUP)]
+    elif case == 'pointer':
+        assert len(batches) == 1 and batches[0][1] & win_mod.MOUSEEVENTF_MOVE
+    elif case == 'release':
+        assert len(batches) == 4 and batches[-1] == (1, win_mod.MOUSEEVENTF_LEFTUP)
+    else:
+        assert [n for n, _ in batches] == ([64, 16] if case == 'own' else [64])
+        if case == 'typing':
+            assert result.error == 'partial_input'
 
 
 def test_failure_after_first_unicode_chunk_is_partial_input(monkeypatch):
@@ -1008,6 +1064,8 @@ class _WinClientScriptedLLM:
         elif self.calls == 2:
             yield "right_click 100 70\n"
         elif self.calls == 3:
+            yield 'move 180 100\nmove 240 135\nmove 340 150\n'
+        elif self.calls == 4:
             yield 'type "double check 中文"\n'
         else:
             yield "pen 80 60 240 140 color=coral width=6 ttl=2000\n"
@@ -1027,8 +1085,245 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypatch):
+@pytest.mark.parametrize('case', ['deny', 'teach', 'desktop', 'standby', 'live', 'deny_live', 'update', 'bad_update'])
+def test_windows_startup_consent(monkeypatch, tmp_path, case):
+    import threading
+    import queue
+    import websockets
+    from tkinter import messagebox
+    from unittest.mock import Mock
+
+    app = miniskydive_win
+    client = app.MiniSkydiveWindowsClient.__new__(app.MiniSkydiveWindowsClient)
+    client.ws_url = 'ws://127.0.0.1:8790/v1/session'
+    client.root, client.panel = Mock(), None
+    client.stop_flag, client.ui_queue = threading.Event(), queue.Queue()
+    client.live_on = client.continuous_screen = case in ('live', 'deny_live')
+    client.standby = False
+    client._want_standby = case in ('desktop', 'standby')
+    client._quit_app = Mock()
+    client._apply_live_state = Mock(side_effect=lambda on, **k: setattr(client, 'live_on', on))
+    nonce = '1'*32
+    monkeypatch.setattr(app, 'APP_ROOT', tmp_path)
+    (tmp_path / 'runs').mkdir()
+    ready = tmp_path / 'runs' / ('client-ready-' + nonce)
+    monkeypatch.delenv('WINDIVE_READY_ID', raising=False)
+    if case in ('update', 'bad_update'):
+        monkeypatch.setenv('WINDIVE_READY_ID', nonce)
+    packets, starts, prompts = [], [], []
+
+    class Probe:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def send(self, raw):
+            packets.append(json.loads(raw))
+        async def recv(self):
+            return json.dumps(dict(type='session.created', session='' if case == 'bad_update' else 'probe', data={}))
+
+    def decide(title, text, **options):
+        assert options['default'] == (messagebox.NO if prompts else messagebox.CANCEL)
+        prompts.append(title)
+        assert not starts and ready.exists() == (case == 'update')
+        if len(prompts) == 1:
+            return None if case == 'deny' else case != 'teach'
+        return case in ('standby', 'live')
+
+    monkeypatch.setattr(websockets, 'connect', lambda *a, **kw: Probe())
+    monkeypatch.setattr(messagebox, 'askyesnocancel', decide)
+    monkeypatch.setattr(messagebox, 'askyesno', decide)
+    monkeypatch.setattr(app.threading, 'Thread', lambda **kw: SimpleNamespace(
+        start=lambda: starts.append((client.live_on, client._want_standby, client.continuous_screen))))
+    client.run()
+    if case == 'bad_update':
+        assert not ready.exists() and not prompts and not starts
+        client._quit_app.assert_called_once()
+        return
+    assert len(prompts) == (2 if case in ('desktop', 'standby', 'live', 'deny_live') else 1)
+    if case == 'deny':
+        client._quit_app.assert_called_once()
+        assert not starts
+    else:
+        assert starts == [(case == 'live', case == 'standby', case == 'live')]
+        assert client._teaching_only == (case == 'teach')
+        if case in ('desktop', 'deny_live'):
+            client.panel, client.wake_word = Mock(), True
+            client._post_net = Mock()
+            client._toggle_mic()
+            client._toggle_mic()
+            assert [c.args[1]['type'] for c in client._post_net.call_args_list] == ['live.start', 'live.stop']
+    if case == 'update':
+        hello, = packets
+        assert hello['type'] == 'session.create'
+        assert hello['data'] == dict(mode='dry-run', drive_consent=False, live=False)
+    else:
+        assert not packets
+
+
+@pytest.mark.parametrize('decision', ['approve', 'deny_then_retry', 'teaching_only', 'revoke'])
+def test_windows_reconnect_rejects_previous_input_epoch(tmp_path, monkeypatch, decision, record_property):
+    import websockets
+    from tkinter import messagebox
+    from skydive_agent.actions.local_windows import wire_input_guard
+    from skydive_agent.types import ActionResult
+
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(ctypes, 'windll', fake.windll, raising=False)
+    monkeypatch.setattr(miniskydive_win, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    captures = []
+    def no_capture(**kw):
+        captures.append(len(hellos))
+        raise OSError('screen capture disabled in this test')
+    monkeypatch.setattr(miniskydive_win, 'capture_windows_screen', no_capture)
+    hellos, settings = [], []
+
+    async def run():
+        received, epochs, replies = [], [], []
+        finished = asyncio.Event()
+        activity = lambda: (22, 50, 60)
+
+        async def execute(command, frame):
+            received.append(command.args['text'])
+            return ActionResult(command=command, ok=True)
+
+        def command(epoch, serial, text):
+            cid = f'c_{epoch}_{serial:012d}'
+            return dict(cmd_id=cid, line=f'type "{text}"', mode='drive', input_guard=wire_input_guard(cid, activity))
+
+        async def gateway(ws):
+            hello = json.loads(await ws.recv())['data']
+            initial = json.loads(await ws.recv())
+            hellos.append((hello, initial['type']))
+            epoch = hello['command_epoch']
+            epochs.append(epoch)
+
+            async def send(kind, **data):
+                await ws.send(json.dumps(dict(type=kind, session='reused', data=data)))
+
+            old = command(epochs[0], 1, 'first')
+            if decision == 'teaching_only' or (decision == 'revoke' and len(epochs) == 2):
+                assert hello['teaching_screen'] and not hello['drive_consent'] and hello['mode'] == 'dry-run'
+                await send('session.created', input_turn=False)
+                await asyncio.sleep(.4)
+                await send('computer.commands', cmds=[old])
+                replies.extend(json.loads(await ws.recv())['data']['results'])
+                client.stop_flag.set()
+                finished.set()
+                return
+            if len(epochs) == 2:
+                await send('computer.commands', cmds=[old])
+                await send('session.created', command_epoch=epochs[0], input_turn=True)
+                await send('computer.commands', cmds=[old])
+            await send('session.created', command_epoch=epoch, input_turn=True)
+            if len(epochs) == 1:
+                client._want_standby = True
+                client.standby = True
+                await send('computer.commands', cmds=[old])
+                # Drop the connection once the receiver has acted, without consuming its ACK.
+                async with asyncio.timeout(2):
+                    while not received:
+                        await asyncio.sleep(.005)
+                if decision == 'revoke':
+                    assert json.loads(await ws.recv())['type'] == 'computer.command.results'
+                    client._revoke_control()
+                    await send('computer.commands', cmds=[command(epoch, 2, 'late')])
+                    packet = json.loads(await ws.recv())
+                    assert packet == {'type': 'client.state', 'data': {'drive_consent': False}}
+                    await ws.wait_closed()
+                    record_property('revoke_packet', True)
+                return
+            await send('computer.commands', cmds=[old, command(epoch, 1, 'second')])
+            replies.extend(json.loads(await ws.recv())['data']['results'])
+            await send('session.created', command_epoch=epoch, input_turn=True)
+            await send('computer.commands', cmds=[command(epoch, 3, 'third'), command(epoch, 3, 'third'),
+                                                  command(epoch, 2, 'late')])
+            replies.extend(json.loads(await ws.recv())['data']['results'])
+            client.stop_flag.set()
+            finished.set()
+
+        async with websockets.serve(gateway, '127.0.0.1', 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = miniskydive_win.MiniSkydiveWindowsClient(f'ws://127.0.0.1:{port}/v1/session',
+                                                              max_edge=640, tk_module=_RecordingTk())
+            client._hydrate_saved_settings_to_backend = lambda: settings.append('hydrate')
+            client._sync_runtime_config_from_backend = lambda: None
+            client.executor = SimpleNamespace(input_activity=activity, execute=execute)
+            client._teaching_only = decision == 'teaching_only'
+            job = asyncio.create_task(client._network_main())
+            try:
+                if client._teaching_only:
+                    await asyncio.wait_for(finished.wait(), 4)
+                    await asyncio.wait_for(job, 3)
+                    assert not captures and not received
+                    assert len(replies) == 1 and not replies[0]['ok'] and replies[0]['error'] == 'desktop_control_denied'
+                    return
+                async with asyncio.timeout(6):
+                    while not getattr(client, '_reconnect_request', None) and len(hellos) < 2:
+                        await asyncio.sleep(.02)
+                record_property('unapproved_reconnections', len(hellos) - 1)
+                record_property('unapproved_hydrations', len(settings) - 1)
+                record_property('unapproved_standby', int(len(hellos) > 1 and hellos[1][1] == 'live.standby'))
+                assert len(hellos) == len(settings) == 1
+                request = client._reconnect_request
+                assert request and not client._want_standby and not client._mic_enabled
+                assert client.out_queue is None and not client._send_text('never replay')
+                if decision == 'deny_then_retry':
+                    monkeypatch.setattr(messagebox, 'askyesno', lambda *a, **kw: False)
+                    client._confirm_reconnect(request)
+                    await asyncio.sleep(.35)
+                    assert not request.is_set() and len(hellos) == len(settings) == 1
+                    assert 2 not in captures and received == ['first']
+                monkeypatch.setattr(messagebox, 'askyesno', lambda *a, **kw: True)
+                client._confirm_reconnect(asyncio.Event())  # Stale UI event.
+                await asyncio.sleep(0)
+                assert not request.is_set()
+                client._confirm_reconnect(request)
+                await asyncio.wait_for(finished.wait(), 8)
+                await asyncio.wait_for(job, 3)
+            finally:
+                client.stop_flag.set()
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        assert len(epochs) == 2 and epochs[0] != epochs[1]
+        assert not hellos[0][0].get('auto_approve_tasks')
+        assert hellos[1][1] == 'live.stop' and not hellos[1][0]['live']
+        if decision == 'revoke':
+            assert received == ['first'] and 2 not in captures
+            assert len(replies) == 1 and not replies[0]['ok'] and replies[0]['error'] == 'desktop_control_denied'
+            record_property('post_revoke_inputs', len(received) - 1)
+            return
+        assert hellos[1][0]['drive_consent'] and not hellos[1][0]['auto_approve_tasks']
+        assert received == ['first', 'second', 'third']
+        assert [r['ok'] for r in replies] == [True, True, False, False]
+        assert all(r['error'] == 'input_unverified' for r in replies[2:])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('wire_fault', ['none', 'takeover', 'missing_guard', 'duplicate', 'previous_session',
+                                       'frame_seq', 'window', 'monitor', 'window_dpi', 'size', 'after_move',
+                                       'missing_frame_guard', 'missing_geometry', 'window_rect', 'pid'])
+def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypatch, wire_fault, record_property):
+    from skydive_agent.actions import menu_aim
     fake_win = _FakeWin32Env(640, 360)
+    geometry = dict(window='Test #1', pid=12, monitor=1, window_dpi=96,
+                    window_rect=(0, 0, 640, 360), size=[640, 360])
+    monkeypatch.setattr('skydive_agent.context.layers.desktop_snapshot', lambda: geometry.copy())
+    changes = dict(window='Test #2', monitor=2, window_dpi=144, size=[800, 450], pid=13,
+                   window_rect=(5, 0, 645, 360))
+    if wire_fault == 'after_move':
+        send_input = fake_win.windll.user32.SendInput
+        def switch_window(*args):
+            result = send_input(*args)
+            geometry['window'] = 'Test #3'
+            return result
+        fake_win.windll.user32.SendInput = switch_window
+    menu = menu_aim.Cascade((1,), (100, 70), (50, 50, 300, 350), (50, 60, 300, 80), (300, 60, 450, 310))
+    activity = (1, 100, 70)
+    monkeypatch.setattr(win_mod.WindowsExecutor, 'input_activity', staticmethod(lambda: activity))
+    monkeypatch.setattr(menu_aim, 'discover', lambda origin: menu)
     monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(esc_mod, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(miniskydive_win, "sys", SimpleNamespace(platform="win32"))
@@ -1054,6 +1349,9 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(RawInputStream=FakeRawInputStream))
 
+    played = []
+    monkeypatch.setattr(miniskydive_win.RealtimePlayback, 'submit', lambda self, data: played.append(data))
+
     # Start real Uvicorn server on ephemeral port
     port = _free_port()
     cfg = AppConfig(vad=VADConfig(backend="energy"))
@@ -1071,7 +1369,11 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
     uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(uv_cfg)
-    srv_thread = threading.Thread(target=server.run, daemon=True)
+    server_loop = []
+    async def serve():
+        server_loop.append(asyncio.get_running_loop())
+        await server.serve()
+    srv_thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True)
     srv_thread.start()
 
     # Wait for Uvicorn server readiness
@@ -1093,6 +1395,18 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
     style = fake_win.window_styles[101]
     assert (style & 0x00080000) and (style & 0x00000020) and (style & 0x00000080) and (style & 0x08000000)
 
+    if wire_fault == 'none':
+        try:
+            assert asyncio.run(win_client._probe_update_session())
+            deadline = time.monotonic() + 2
+            while app.state.sessions._app_sessions and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert not app.state.sessions._app_sessions
+            assert not fake_win.sent_inputs and not recording.is_set() and not llm.calls
+        except BaseException:
+            server.should_exit = True
+            srv_thread.join(3)
+            raise
     net_thread = threading.Thread(target=lambda: asyncio.run(win_client._network_main()), daemon=True)
     net_thread.start()
     try:
@@ -1107,9 +1421,32 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
         sessions = list(app.state.sessions._app_sessions.values())
         assert sessions and sessions[0].latest_app_frame is not None
+        assert sessions[0].runtime.auto_approve_tasks is None
         assert win_client.max_edge == 1600, "Windows client must follow /v1/config capture.max_edge"
         assert win_client.jpeg_quality == 82, "Windows client must follow /v1/config capture.jpeg_quality"
         assert not sessions[0].live_on and not recording.is_set()
+        # One-shot audio shares this real socket but never enters the live VAD.
+        from unittest.mock import Mock
+        backend = sessions[0]
+        old_asr = backend._spawn_asr_job
+        backend._spawn_asr_job = Mock()
+        win_client.panel = Mock(ready=True)
+        try:
+            assert win_client._toggle_one_shot()
+            assert recording.wait(2)
+            deadline = time.monotonic() + 2
+            while not backend._ptt_audio and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert len(backend._ptt_audio) == 1920 and not backend.live_on
+            assert win_client._toggle_one_shot()
+            deadline = time.monotonic() + 2
+            while (recording.is_set() or not backend._spawn_asr_job.called) and time.monotonic() < deadline:
+                time.sleep(.01)
+            backend._spawn_asr_job.assert_called_once_with(bytes(1280))
+            assert not recording.is_set() and not backend._ptt_audio and not backend.live_on
+        finally:
+            win_client.panel = None
+            backend._spawn_asr_job = old_asr
         win_client._toggle_mic()
         assert recording.wait(2)
         deadline = time.monotonic() + 2
@@ -1117,10 +1454,109 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
             time.sleep(.02)
         assert sessions[0].live_on
         assert "fresh_frame" in sessions[0].client_capabilities
+        deadline = time.monotonic() + 2
+        while not backend._audio_seq and time.monotonic() < deadline:
+            time.sleep(.01)
+        previous = backend._audio_epoch
+        assert previous and previous == win_client._audio_epoch and backend._audio_seq == 1
+        win_client._toggle_mic()
+        win_client._toggle_mic()
+        deadline = time.monotonic() + 3
+        while (backend._audio_epoch in (None, previous) or not backend._audio_seq) and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert win_client.live_on and backend.live_on and backend._audio_seq == 2
+        assert previous != backend._audio_epoch == win_client._audio_epoch
+        if wire_fault == 'none':
+            from unittest.mock import Mock
+            assert 'live_output_epoch_v1' in backend.client_capabilities
+            captions = Mock()
+            monkeypatch.setattr(win_client, '_show_caption', captions)
+
+            async def probe_output():
+                for kind in ('live.audio', 'say'):
+                    for token in (previous.hex(), None):
+                        await backend.ws.send_text(json.dumps(dict(type=kind, session=backend.session_id,
+                            data=dict(voice_reply=True, text='obsolete', audio_epoch=token, pcm='YWE='))))
+                await backend.emit('live.audio', pcm='YmI=', sample_rate=24000)
+                await backend.emit('say', voice_reply=True, text='current')
+
+            asyncio.run_coroutine_threadsafe(probe_output(), server_loop[0]).result(3)
+            deadline = time.monotonic() + 2
+            while not captions.called and time.monotonic() < deadline:
+                win_client._ui_tick()
+                time.sleep(.01)
+            record_property('old_output', sum(p['pcm'] == 'YWE=' for p in played)
+                            + sum(c.args[0] == 'obsolete' for c in captions.call_args_list))
+            assert [p['pcm'] for p in played] == ['YmI=']
+            captions.assert_called_once_with('current', 7000)
+        # Send an old packet ahead of a fresh one through the same client socket.
+        header = miniskydive_win.MEDIA_HEADER
+        assert win_client._post_net('bytes', header.pack(4, 0, 99) + previous + bytes(1920))
+        assert win_client._post_net('bytes', header.pack(4, 0, 3) + backend._audio_epoch + bytes(1920))
+        deadline = time.monotonic() + 2
+        while backend._audio_seq == 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert backend._audio_seq == 3
 
         # 2. Submit task through the Windows Floating Bar entry widget!
+        assert 'input_turn_v1' in backend.client_capabilities
+        injected = []
+        outcomes = []
+        original_send = backend.ws.send_text
+
+        async def intercept(raw):
+            nonlocal activity
+            packet = json.loads(raw)
+            if packet['type'] == 'computer.commands' and wire_fault in ('duplicate', 'previous_session'):
+                item, = packet['data']['cmds']
+                if item['line'].startswith(('double ', 'type ')):
+                    injected.append(item['line'].split()[0])
+                    if wire_fault == 'previous_session':
+                        packet['session'] = 's_old_connection'
+                    await original_send(json.dumps(packet))
+            if packet['type'] == 'computer.commands' and wire_fault not in ('none', 'duplicate', 'previous_session'):
+                item, = packet['data']['cmds']
+                injected.append(item['line'])
+                if item['line'].startswith('double '):
+                    assert item['input_guard']
+                if wire_fault == 'takeover':
+                    activity = (2, 100, 70)
+                elif wire_fault == 'missing_guard':
+                    del item['input_guard']
+                    raw = json.dumps(packet)
+                elif wire_fault == 'missing_geometry':
+                    geometry.clear()
+                elif wire_fault == 'missing_frame_guard':
+                    del item['frame_guard']
+                    raw = json.dumps(packet)
+                elif wire_fault == 'frame_seq':
+                    item['frame_seq'] += 1
+                    raw = json.dumps(packet)
+                elif wire_fault in changes:
+                    geometry[wire_fault] = changes[wire_fault]
+            if packet['type'] == 'task.outcome':
+                outcomes.append(packet['data'])
+            await original_send(raw)
+
+        monkeypatch.setattr(backend.ws, 'send_text', intercept)
         win_client.entry.insert(0, "执行Windows全链路测试")
         win_client._on_submit_text()
+        if wire_fault not in ('none', 'duplicate', 'previous_session'):
+            deadline = time.monotonic() + 5
+            while not outcomes and time.monotonic() < deadline:
+                win_client._ui_tick()
+                time.sleep(.02)
+            record_property('left_downs', sum(1 for e in fake_win.sent_inputs if e['type'] == 'mouse'
+                                               and e['flags'] & MOUSEEVENTF_LEFTDOWN))
+            record_property('input_events', len(fake_win.sent_inputs))
+            assert injected == ['double 160 90']
+            if wire_fault == 'after_move':
+                assert len(fake_win.sent_inputs) == 1 and fake_win.sent_inputs[0]['flags'] & win_mod.MOUSEEVENTF_MOVE
+            else:
+                assert not fake_win.sent_inputs
+            assert llm.calls == 1
+            assert len(outcomes) == 1 and 'paused' in outcomes[0].values(), outcomes
+            return
 
         # One fresh view per GUI action, followed by the overlay and final reply.
         saw_working_stop_btn = False
@@ -1129,11 +1565,21 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
             win_client._ui_tick()
             if win_client.stop_btn.packed:
                 saw_working_stop_btn = True
-            if llm.calls >= 4 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
+            if llm.calls >= 5 and win_client.state_lbl.kw.get("text") == "LISTENING" and len(tk_rec.created_items) >= 4:
                 break
             time.sleep(0.04)
 
-        assert llm.calls == 4, "Expected separate double click, right click, typing and final confirmation"
+        assert llm.calls == 5, "Expected double click, right click, submenu navigation, typing and confirmation"
+        if wire_fault in ('duplicate', 'previous_session'):
+            assert injected == ['double', 'type']
+            down = [e for e in fake_win.sent_inputs if e['type'] == 'mouse' and e['flags'] & MOUSEEVENTF_LEFTDOWN]
+            text = ''.join(chr(e['scan']) for e in fake_win.sent_inputs if e['type'] == 'key'
+                           and e['flags'] & KEYEVENTF_UNICODE and not e['flags'] & KEYEVENTF_KEYUP)
+            assert (len(down), text.count('double check')) == (2, 1)
+        assert 'menu_aim_v1' in backend.client_capabilities
+        moves = [(round(e['dx'] * 639 / 65535), round(e['dy'] * 359 / 65535))
+                 for e in fake_win.sent_inputs if e['type'] == 'mouse' and e['flags'] & win_mod.MOUSEEVENTF_MOVE]
+        assert moves == [(160, 90), (100, 70), (340, 150)]
         win_client._toggle_mic()
         deadline = time.monotonic() + 2
         while (recording.is_set() or sessions[0].live_on) and time.monotonic() < deadline:
@@ -1584,20 +2030,25 @@ def test_cross_thread_send_is_bound_to_its_original_connection_queue():
     assert new.empty()
     assert old.get_nowait() == ("json", {"synthetic": "message"})
 
-def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
+@pytest.mark.parametrize('approve', [True, False])
+def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch, approve):
     import queue
     import threading
     import websockets
 
     module = _client_module()
     client = module.MiniSkydiveWindowsClient.__new__(module.MiniSkydiveWindowsClient)
+    client._teaching_only = False
     client.ws_url = "ws://valid.example/v1/session"
     client.ui_queue, client.stop_flag = queue.Queue(), threading.Event()
     client.out_queue, client.net_loop = None, None
     client.live_on = False
+    client.panel, client.standby, client.reasoning_mode = None, False, 'auto'
     client.screen_w = client.screen_h = 1
     client._hydrate_saved_settings_to_backend = lambda: None
+    client._sync_runtime_config_from_backend = lambda: None
     intervals = []
+    sent = []
 
     class CleanlyClosingSocket:
         async def __aenter__(self):
@@ -1607,25 +2058,37 @@ def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
             pass
 
         async def send(self, _data):
-            pass
+            sent.append(json.loads(_data)['type'])
 
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            raise StopAsyncIteration
+        async def __aiter__(self):
+            yield json.dumps(dict(type='session.created', session='test', data={}))
 
     async def sleep(duration):
         intervals.append(duration)
         client.stop_flag.set()
 
+    real_sleep = asyncio.sleep
+    async def run():
+        job = asyncio.create_task(client._network_main())
+        async with asyncio.timeout(3):
+            while not client._reconnect_request:
+                await real_sleep(.01)
+            assert client.out_queue is None
+            assert sent == ['session.create', 'live.stop']
+            assert list(client.ui_queue.queue)[-2:] == [('status', 'Reconnecting'),
+                                                      ('reconnect.request', client._reconnect_request)]
+            if approve:
+                client._reconnect_request.set()
+            else:
+                client.stop_flag.set()
+            await job
+
     monkeypatch.setattr(module, "_ensure_loopback_no_proxy", lambda: None)
     monkeypatch.setattr(websockets, "connect", lambda *_a, **_kw: CleanlyClosingSocket())
     monkeypatch.setattr(module.asyncio, "sleep", sleep)
-    asyncio.run(client._network_main())
+    asyncio.run(run())
     assert client.out_queue is None
-    assert intervals == [1.5]
-    assert list(client.ui_queue.queue)[-1] == ("status", "Reconnecting")
+    assert intervals == ([1.5] if approve else [])
 
 
 # === test_windows_capture_config.py ===
