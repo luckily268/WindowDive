@@ -80,7 +80,9 @@ class SessionManager:
                 llm=session_llm,
                 asr=self.base.asr,
                 executor=self.base.executor if self.base._custom_executor else None,
-                history=HistoryStore(cfg.context.runs_dir, session_id=sid),
+                history=HistoryStore(cfg.context.runs_dir, session_id=sid,
+                                     summary_only=self.base.history.summary_only or (
+                                         self.base._resolved_target() == 'windows' and not cfg.agent.dry_run)),
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt
@@ -238,6 +240,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 return JSONResponse({"error": "Windows client only"}, status_code=403)
             incoming = body["minicpm"]
             if (not isinstance(incoming, dict)
+                    or type(incoming.get('upload_mib', 128)) is not int
+                    or not 1 <= incoming.get('upload_mib', 128) <= 1024
                     or any(type(incoming.get(k, False)) is not bool for k in ("enabled", "screen", "background"))
                     or incoming.get("region", "cn") not in ("cn", "global")
                     or not isinstance(incoming.get("api_key", ""), str)):
@@ -248,6 +252,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                             or not key.isprintable() or " " in key):
                 return JSONResponse({"error": "Invalid ModelBest API key"}, status_code=400)
             foreground = MiniCPMConfig(enabled=enabled, api_key=key, region=incoming.get("region", "cn"),
+                                       upload_mib=incoming.get('upload_mib', rt.cfg.minicpm.upload_mib),
                                        screen=enabled and incoming.get("screen", False),
                                        background=enabled and incoming.get("background", False))
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}

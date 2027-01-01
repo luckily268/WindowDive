@@ -112,6 +112,69 @@ def test_layers(tmp_path):
     assert b"abc" not in path.read_bytes() and b"private-image" not in path.read_bytes()
 
 
+def test_memory_opt_out_blocks_read_write_and_legacy_rows(tmp_path):
+    from contextlib import closing
+    m = Layers(tmp_path / 'memory.db')
+    m.save('我喜欢蓝色图表')
+    assert not m.lookup('继续图表，不要保存')
+    assert not m.lookup("continue, don't remember this")
+    m.answer = '别保存 HiddenAnswer'
+    m.apps.add('别保存 HiddenApp')
+    m.save('整理图表')
+    m.save("don't save HiddenGoal")
+    assert b'Hidden' not in m.path.read_bytes()
+    with closing(m.connect()) as db, db:
+        db.execute('INSERT INTO memory VALUES (?,?,?,?,?)', ('episode', '旧图表', '禁止记录 HiddenLegacy', 1, time.time()))
+    assert 'Hidden' not in Layers(m.path).lookup('继续图表')
+
+
+def test_memory_retention_and_snapshot_clear(tmp_path, monkeypatch):
+    from contextlib import closing
+    m = Layers(tmp_path / 'memory.db')
+    monkeypatch.setattr(Layers, 'limits', {'episode': 2, 'preference': 1, 'app': 1})
+    m.save('我喜欢蓝色图表')
+    m.save('整理资料 OldMarker')
+    m.save('整理资料 NewMarker')
+    m.save('整理资料 LastMarker')
+    with closing(m.connect()) as db:
+        assert db.execute('SELECT count(*) FROM memory').fetchone()[0] == 3
+    assert b'OldMarker' not in m.path.read_bytes()
+    assert 'preference' in m.lookup('图表')
+    count, version = m.snapshot()
+    assert count == 3
+    Layers(m.path).save('整理资料 LastMarker')
+    assert not m.clear_if_current(version)
+    assert 'LastMarker' in m.lookup('整理资料')
+    assert m.clear_if_current(m.snapshot()[1])
+    assert not Layers(m.path).lookup('继续整理资料')
+    assert b'LastMarker' not in m.path.read_bytes()
+
+
+def test_memory_clear_in_another_process_invalidates_old_writer(tmp_path):
+    import subprocess
+    import sys
+    path = tmp_path / 'memory.db'
+    reader = Layers(path)
+    reader.save('整理图表 OldMarker')
+    reader.matches = reader.lookup('图表')
+    assert 'OldMarker' in reader.matches and reader.recall_current()
+    subprocess.run([sys.executable, '-c', '''
+import sys
+from pathlib import Path
+from skydive_agent.context.layers import Layers
+owner = Layers(Path(sys.argv[1]))
+assert owner.clear_if_current(owner.snapshot()[1])
+owner.save('FreshMarker')
+''', str(path)], check=True, timeout=20)
+    assert not reader.recall_current() and not reader.matches
+    reader.save('LateMarker', ['OldMarker'])
+    assert b'OldMarker' not in path.read_bytes() and b'LateMarker' not in path.read_bytes()
+    reader.begin()
+    assert 'FreshMarker' in reader.lookup('FreshMarker') and reader.recall_current()
+    reader.save('NewMarker')
+    assert 'NewMarker' in Layers(path).lookup('NewMarker')
+
+
 def test_progress_stays_visible():
     s = Stack()
     s.update("task.updated", {"task_id":"a", "state":"active"}, 0)
@@ -253,6 +316,8 @@ def test_completed_plan_learns_locally(tmp_path, persistent, dry, expected):
             yield 'done "checked"\n'
 
         async def reflect_low_thinking(self, messages):
+            if messages[0]['content'].startswith('Audit the desktop'):
+                return LLMCallResult('{"observations":["两份报价","已核对差价"],"missing":"","blocked":false}')
             return LLMCallResult('{"task_completed":true,"should_continue":false,"next_action_plan":""}')
 
     async def run():
@@ -270,6 +335,7 @@ def test_completed_plan_learns_locally(tmp_path, persistent, dry, expected):
             plan.advance = AsyncMock()
             plan.steps = ["搜索", "比较"]
             plan.operations = ["find_items", "compare_items"]
+            plan.review_required = True
             result = await rt.submit_text(goal, wait=True)
             assert result["status"] == "completed"
             found, errors = agent_skills.discover()

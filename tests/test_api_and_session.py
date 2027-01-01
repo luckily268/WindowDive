@@ -258,6 +258,17 @@ def _load_proxy_module():
     return mod
 
 
+def test_named_session_inherits_private_history_in_dry_run(tmp_path: Path) -> None:
+    from skydive_agent.api.server import SessionManager
+
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.agent.dry_run = True
+    base = SkyDiveRuntime(cfg, llm=_SessionMockLLM(), asr=MockASR(),
+                          history=HistoryStore(tmp_path, session_id='base', summary_only=True))
+    assert SessionManager(base).get('child').history.summary_only
+
+
 def test_api_multi_session_isolation(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.context.runs_dir = str(tmp_path / "runs")
@@ -520,9 +531,11 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
                             "ts": 0.3,
                             "data": {"results": [{"cmd_id": c["cmd_id"], "ok": True, "at": 0.3}]},
                         })
-                if ev["type"] == "task.updated" and ev["data"]["state"] == "done":
+                if ev["type"] == "task.updated" and ev["data"]["state"] != "active":
                     break
 
+            # Only the initial frame was sent. A command ACK cannot verify the edit.
+            assert ev["type"] == "task.updated" and ev["data"]["state"] == "stopped"
             assert seen_cmds == ["click 400 250", 'type "hi"', 'done "typed"']
             assert "clock.report" in seen_types
 
@@ -558,9 +571,10 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
                             "ts": 1.6,
                             "data": {"results": [{"cmd_id": c["cmd_id"], "ok": True, "at": 1.6}]},
                         })
-                if ev["type"] == "task.updated" and ev["data"]["state"] == "done" and ev["data"]["task_id"] == "2":
+                if ev["type"] == "task.updated" and ev["data"]["state"] != "active" and ev["data"]["task_id"] == "2":
                     break
 
+            assert ev["type"] == "task.updated" and ev["data"]["state"] == "stopped"
             assert got_transcript is True
             assert asr.calls == 1
 

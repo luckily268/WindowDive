@@ -200,7 +200,8 @@
  }
  function restoreButton(job){
    const label=job.id===current.confirm?'已核对，确认恢复':job.reason==='已交给你操作'?'交还 AI':'继续执行'
-   return btn(label,()=>post('resume',job.id),'pill primary')
+   const revision=current.clearToken
+   return btn(label,()=>post('resume',job.id,{revision}),'pill primary')
  }
  function activityCard(v){
    const p=v.plan, g=p.progress
@@ -370,7 +371,7 @@
          task.append(history)
        }
        if(job.inflight)task.append(el('p','mint','请先核对上次操作 · '+job.inflight))
-       const controls=row(btn('移除',()=>confirmAction('移除任务',job.goal,()=>post('discard',job.id))))
+       const controls=row(btn('移除',()=>confirmAction('移除任务',job.goal,()=>post('discard',job.id,{revision:v.clearToken}))))
        if(rows===v.saved&&!v.busy)controls.append(restoreButton(job))
        task.append(controls)
      }
@@ -433,6 +434,9 @@
    detail.append(info)
    segment('ModelBest 服务区',['国内','国际'],draft,'region',()=>{miniKey.value=''})
    const miniKey=password('MiniCPM-o 5.5 密钥','Windows 加密保存')
+   const upload=field('本次连接上传限额 · MiB（1–1024）',c.minicpm_upload_mib||'128')
+   Object.assign(upload,{id:'mini-upload',type:'number',min:'1',max:'1024',step:'1',required:true})
+   detail.append(el('p','','重新开麦不重置。仅限 MiniCPM 实时上传，不是费用上限。'))
    const speaker={on:current.miniSpeaker!==false}
    toggle('MiniCPM-o 语音播报',speaker,'on',()=>post('miniSpeaker',speaker.on))
    detail.append(el('p','','立即生效。关闭后仍可说话、看字幕和执行任务。'))
@@ -476,12 +480,14 @@
    update()
    saveButton(()=>{
      const mini=draft.voice===1,independent=!dialect&&!!draft.vision
+     if(mini&&!upload.reportValidity())return
      if(mini&&(c.device_target!=='windows'||c.asr_mode!=='local'))return notify('请先在语音与控制中选择 Windows 和本地识别')
      if(!url.value.trim()||!model.value.trim())return notify('请填写接口地址和模型名称')
      if(independent&&(!visualUrl.value.trim()||!visualModel.value.trim()))return notify('请填写视觉地址和模型名称')
      if(url.value.trim()!==c.url&&!key.value.trim()&&!current.preview)return notify('更换接口地址时请同时填写对应的新密钥')
      const data={dialect:voices[dialect],model:model.value.trim(),url:url.value.trim(),token:key.value,thinking_mode:['auto','on','off'][draft.think],
        minicpm_enabled:String(+mini),minicpm_background:String(+(mini&&draft.background)),
+       ...(mini?{minicpm_upload_mib:String(upload.valueAsNumber)}:{}),
        minicpm_screen:String(+(mini&&draft.screen)),minicpm_region:draft.region?'global':'cn',
        vision_enabled:String(+independent),vision_url:visualUrl.value.trim(),vision_model:visualModel.value.trim(),
        vision_api_key:independent?visualKey.value:'',minicpm_api_key:mini?miniKey.value:''}
@@ -623,6 +629,7 @@
        b.dataset.skill=s.id
        const label=el('span','',s.name);label.append(el('small','',s.desc))
        b.append(svg(guide?'star':'grid'),label,el('small',s.enabled?'mint':'',s.enabled?'停用':'启用'));detail.append(b)
+       if(s.draft)detail.append(btn('审阅本地草稿',()=>post('reviewDraft',{id:s.id,digest:s.draft}),'pill'))
        if(s.enabled&&s.canCheck){
          const [status,names]=current.mcpStatus[s.id]||['',[]]
          const test=btn(current.checkingMcp===s.id?'检测中…':'测试连接',()=>post('checkMcp',s.id))

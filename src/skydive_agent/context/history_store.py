@@ -12,10 +12,13 @@ so the Slow Planner/Verifier can inspect earlier actions AND earlier screens on 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -262,14 +265,58 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
     return {**base_res, "keyword": " ".join(cleaned).strip()}
 
 
+if os.name == 'nt':
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    from hashlib import sha256
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.restype = wt.HANDLE
+    kernel.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+    kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = [wt.HANDLE]
+
+
+@contextmanager
+def _archive_lock(directory, key):
+    if os.name != 'nt':
+        import fcntl
+        with (directory / '.summary.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+        return
+
+    # Let Windows wake waiting writers instead of racing a polling loop.
+    handle = kernel.CreateMutexW(None, False, 'Global\\WindowDive.Summary.' + key)
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        result = kernel.WaitForSingleObject(handle, 250)
+        if result == 258:
+            raise TimeoutError('Summary archive busy')
+        if result not in (0, 128):  # acquired or abandoned by a terminated writer
+            raise ct.WinError(ct.get_last_error())
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class HistoryStore:
+    SUMMARY_LIMIT = 4 * 1024 * 1024
+    SUMMARY_TOTAL_LIMIT = 64 * 1024 * 1024
+    SUMMARY_BLOCK = 64 * 1024
+
     def __init__(
         self,
         runs_dir: str | Path = "runs",
         session_id: str | None = None,
         *,
         include_legacy_sessions: bool = False,
+        summary_only: bool = False,
     ):
+        self.summary_only = summary_only
         self.session_id = session_id or (
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         )
@@ -285,6 +332,12 @@ class HistoryStore:
             (base_runs / self.session_id / "frames").mkdir(parents=True, exist_ok=True)
         self.runs_root = base_runs
         self.session_dir = base_runs / self.session_id
+        self._archive_key = None
+        self._budget_key = None
+        self._last_complete_event_file = None
+        if summary_only and os.name == 'nt':
+            self._archive_key = sha256(os.fsencode(os.path.normcase(self.session_dir.resolve()))).hexdigest()
+            self._budget_key = 'Budget.' + sha256(os.fsencode(os.path.normcase(base_runs.resolve()))).hexdigest()
         self.frames_dir = self.session_dir / "frames"
         self.history_path = self.session_dir / "history.txt"
         self.events_path = self.session_dir / "events.jsonl"
@@ -317,10 +370,20 @@ class HistoryStore:
         return max_seq
 
     def _append_line(self, line: str) -> None:
+        if self.summary_only:
+            return
         with self.history_path.open("a", encoding="utf-8") as fh:
             fh.write(line.rstrip("\n") + "\n")
 
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
+        if self.summary_only and kind not in ('task_timing', 'task_outcome', 'eviction', 'minicpm_usage'):
+            # Keep evidence and latency, never free text, arguments, or paths.
+            fields = {k: v for k, v in fields.items() if k in {
+                'step', 'elapsed_ms', 'first_action_ms', 'ttft_ms', 'outcome', 'blocked', 'exit_code',
+                'matched_lines', 'attached_frames', 'results'}}
+            if 'results' in fields:
+                fields['results'] = [{k: v for k, v in row.items() if k in {
+                    'verb', 'ok', 'simulated', 'elapsed_ms', 'effect_verified'}} for row in fields['results']]
         self._event_seq += 1
         t = ts if ts is not None else time.time()
         rec = {
@@ -332,10 +395,156 @@ class HistoryStore:
             "kind": kind,
             **fields,
         }
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        if self.summary_only:
+            self._append_summary(line.encode('utf8'))
+        else:
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+
+    @contextmanager
+    def _summary_lock(self):
+        # Lock the archive, not the event file that rotation replaces.
+        if not self.summary_only:
+            raise PermissionError('Not a desktop summary')
+        with _archive_lock(self.session_dir, self._archive_key):
+            if self.events_path.is_symlink():
+                raise PermissionError('Unexpected event link')
+            yield self.session_dir / '.summary.disabled'
+
+    @staticmethod
+    def _file_identity(path):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        return st.st_size, st.st_mtime_ns, st.st_ino
+
+    def _summary_version(self, disabled):
+        return self._file_identity(self.events_path), self._file_identity(disabled)
+
+    def _summary_tail(self, size, limit):
+        if not size:
+            return b''
+        with self.events_path.open('rb') as stream:
+            if size > limit:
+                stream.seek(size - limit - 1)
+                stream.readline(limit + 1)
+            return stream.read(limit)
+
+    def _reserved(self, size):
+        return ((size + self.SUMMARY_BLOCK - 1) // self.SUMMARY_BLOCK) * self.SUMMARY_BLOCK
+
+    def _summary_capacity(self):
+        # Only count direct session archives. Never modify siblings or traverse links.
+        remaining = self.SUMMARY_TOTAL_LIMIT
+        with os.scandir(self.runs_root) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False) or Path(entry.path) == self.session_dir:
+                    continue
+                if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                    continue
+                info = self._file_identity(Path(entry.path) / 'events.jsonl')
+                if info:
+                    remaining -= self._reserved(info[0])
+                    if remaining <= 0:
+                        return 0
+        return min(self.SUMMARY_LIMIT, remaining // self.SUMMARY_BLOCK * self.SUMMARY_BLOCK)
+
+    def _append_summary(self, line):
+        if len(line) > self.SUMMARY_LIMIT:
+            return
+        with self._summary_lock() as disabled:
+            events, off = self._summary_version(disabled)
+            if off:
+                return
+            size = events[0] if events else 0
+            # The current file size implicitly reserves its last partial block.
+            # Only allocation needs a root lock, held until the new size is visible.
+            reserved = min(self.SUMMARY_LIMIT, self._reserved(size))
+            if size + len(line) + 1 <= reserved or reserved == self.SUMMARY_LIMIT:
+                self._write_summary(events, line, reserved)
+                return
+            if self.session_dir == self.runs_root:
+                return
+            with _archive_lock(self.runs_root, self._budget_key):
+                capacity = self._summary_capacity()
+                if len(line) <= capacity:
+                    self._write_summary(events, line, capacity)
+
+    def _write_summary(self, events, line, limit):
+        size = events[0] if events else 0
+        if size + len(line) <= limit:
+            # Only trust a complete line we wrote ourselves to this exact file version.
+            separator = b''
+            if size and events != self._last_complete_event_file:
+                with self.events_path.open('rb') as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b'\n':
+                        separator = b'\n'
+            if size + len(separator) + len(line) <= limit:
+                with self.events_path.open('ab') as stream:
+                    stream.write(separator + line)
+                self._last_complete_event_file = self._file_identity(self.events_path)
+                return
+        # Leave headroom so a long task does not rewrite the file every step.
+        tail = self._summary_tail(size, min(limit // 2, limit - len(line)))
+        temp = tempfile.NamedTemporaryFile(dir=self.session_dir, delete=False)
+        pending = Path(temp.name)
+        try:
+            with temp:
+                temp.write(tail[:tail.rfind(b'\n') + 1])
+                temp.write(line)
+            pending.replace(self.events_path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def summary_review(self):
+        with self._summary_lock() as disabled:
+            version = self._summary_version(disabled)
+            size = version[0][0] if version[0] else 0
+            raw = self._summary_tail(size, self.SUMMARY_LIMIT)
+            capacity = self._summary_capacity()
+        recent = []
+        for line in reversed(raw.splitlines()):
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get('kind') != 'task_timing':
+                continue
+            status = row.get('status')
+            state = status if status in ('paused', 'interrupted', 'stopped', 'error', 'executed') else 'unverified'
+            if row.get('source') == 'idle_review' and status == 'confirmed':
+                state = 'confirmed'
+            stamp = row.get('ts_str')
+            if not isinstance(stamp, str) or not _FULL_DT_RE.fullmatch(stamp):
+                continue
+            recent.append(dict(time=stamp[:19], state=state))
+            if len(recent) == 8:
+                break
+        return dict(enabled=not version[1], size=size, recent=recent, capacity=capacity), version
+
+    def change_summary(self, version, enabled, allowed):
+        with self._summary_lock() as disabled:
+            if self._summary_version(disabled) != version:
+                return 'stale'
+            if not allowed():
+                return 'unavailable'
+            if enabled is None:
+                self.events_path.unlink(missing_ok=True)
+                return 'cleared'
+            if enabled == (version[1] is None):
+                return 'stale'
+            if enabled:
+                disabled.unlink(missing_ok=True)
+                return 'enabled'
+            disabled.touch(exist_ok=False)
+            return 'disabled'
 
     def save_frame(self, frame: ScreenFrame, *, label: str = "frame") -> ScreenFrame:
+        if self.summary_only:
+            return frame
         stamp = datetime.fromtimestamp(frame.ts).strftime("%Y%m%d_%H%M%S_%f")[:-3]
         ext = "png" if "png" in frame.mime_type.lower() else "jpg"
         fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
@@ -415,6 +624,10 @@ class HistoryStore:
             decision=decision.model_dump(),
         )
 
+    def log_minicpm_usage(self, usage):
+        self._append_event('minicpm_usage', **{key: int(getattr(usage, key)) for key in (
+            'attempted_bytes', 'sent_bytes', 'audio_b64_bytes', 'video_b64_bytes', 'media_units', 'blocked')})
+
     def log_timing(self, source, status, timing):
         self._append_event("task_timing", source=source, status=status, **timing)
 
@@ -477,6 +690,8 @@ class HistoryStore:
         )
 
     def read_tail(self, max_lines: int = 40) -> str:
+        if self.summary_only:
+            return ''
         if not self.history_path.exists():
             return ""
         lines = self.history_path.read_text(encoding="utf-8").splitlines()
@@ -521,6 +736,8 @@ class HistoryStore:
 
     def _all_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
         """Return chronological entries from this timeline (and recent sibling sessions when unified)."""
+        if self.summary_only:
+            return []
         if not self.include_legacy_sessions or not self.runs_root.is_dir():
             return self._parse_entries_from_file(self.history_path, self.session_dir)
 

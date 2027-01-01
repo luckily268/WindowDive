@@ -17,7 +17,7 @@ HOST = Path(__file__).parent / "liquid" / "out" / "LiquidPanel.exe"
 MODES = ("auto", "speed", "standard", "deep", "autonomous")
 TABS = ("对话", "任务", "设置")
 FIELDS = {"vision_enabled", "vision_url", "vision_model", "model", "url", "dialect", "thinking_mode", "asr_mode", "wake_word", "device_target",
-          "minicpm_enabled", "minicpm_region", "minicpm_screen", "minicpm_background",
+          "minicpm_enabled", "minicpm_region", "minicpm_screen", "minicpm_background", "minicpm_upload_mib",
           "virtual_cursor", "capture_max_edge", "capture_jpeg_quality", "auto_update_check"}
 SECRETS = {"vision_api_key", "token", "asr_api_key", "minicpm_api_key"}
 ENV = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
@@ -70,6 +70,7 @@ def snapshot(v):
                 checkingMcp=v.mcp_checking,
                 mcpStatus={k: value[1:] for k, value in v.mcp_status.items()},
                 skills=[dict(id=skill_id(item), name=item.manifest.name, enabled=item.enabled,
+                             draft=item.digest if getattr(item, 'learned', False) else None,
                              canCheck=getattr(item.manifest, "tool", "") not in ("", "playwright"),
                              desc="、".join(item.manifest.prefixes)) for item in v.skills],
                 installing=v.skill_installing, errors=v.skill_errors)
@@ -348,7 +349,7 @@ class LiquidPanel:
             v.chat.notice = ""
         elif a == "clearSaved" and not v.preview and isinstance(val, str):
             v.clear_saved_tasks(val)
-        elif a in ("resume", "discard") and any(
+        elif a in ("resume", "discard") and event.get('revision', '') == v.clear_token and any(
                 x["id"] == val for x in v.saved_tasks+v.queued_tasks):
             v.manage_task(val, a == "discard")
         elif a == "amend":
@@ -422,6 +423,12 @@ class LiquidPanel:
                         setup.delete()
         elif a == "skills":
             v.reload_skills()
+        elif a == 'reviewDraft' and isinstance(val, dict):
+            for item in v.skills:
+                if (getattr(item, 'learned', False) and skill_id(item) == val.get('id')
+                        and item.digest == val.get('digest')):
+                    v.review_draft(item)
+                    break
         elif a in ("skill", "checkMcp"):
             for item in v.skills:
                 if skill_id(item) == val:

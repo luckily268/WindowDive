@@ -247,6 +247,10 @@ def test_private_browser_actions_become_local_guide(tmp_path, monkeypatch):
     rt._resume_event.set()
     asyncio.run(plan.advance(rt))
     assert not plan.denied and plan.calls == 3
+    assert not agent_skills.learn(plan, 'completed')
+    rt.llm.reflect_low_thinking = AsyncMock(return_value=SimpleNamespace(content=json.dumps(
+        dict(observations=['已看到目标编号', '截图与编号匹配'], missing='', blocked=False))))
+    assert asyncio.run(plan.review(rt, '已读取截图', None, '')) == ('', False)
     folder = agent_skills.learn(plan, "completed")
     raw = (folder / "SKILL.md").read_text("utf8")
     assert "playwright.navigate → playwright.find → playwright.capture_element" in raw

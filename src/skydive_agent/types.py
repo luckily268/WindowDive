@@ -63,6 +63,12 @@ class ActionResult:
     finished_at: float = field(default_factory=time.time)
     # Local monotonic time when the executor started waiting for the UI after dispatch.
     settle_started: float | None = None
+    # Native observation of this command's effect, independent of dispatch success.
+    effect_verified: bool = False
+
+    @property
+    def verified(self) -> bool:
+        return self.ok is True and self.effect_verified is True and not self.simulated
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +79,7 @@ class ActionResult:
             "error": self.error,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "simulated": self.simulated,
+            **({"effect_verified": True} if self.verified else {}),
             "ts": format_ts(self.finished_at),
         }
 

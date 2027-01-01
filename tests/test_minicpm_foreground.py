@@ -1,11 +1,15 @@
 """Offline coverage of the Windows duplex harness and independent service routing."""
 import asyncio
 import json
+import os
+import sys
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
@@ -44,6 +48,10 @@ def test_config_privacy(tmp_path):
         assert res.status_code == 200
         assert all(x not in res.text for x in ("mini-secret", "vision-secret"))
         assert res.json()["vision"]["has_api_key"] and res.json()["minicpm"]["background"]
+        for invalid in (True, 0, 1025, '1', 1.1):
+            assert client.post('/v1/config', json={'minicpm': {'upload_mib': invalid}}).status_code == 400
+        settings['minicpm']['upload_mib'] = 3
+        assert client.post('/v1/config', json=settings).json()['minicpm']['upload_mib'] == 3
         assert client.post("/v1/config", json=dict(minicpm={"enabled": False},
                                                    vision={"enabled": False})).status_code == 200
         assert not cfg.minicpm.api_key and not cfg.llm.vision.api_key
@@ -84,6 +92,8 @@ class Socket:
         self.input = asyncio.Queue()
         self.connect = AsyncMock()
         self.close = AsyncMock()
+        self.revoke = Mock()
+        self.discard_media = Mock()
         self.push_frame = AsyncMock()
         self.push_audio_24k = AsyncMock()
         self.tool_result = AsyncMock()
@@ -124,6 +134,186 @@ async def until(condition):
             await asyncio.sleep(.01)
 
 
+@pytest.mark.parametrize('background', [True, False])
+def test_teaching_fences_foreground_and_cloud(tmp_path, monkeypatch, background):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=background)
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        s._start_task = AsyncMock()
+        try:
+            await fg.wake_request('教我')
+            await fg.wake_request('打开计算器')
+            await fg._dispatch('windive_task', {}, fg.turn)
+            assert not s._wire_executor._local_executor.return_value.executed
+            s._start_task.assert_not_called()
+            assert fg.active()
+            await fg.wake_request('你来做')
+            assert not s._wire_executor._local_executor.return_value.executed
+            await fg.wake_request('打开计算器')
+            assert len(s._wire_executor._local_executor.return_value.executed) == 1
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['late_tool', 'approval_tool', 'queued_capture', 'missing_frame'])
+def test_foreground_async_boundaries(tmp_path, monkeypatch, case):
+    from skydive_agent.api.minicpm import MiniCPMForeground, MiniCPMError
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True, external=case == 'queued_capture')
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        fg._new_turn()
+        fg.transcribed.set()
+        fg.phrase, fg.expires = '查看屏幕', float('inf')
+        try:
+            if case == 'missing_frame':
+                s._capture_local_target.return_value = None
+                fg.pcm.extend(bytes(48000))
+                with pytest.raises(MiniCPMError, match='捕获失败'):
+                    await asyncio.wait_for(fg._send_media(), .5)
+                fg.client.push_audio_24k.assert_not_awaited()
+            elif case == 'queued_capture':
+                async def delayed(fn, *args, **kwargs):
+                    s._foreground_consent = None
+                    return fn(*args, **kwargs)
+                with monkeypatch.context() as patch:
+                    patch.setattr(asyncio, 'to_thread', delayed)
+                    await fg._dispatch('inspect_screen', {}, fg.turn)
+                s._capture_local_target.assert_not_called()
+            else:
+                async def delayed(*args):
+                    if case == 'late_tool':
+                        fg._new_turn()
+                    else:
+                        fg._permission = lambda: True
+                    return 'old result'
+                fg._dispatch = delayed
+                await fg._tool(dict(name='windive_task', arguments={}, call_id='old'), fg.turn)
+                fg.client.tool_result.assert_not_awaited()
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['capture', 'scale', 'external', 'buffer', 'output', 'notification'])
+def test_local_approval_cycle_fences_old_media(tmp_path, monkeypatch, case):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True, external=case == 'external')
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg, rt = s.foreground, s.runtime
+        fg._new_turn()
+        fg.transcribed.set()
+        fg.phrase, fg.expires = '查看屏幕', float('inf')
+        rt.plan = Plan('local confirmation')
+        rt.llm = SimpleNamespace(describe_screen=AsyncMock(return_value='old pixels'))
+        rt._downscale_frame = lambda frame, *_: frame
+        fg.pcm.extend(b'ab' * 24000)
+        fg._queue('old notification')
+        current = fg._output_guard(fg.turn)
+        old_thread = asyncio.to_thread
+        crossed = asyncio.Event()
+
+        async def cycle():
+            prompt = asyncio.create_task(rt.plan.confirm(rt, 'local only'))
+            await until(lambda: rt.plan.pending or prompt.done())
+            assert rt.plan.respond('拒绝') and not await prompt
+            assert not fg._permission() and fg.active()
+            crossed.set()
+
+        async def interleave(fn, *args, **kwargs):
+            if not crossed.is_set() and fn == (rt._downscale_frame if case == 'scale' else fg._capture_if_allowed):
+                await cycle()
+            return await old_thread(fn, *args, **kwargs)
+
+        worker = None
+        try:
+            monkeypatch.setattr(asyncio, 'to_thread', interleave)
+            if case in ('capture', 'scale'):
+                worker = asyncio.create_task(fg._send_media())
+                await until(crossed.is_set)
+                await asyncio.sleep(.08)
+                if worker.done():
+                    await worker
+                if case == 'capture':
+                    s._capture_local_target.assert_not_called()
+                fg.client.push_frame.assert_not_awaited()
+                fg.client.push_audio_24k.assert_not_awaited()
+                fg.pcm.extend(b'cd' * 24000)
+                await until(lambda: fg.client.push_audio_24k.called)
+                fg.client.push_audio_24k.assert_awaited_once_with(b'cd' * 24000)
+            elif case == 'external':
+                await fg._dispatch('inspect_screen', {}, fg.turn)
+                assert crossed.is_set()
+                rt.llm.describe_screen.assert_not_awaited()
+            else:
+                await cycle()
+                if case == 'buffer':
+                    assert not fg.pcm
+                elif case == 'notification':
+                    assert fg.updates.empty()
+                else:
+                    assert not current() and fg._output_guard(fg.turn)()
+        finally:
+            if worker:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['capture', 'update', 'revision', 'approval'])
+def test_foreground_rechecks_after_wait(tmp_path, monkeypatch, case):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        assert fg.active()
+        worker = asyncio.create_task(fg._send_media() if case == 'capture' else fg._send_updates())
+        try:
+            await asyncio.sleep(0)
+            if case in ('capture', 'update'):
+                s._foreground_consent = None
+            if case == 'capture':
+                fg.pcm.extend(bytes(48000))
+            else:
+                fg._queue('old receipt')
+                if case == 'revision':
+                    fg._new_turn()
+                if case == 'approval':
+                    fg._permission = lambda: True
+            await asyncio.sleep(.08)
+            s._capture_local_target.assert_not_called()
+            fg.client.push_audio_24k.assert_not_awaited()
+            fg.client.notify.assert_not_awaited()
+            if case in ('revision', 'approval'):
+                fg._permission = lambda: False
+                fg._queue('new receipt')
+                await until(lambda: fg.client.notify.called)
+                fg.client.notify.assert_awaited_once_with('new receipt')
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            await finish(s)
+
+    asyncio.run(run())
+
+
 def test_standby_and_stream_lifecycle(tmp_path, monkeypatch):
     async def run():
         s, consent = await setup(tmp_path, monkeypatch, screen=True)
@@ -140,6 +330,7 @@ def test_standby_and_stream_lifecycle(tmp_path, monkeypatch):
         await s.handle_binary(MEDIA_HEADER.pack(2, 0, 1) + bytes(48000))
         await until(lambda: client.push_audio_24k.called and client.notify.called)
         client.push_frame.assert_awaited_once_with(b"screen")
+        await fg.wake_request('你好')
         s.ws.send_text.reset_mock()
         for event in [dict(type="text", text="你好"), dict(type="audio", pcm=b"aa"), dict(type="done")]:
             client.input.put_nowait(event)
@@ -151,6 +342,152 @@ def test_standby_and_stream_lifecycle(tmp_path, monkeypatch):
         client.close.assert_awaited_once()
         assert not s.foreground and not fg.frame and not fg.pcm
         await finish(s)
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != 'win32' or os.getenv('WINDOWDIVE_MEDIA_SOAK') != '1',
+                    reason='opt-in accelerated 128 MiB local WebSocket replay per mode')
+@pytest.mark.parametrize('video', [False, True], ids=['audio', 'omni'])
+def test_media_session_budget(tmp_path, monkeypatch, record_property, video):
+    import base64
+    import inspect
+    import psutil
+    import websockets
+    from skydive_agent.llm.minicpm import MiniCPMClient
+    from test_live_minicpm import card
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=video)
+        monkeypatch.setattr('skydive_agent.api.minicpm.MiniCPMClient', MiniCPMClient)
+        image = card('1638')
+        s._capture_local_target = lambda **kw: ScreenFrame(image, 512, 320, kw['seq'])
+        dial = websockets.connect
+        process = psutil.Process()
+        initial = process.memory_info()
+        total = units = audio = images = connections = 0
+        finished = asyncio.Event()
+
+        async def gateway(ws):
+            nonlocal total, units, audio, images, connections
+            connections += 1
+            async for raw in ws:
+                total += len(raw.encode())
+                event = json.loads(raw)
+                if event['type'] == 'session.init':
+                    await ws.send(json.dumps(dict(type='session.created')))
+                    continue
+                assert event['type'] == 'input.append'
+                data = event['input']
+                units += 1
+                assert data['input_id'] == f'u{units}'
+                audio += len(data['audio_base64'])
+                frames = data.get('video_frames', [])
+                assert len(frames) == int(video)
+                if video:
+                    assert base64.b64decode(frames[0], validate=True) == image
+                    images += len(frames[0])
+            finished.set()
+
+        async with websockets.serve(gateway, '127.0.0.1', 0, subprotocols=['map.realtime']) as server:
+            port = server.sockets[0].getsockname()[1]
+            async def local(url, *, additional_headers, **options):
+                assert additional_headers == {'Authorization': 'Bearer fake'}
+                if 'proxy' in inspect.signature(dial).parameters:
+                    options['proxy'] = None
+                return await dial(f'ws://127.0.0.1:{port}', **options)
+            monkeypatch.setattr('skydive_agent.llm.minicpm.websockets.connect', local)
+            try:
+                await s._handle_event('live.start', consent)
+                fg = s.foreground
+                client = fg.client
+                limit = client.upload_limit
+                assert limit == 128 << 20
+                push = client.push_audio_24k
+                pcm = b'\x00\x20' * 24000
+
+                # Accelerate the producer clock without buffering the entire recording.
+                async def replay(chunk):
+                    uid = await push(chunk)
+                    fg.pcm.extend(pcm)
+                    await asyncio.sleep(0)
+                    return uid
+
+                client.push_audio_24k = replay
+                fg.pcm.extend(pcm)
+                await asyncio.wait_for(fg.runner, 90)
+                await asyncio.wait_for(finished.wait(), 5)
+                assert not s.live_on and not s.foreground and not fg.pcm and not client._frame
+                assert not s._wire_executor._local_executor.return_value.executed
+                await s._handle_event('live.start', consent)
+                retry = s.foreground
+                await asyncio.wait_for(retry.runner, 3)
+                assert connections == 1 and not retry.client.usage.sent_bytes and not s.live_on
+                archive = s.runtime.history.events_path.read_bytes()
+                rows = [row for row in map(json.loads, archive.splitlines()) if row['kind'] == 'minicpm_usage']
+                first, second = rows
+                assert first['blocked'] == second['blocked'] == 1 and second['attempted_bytes'] == 0
+                assert first['media_units'] == units and units > 1000
+                assert first['sent_bytes'] == first['attempted_bytes'] == total == client.budget.used <= limit
+                assert 0 <= limit-total < total//units + 256
+                assert first['audio_b64_bytes'] == audio and first['video_b64_bytes'] == images
+                assert b'fake' not in archive and base64.b64encode(image)[:80] not in archive
+                assert b'audio_base64' not in archive and b'video_frames' not in archive
+                end = process.memory_info()
+                for key, val in dict(received_bytes=total, audio_base64_bytes=audio, image_base64_bytes=images,
+                                     units=units, archive_bytes=len(archive), start_rss=initial.rss, end_rss=end.rss,
+                                     peak_working_set=end.peak_wset, initial_peak=initial.peak_wset,
+                                     new_connections_after_limit=connections-1).items():
+                    record_property(key, val)
+            finally:
+                await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('source', ['media', 'tool'])
+def test_upload_limit_mutes_and_keeps_only_counts(tmp_path, monkeypatch, source):
+    from skydive_agent.llm.minicpm import MiniCPMClient
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        monkeypatch.setattr('skydive_agent.api.minicpm.MiniCPMClient', MiniCPMClient)
+        wire = AsyncMock()
+        queue = asyncio.Queue()
+        queue.put_nowait(json.dumps({'type': 'session.created'}))
+        wire.recv.side_effect = queue.get
+        dial = AsyncMock(return_value=wire)
+        monkeypatch.setattr('skydive_agent.llm.minicpm.websockets.connect', dial)
+        s._start_task = AsyncMock()
+        try:
+            await s._handle_event('live.start', consent)
+            fg = s.foreground
+            await until(lambda: wire.recv.await_count >= 2)
+            assert fg.client.budget is s.minicpm_budget
+            s.minicpm_budget.used = fg.client.upload_limit - 1
+            if source == 'media':
+                fg.pcm.extend(bytes(48000))
+            else:
+                queue.put_nowait(json.dumps(dict(type='response.tool_call.done', tool_call_id='private-id',
+                                                 call=dict(name='task_status', arguments={}))))
+            await asyncio.wait_for(fg.runner, 2)
+            assert not s.live_on and s.foreground is None and not s._foreground_consent
+            assert not fg.pcm and not fg.client._pcm and fg.client._frame is None
+            messages = [json.loads(call.args[0]) for call in s.ws.send_text.call_args_list]
+            assert any('上传限额' in msg['data']['text'] for msg in messages if msg['type'] == 'say')
+            s._start_task.assert_not_called()
+            wire.send.assert_awaited_once()
+            wire.close.assert_awaited_once()
+            rows = [json.loads(line) for line in s.runtime.history.events_path.read_text('utf8').splitlines()]
+            usage, = [row for row in rows if row['kind'] == 'minicpm_usage']
+            assert usage['blocked'] == 1 and usage['attempted_bytes'] == usage['sent_bytes'] > 0
+            assert 'private-id' not in str(usage) and 'fake' not in str(usage)
+            await s._handle_event('live.start', consent)
+            again = s.foreground
+            await asyncio.wait_for(again.runner, 2)
+            assert again.client.usage.blocked and not again.client.usage.sent_bytes
+            dial.assert_awaited_once()
+        finally:
+            await finish(s)
     asyncio.run(run())
 
 
@@ -198,6 +535,275 @@ def test_no_model_supplied_commands_and_no_duplicate(tmp_path, monkeypatch, back
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('kind', ['live.audio', 'live.audio.clear', 'say', 'say.preview'])
+def test_output_epoch_expires_at_socket_lock(tmp_path, monkeypatch, kind):
+    async def run():
+        s, _ = await setup(tmp_path, monkeypatch)
+        try:
+            await s._handle_event('session.create', dict(mode='drive', live=False,
+                capabilities=[*s.client_capabilities, 'live_audio_epoch_v1', 'live_output_epoch_v1']))
+            await s.emit('live.state', on=True)
+            fields = dict(voice_reply=True) if kind.startswith('say') else {}
+            async with s._send_lock:
+                pending = asyncio.create_task(s.emit(kind, marker='stale', **fields))
+                await asyncio.sleep(0)
+                restarted = asyncio.create_task(s.emit('live.state', on=True))
+                await asyncio.sleep(0)
+            await asyncio.gather(pending, restarted)
+            await s.emit(kind, marker='current', **fields)
+            packets = [json.loads(c.args[0]) for c in s.ws.send_text.call_args_list]
+            assert [p['data']['marker'] for p in packets if 'marker' in p['data']] == ['current']
+            assert packets[-1]['data']['audio_epoch'] == s._audio_epoch.hex()
+            assert any(p['type'] == 'session.created' and p['data'].get('live_output_epoch') for p in packets)
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('transition', ['restart', 'wake'])
+def test_live_audio_is_bound_to_capture_interval(tmp_path, monkeypatch, transition, record_property):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('session.create', dict(mode='drive', live=False,
+            capabilities=[*s.client_capabilities, 'live_audio_epoch_v1']))
+
+        def packet(n, pcm):
+            state = next(json.loads(c.args[0])['data'] for c in reversed(s.ws.send_text.call_args_list)
+                         if json.loads(c.args[0])['type'] == 'live.state')
+            token = state.get('audio_epoch')
+            if token:
+                return MEDIA_HEADER.pack(4, 0, n) + bytes.fromhex(token) + pcm
+            return MEDIA_HEADER.pack(2, 0, n) + pcm
+
+        try:
+            await s._handle_event('live.standby' if transition == 'wake' else 'live.start', consent)
+            late = packet(3, b'old!')
+            if transition == 'wake':
+                s.runtime.asr = MockASR('你好，奶龙，打开计算器')
+                await s._wake_command(bytes(3200))
+            else:
+                await s._handle_event('live.stop', {})
+                await s._handle_event('live.start', consent)
+            fg = s.foreground
+            assert fg and fg.active()
+            fg.feed = AsyncMock()
+            fresh = packet(4, b'new!')
+            for raw in (late, MEDIA_HEADER.pack(2, 0, 5) + b'old!', fresh, fresh, packet(2, b'old!')):
+                await s.handle_binary(raw)
+            delivered = [call.args[0] for call in fg.feed.await_args_list]
+            record_property('stale', delivered.count(b'old!'))
+            record_property('fresh', delivered.count(b'new!'))
+            assert delivered == [b'new!']
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+def test_standby_queue_never_becomes_cloud_followup(tmp_path, monkeypatch):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('session.create', dict(mode='drive', live=False,
+            capabilities=[*s.client_capabilities, 'live_audio_epoch_v1']))
+        await s._handle_event('live.standby', consent)
+        forward = AsyncMock()
+        monkeypatch.setattr(MiniCPMForeground, 'wake_request', forward)
+        s.runtime.asr.transcribe = AsyncMock(side_effect=[SimpleNamespace(text=t, elapsed_ms=1)
+            for t in ('你好奶龙，打开画图', 'OldMarker')])
+        s.runtime.vad.feed(b'\x01\x40' * 320)
+        try:
+            for _ in range(2):
+                s._spawn_asr_job(bytes(3200))
+            await asyncio.gather(*s._asr_tasks)
+            assert s.foreground and s.foreground.active()
+            forward.assert_awaited_once_with('打开画图')
+            assert not s.runtime.vad._pre_roll and not s.runtime.vad._utterance
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+def test_config_switch_cannot_route_cloud_audio_to_another_provider(tmp_path, monkeypatch):
+    from test_live_minicpm import card
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        bridge = SimpleNamespace(push_audio_24k=AsyncMock(), cancel_current=AsyncMock())
+        monkeypatch.setattr(s, '_ensure_realtime_bridge', Mock(return_value=bridge))
+        try:
+            # Server updates all configurations before notifying individual sessions.
+            monkeypatch.setattr(s, '_realtime_active', lambda: True)
+            await s.handle_binary(MEDIA_HEADER.pack(2, 0, 1) + bytes(1920))
+            bridge.push_audio_24k.assert_not_awaited()
+            await s.handle_binary(MEDIA_HEADER.pack(1, 0, 12) + card())
+            assert s.latest_app_frame is None and not s._app_frames_by_seq
+            assert not fg.pcm
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['late_audio', 'restart', 'session_reset', 'provider_exit'])
+def test_revocation_during_slow_close(tmp_path, monkeypatch, case):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        await s._handle_event('live.start', consent)
+        old = s.foreground
+        await until(lambda: old.client.connect.called)
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_close():
+            closing.set()
+            await release.wait()
+
+        old.client.close.side_effect = slow_close
+        old.pcm.extend(b'private')
+        old.frame = ScreenFrame(b'old pixels', 1, 1, 2)
+        s.runtime.vad.feed = Mock(return_value=[])
+        if case == 'session_reset':
+            job = asyncio.create_task(s._handle_event('session.create', dict(mode='dry-run')))
+        else:
+            s.runtime.cfg.minicpm = replace(s.runtime.cfg.minicpm, screen=False)
+            if case == 'provider_exit':
+                old.client.input.put_nowait(dict(type='done'))
+                job = old.runner
+            else:
+                job = asyncio.create_task(s.notify_config_updated())
+        try:
+            await asyncio.wait_for(closing.wait(), 2)
+            assert not old.pcm and old.frame is None
+            if case == 'restart':
+                await s._handle_event('live.start', dict(consent, minicpm_screen=False))
+                new = s.foreground
+                assert new and new is not old and new.active()
+                s.ws.send_text.reset_mock()
+            else:
+                await s.handle_binary(MEDIA_HEADER.pack(2, 0, 1) + bytes(1920))
+                s.runtime.vad.feed.assert_not_called()
+                assert not s.live_on and not s._ptt_audio
+            release.set()
+            await asyncio.wait_for(job, 2)
+            if case == 'restart':
+                assert new.active()
+                assert not any(json.loads(c.args[0])['type'] in ('live.audio.clear', 'live.state')
+                               for c in s.ws.send_text.call_args_list)
+            else:
+                assert not s.live_on and not s._foreground_consent
+        finally:
+            release.set()
+            await asyncio.gather(job, return_exceptions=True)
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('video', [False, True])
+def test_loopback_revocation_blocks_old_client(tmp_path, monkeypatch, record_property, video):
+    import base64
+    import inspect
+    import websockets
+    from skydive_agent.llm.minicpm import MiniCPMClient, MiniCPMError
+    from test_live_minicpm import card
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=video)
+        monkeypatch.setattr('skydive_agent.api.minicpm.MiniCPMClient', MiniCPMClient)
+        dial = websockets.connect
+        received = []
+        media = []
+        draining, release = asyncio.Event(), asyncio.Event()
+
+        async def gateway(ws):
+            async for raw in ws:
+                packet = json.loads(raw)
+                event = packet['type']
+                received.append(event)
+                if event == 'input.append':
+                    media.append(packet['input'])
+                if event == 'session.init':
+                    await ws.send(json.dumps(dict(type='session.created')))
+
+        async def delayed_job():
+            try:
+                await asyncio.Future()
+            finally:
+                draining.set()
+                await release.wait()
+
+        async with websockets.serve(gateway, '127.0.0.1', 0, subprotocols=['map.realtime']) as server:
+            port = server.sockets[0].getsockname()[1]
+            async def local(url, *, additional_headers, **options):
+                assert additional_headers == {'Authorization': 'Bearer fake'}
+                if 'proxy' in inspect.signature(dial).parameters:
+                    options['proxy'] = None
+                return await dial(f'ws://127.0.0.1:{port}', **options)
+            monkeypatch.setattr('skydive_agent.llm.minicpm.websockets.connect', local)
+            shutdown = None
+            try:
+                await s._handle_event('live.start', consent)
+                fg = s.foreground
+                client = fg.client
+                await until(lambda: client._ws is not None and not client._connecting)
+                jpeg = card()
+                await client.push_frame(jpeg)
+                await client.push_audio_24k(b'\x00\x20' * 12000)
+                s.runtime.plan = Plan('local permission')
+                decision = asyncio.create_task(s.runtime.plan.confirm(s.runtime, 'private'))
+                await until(lambda: s.runtime.plan.pending or decision.done())
+                assert s.runtime.plan.respond('拒绝') and not await decision
+                # No new image: Omni should supply a blank placeholder, never the old card.
+                await client.push_audio_24k(b'\x00\x40' * 24000)
+                await until(lambda: 'input.append' in received)
+                data, = media
+                samples = np.frombuffer(base64.b64decode(data['audio_base64']), '<f4')
+                stale = np.count_nonzero(samples != .5)
+                record_property('stale_samples', int(stale))
+                assert len(samples) == 16000 and not stale
+                if video:
+                    from io import BytesIO
+                    from PIL import Image
+                    encoded, = data['video_frames']
+                    with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+                        assert image.size == (224, 224) and image.getbbox() is None
+                else:
+                    assert 'video_frames' not in data
+                await client.push_frame(jpeg)
+                await client.push_audio_24k(b'xx')
+                fg.pcm.extend(b'xx')
+                fg._job(delayed_job())
+                await asyncio.sleep(0)
+                shutdown = asyncio.create_task(s._handle_event('live.stop', {}))
+                await asyncio.wait_for(draining.wait(), 2)
+                assert not fg.pcm and not client._pcm and client._frame is None
+                rejected = 0
+                for send, args in [(client.push_frame, (jpeg,)), (client.push_audio_24k, (bytes(48000),)),
+                                   (client.tool_result, ('old', 'late')), (client.notify, ('late',))]:
+                    try:
+                        await send(*args)
+                    except MiniCPMError:
+                        rejected += 1
+            finally:
+                release.set()
+                if shutdown:
+                    await shutdown
+                await finish(s)
+        record_property('received', ','.join(received))
+        record_property('rejected', rejected)
+        assert received == ['session.init', 'input.append', 'session.close']
+        assert rejected == 4
+        with pytest.raises(MiniCPMError, match='撤销'):
+            await client.connect()
+
+    asyncio.run(run())
+
+
 def test_independent_screen_is_on_demand_and_revocable(tmp_path, monkeypatch):
     async def run():
         s, consent = await setup(tmp_path, monkeypatch, screen=True, external=True)
@@ -213,6 +819,140 @@ def test_independent_screen_is_on_demand_and_revocable(tmp_path, monkeypatch):
         await s.notify_config_updated()
         assert not s.foreground and not s.live_on
         await finish(s)
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='uses synthetic Windows SAPI playback')
+def test_synthetic_echo_and_barge_in(tmp_path, monkeypatch, record_property):
+    from test_live_minicpm import speech
+    from skydive_agent.audio.playback import RATE, RealtimePlayback
+
+    playback = np.frombuffer(speech(False), '<i2')
+    costs = []
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        player = RealtimePlayback(fg.active, lambda: None)
+        rt = s.runtime
+        rt.stop_current = AsyncMock()
+        rt.asr.transcribe = AsyncMock(return_value=SimpleNamespace(text='停'))
+        seq = 0
+
+        async def send(block):
+            nonlocal seq
+            seq += 1
+            await s.handle_binary(MEDIA_HEADER.pack(2, seq * .04, seq) + block)
+
+        try:
+            for delay_ms in (20, 137, 420):
+                delay = delay_ms * RATE // 1000
+                padded = np.pad(playback, (RATE // 2, delay + 960))
+                for start in range(RATE // 2, RATE // 2 + len(playback), 960):
+                    end = start + 960 + delay
+                    player._reference = padded[end - RATE // 2:end].tobytes()
+                    player._last_write = time.monotonic()
+                    echo = (padded[start:start + 960] // 2).tobytes()
+                    before = time.perf_counter_ns()
+                    filtered = player.filter_mic(echo)
+                    costs.append((time.perf_counter_ns() - before) / 1000)
+                    await send(filtered)
+                assert fg.turn == 0
+                rt.asr.transcribe.assert_not_awaited()
+            rng = np.random.default_rng(118)
+            s.ws.send_text.reset_mock()
+            for _ in range(5):
+                played = rng.integers(-12000, 12000, 960, dtype='<i2')
+                near = rng.integers(-1800, 1800, 960, dtype='<i2')
+                player._reference = played.tobytes()
+                player._last_write = time.monotonic()
+                await send(player.filter_mic((played // 2 + near).tobytes()))
+            assert fg.turn == 1
+            assert 'live.audio.clear' in [json.loads(c.args[0])['type'] for c in s.ws.send_text.call_args_list]
+            for _ in range(15):
+                await send(bytes(1920))
+            await until(lambda: rt.asr.transcribe.called)
+            await until(fg.transcribed.is_set)
+            rt.stop_current.assert_awaited_once_with(reason='user_stop')
+            assert not s._wire_executor._local_executor.return_value.executed
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+    record_property('frames', len(costs))
+    for quantile in (50, 95):
+        record_property(f'filter_p{quantile}_us', round(float(np.percentile(costs, quantile)), 2))
+
+
+@pytest.mark.parametrize('source', ['wake', 'stream', 'superseded'])
+def test_stop_while_waiting_for_local_approval(tmp_path, monkeypatch, source):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        rt = s.runtime
+        rt.stop_current = AsyncMock()
+        rt.asr = MockASR('停')
+        rt.plan = Plan('test')
+        token = rt.plan.pending = ('123', asyncio.get_running_loop().create_future())
+        try:
+            if source == 'superseded':
+                rt.plan.pending = ('456', asyncio.get_running_loop().create_future())
+            if source == 'wake':
+                await fg.wake_request('停')
+            else:
+                await fg._recognize(b'pcm', fg.turn, token)
+            if source == 'superseded':
+                rt.stop_current.assert_not_awaited()
+                assert not rt.plan.pending[1].done()
+            else:
+                rt.stop_current.assert_awaited_once_with(reason='user_stop')
+                assert token[1].done() and token[1].result() is False
+            fg.client.notify.assert_not_awaited()
+        finally:
+            rt.plan = None
+            await finish(s)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('source', ['wake', 'stream'])
+@pytest.mark.parametrize('command', ['停', '暂停', '继续'])
+def test_voice_control_retires_old_speech_and_commands(tmp_path, monkeypatch, source, command):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        s._route_final_voice = AsyncMock()
+        s.runtime.stop_current = AsyncMock()
+        s.runtime.asr = MockASR(command)
+        try:
+            await fg.wake_request('你好')
+            old = fg.turn
+            s.ws.send_text.reset_mock()
+            if source == 'wake':
+                await fg.wake_request(command)
+                s._route_final_voice.assert_awaited_once_with(command)
+            else:
+                fg._new_turn()
+                await fg._recognize(b'pcm', fg.turn, None)
+            for event in [dict(type='text', text='old'), dict(type='audio', pcm=b'aa'), dict(type='done'),
+                          dict(type='tool', call_id='barrier', name='task_status', arguments={})]:
+                fg.client.input.put_nowait(event)
+            await until(lambda: fg.client.tool_result.called)
+            assert fg.turn != old
+            assert '失效' in await fg._dispatch('windive_task', {}, old)
+            events = [json.loads(c.args[0]) for c in s.ws.send_text.call_args_list]
+            assert not any(e['type'] == 'live.audio' or e.get('text') == 'old' for e in events)
+            if source == 'wake':
+                assert any(e['type'] == 'live.audio.clear' for e in events)
+            await fg.wake_request('你好')
+            fg.client.input.put_nowait(dict(type='audio', pcm=b'bb'))
+            await until(lambda: any(json.loads(c.args[0])['type'] == 'live.audio'
+                                    for c in s.ws.send_text.call_args_list))
+        finally:
+            await finish(s)
+
     asyncio.run(run())
 
 
@@ -357,6 +1097,249 @@ def test_reported_controls_cannot_dispatch_or_cross_turns(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('case', ['own', 'pointer', 'keyboard', 'in_transit', 'after_ack', 'missing_ack',
+                                 'unavailable', 'timeout', 'revoked', 'dry-run'])
+def test_companion_takeover_handshake(tmp_path, monkeypatch, case):
+    from skydive_agent.actions.local_windows import InputTurn, input_changed, acknowledge_input
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.types import ActionResult
+
+    async def run():
+        s, _ = await setup(tmp_path, monkeypatch)
+        s.client_capabilities.add('input_turn_v1')
+        s.latest_app_frame = ScreenFrame(b'synthetic', 640, 360, 1)
+        bridge = s._wire_executor
+        ex = bridge._local_executor()
+        state = (100, 15, 30)
+        ex.input_activity = lambda: state
+        action = parse_action_line('click 120 140')
+        delivered = []
+
+        async def execute(command, frame):
+            nonlocal state
+            delivered.append(command.raw)
+            state = (110, 120, 140)
+            acknowledge_input()
+            return ActionResult(command=command, ok=True)
+
+        async def receive(cid, item, timeout):
+            nonlocal state
+            from skydive_agent.actions.local_windows import execute_wire_input
+            if case == 'in_transit':
+                state = (101, 15, 30)
+            # The client has a separate input-turn context from the server.
+            with InputTurn(None).bind():
+                result, ack = await execute_wire_input(ex, action, s.latest_app_frame, cid, item['input_guard'])
+            if case == 'after_ack':
+                state = (120, 120, 140)
+            if case == 'timeout':
+                return None
+            return dict(ok=result.ok, error=result.error, input_ack=None if case == 'missing_ack' else ack)
+
+        ex.execute = execute
+        s.request_cmd = AsyncMock(side_effect=receive)
+        try:
+            with InputTurn.from_executor(bridge).bind():
+                if case == 'pointer':
+                    state = (100, 19, 30)
+                if case == 'keyboard':
+                    state = (101, 15, 30)
+                if case == 'unavailable':
+                    state = None
+                if case == 'revoked':
+                    s.drive_consent = False
+                if case == 'dry-run':
+                    s.mode = 'dry-run'
+                assert input_changed() == (case in ('pointer', 'keyboard', 'unavailable'))
+                result = await bridge.execute(action, s.latest_app_frame)
+                assert result.ok == (case in ('own', 'dry-run'))
+                assert result.simulated == (case == 'dry-run')
+                assert len(delivered) == int(case in ('own', 'after_ack', 'missing_ack', 'timeout'))
+                if case in ('after_ack', 'missing_ack', 'timeout'):
+                    assert result.error == 'input_unverified'
+                if case == 'own':
+                    assert not input_changed()
+                if case in ('pointer', 'keyboard', 'unavailable', 'revoked', 'dry-run'):
+                    s.request_cmd.assert_not_awaited()
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', ['revoked', 'ending', 'manual'])
+def test_input_turn_rechecks_control_after_socket_wait(tmp_path, monkeypatch, change):
+    async def run():
+        s, _ = await setup(tmp_path, monkeypatch)
+        s.client_capabilities.add('input_turn_v1')
+        s.ws.send_text.reset_mock()
+        try:
+            async with s._send_lock:
+                job = asyncio.create_task(s.request_cmd('c1', dict(cmd_id='c1', line='click 1 2',
+                                                       input_guard='test', mode='drive'), timeout=.1))
+                await asyncio.sleep(0)
+                assert 'c1' in s._pending and not job.done()
+                if change == 'revoked':
+                    s.drive_consent = False
+                elif change == 'ending':
+                    s.ending = True
+                else:
+                    s.collaboration = 'manual'
+            reply = await job
+            s.ws.send_text.assert_not_awaited()
+            assert reply == {'ok': False, 'error': 'dispatch_target_changed'}
+            assert 'c1' not in s._pending
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
+def test_queued_receipts_keep_latest_per_task(tmp_path, monkeypatch):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        fg._new_turn()
+        fg.outcome('7', 'completed')
+        fg.outcome('8', 'paused')
+        fg.outcome('7', 'unverified')
+        worker = asyncio.create_task(fg._send_updates())
+        try:
+            await until(fg.updates.empty)
+            sent = [json.loads(call.args[0]) for call in fg.client.notify.await_args_list]
+            assert [(r['task_id'], r['status']) for r in sent] == [('8', 'paused'), ('7', 'unverified')]
+            assert not any(r['completed'] for r in sent)
+            fg.client.notify.reset_mock()
+            fg.outcome('8', 'paused')
+            for _ in range(12):
+                fg.outcome('7', 'running')
+            fg.outcome('7', 'completed')
+            await until(fg.updates.empty)
+            sent = [json.loads(call.args[0]) for call in fg.client.notify.await_args_list]
+            assert [(r['task_id'], r['status']) for r in sent] == [('8', 'paused'), ('7', 'completed')]
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            await finish(s)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('part', ['text', 'audio', 'done', 'receipt', 'status', 'interrupted'])
+@pytest.mark.parametrize('transition', ['same', 'interrupt', 'revoke', 'approval', 'replace'])
+def test_pending_speech_rechecks_at_socket(tmp_path, monkeypatch, part, transition):
+    from skydive_agent.api.minicpm import MiniCPMForeground
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        monkeypatch.setattr(MiniCPMForeground, 'start', lambda self: None)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        try:
+            fg._new_turn()
+            fg.phrase = '你好'
+            fg.transcribed.set()
+            fg.output = 'old'
+            if part == 'status':
+                fg.phrase = '你打开了吗？'
+                fg.expires = time.monotonic() + 5
+                fg.outcome('7', 'completed')
+                async def claimed():
+                    fg.task_subtitles = True
+                fg._claim = claimed
+                pending = fg._route_turn(fg.turn)
+            elif part == 'receipt':
+                fg.task_subtitles = True
+                fg.turn_task = '7'
+                fg.outcome('7', 'completed')
+                assert fg.expected_speech
+                await fg._receipt_audio(dict(type='text', text=fg.expected_speech))
+                await fg._receipt_audio(dict(type='audio', pcm=b'old'))
+                pending = fg._receipt_audio(dict(type='done'))
+            else:
+                pending = fg._speech(dict(type=part, text='old', pcm=b'old'))
+            s.ws.send_text.reset_mock()
+            async with s._send_lock:
+                job = asyncio.create_task(pending)
+                await asyncio.sleep(0)
+                assert not job.done()
+                if transition == 'interrupt':
+                    fg._new_turn()
+                    fg.output = 'new'
+                elif transition == 'revoke':
+                    s._foreground_consent = None
+                elif transition == 'approval':
+                    fg._permission = lambda: True
+                elif transition == 'replace':
+                    fg.task_subtitles = True
+                    fg.turn_task = '7'
+                    fg.outcome('7', 'unverified')
+            await job
+            if transition == 'same':
+                s.ws.send_text.assert_awaited_once()
+                event = json.loads(s.ws.send_text.await_args.args[0])
+                assert event['type'] == {'text': 'say.preview', 'done': 'say', 'status': 'say',
+                                         'interrupted': 'live.audio.clear'}.get(part, 'live.audio')
+                if part == 'status':
+                    assert '已完成' in event['data']['text']
+            else:
+                s.ws.send_text.assert_not_awaited()
+                if transition == 'interrupt':
+                    assert fg.output == 'new'
+                if transition == 'approval' and part == 'text':
+                    fg._permission = lambda: None
+                    await fg._speech(dict(type='done'))
+                    s.ws.send_text.assert_not_awaited()
+        finally:
+            await finish(s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('fault', ['empty', 'failed', 'oversize', 'too_many', 'handoff'])
+def test_uncertain_turn_cannot_release_cloud_success(tmp_path, monkeypatch, fault):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        try:
+            fg._new_turn()
+            s.runtime.asr = MockASR('' if fault == 'empty' else '你好')
+            if fault == 'failed':
+                s.runtime.asr.transcribe = AsyncMock(side_effect=RuntimeError('local ASR unavailable'))
+            if fault == 'handoff':
+                s.runtime.asr = MockASR('提交草稿')
+                s.task_command = AsyncMock(side_effect=RuntimeError('outcome unknown'))
+            def push(text):
+                for part in [dict(type='text', text=text), dict(type='audio', pcm=b'xx'), dict(type='done')]:
+                    fg.client.input.put_nowait(part)
+            push('任务已完成')
+            if fault == 'oversize':
+                fg.client.input.put_nowait(dict(type='audio', pcm=bytes(192001)))
+            if fault == 'too_many':
+                for _ in range(257):
+                    fg.client.input.put_nowait(dict(type='text', text='x'))
+            await until(fg.client.input.empty)
+            await fg._recognize(b'pcm', fg.turn, None)
+            push('任务已完成')
+            await until(fg.client.input.empty)
+            def outputs():
+                return [json.loads(call.args[0]) for call in s.ws.send_text.call_args_list]
+            assert not [e for e in outputs() if e['type'] == 'live.audio' or '任务已完成' in str(e)]
+            if fault == 'handoff':
+                s.task_command.assert_awaited_once()
+                assert '不要重复操作' in str(outputs()) and '重新说' not in str(outputs())
+                s.task_command = AsyncMock(return_value=False)
+            await fg.wake_request('你好')
+            push('你好呀')
+            await until(lambda: any(e['type'] == 'live.audio' for e in outputs()))
+            assert sum(e['type'] == 'live.audio' for e in outputs()) == 1
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
 def test_voice_confirmation_must_match_the_real_outcome(tmp_path, monkeypatch):
     from skydive_agent.agent.visual_handoff import origin
 
@@ -399,6 +1382,22 @@ def test_voice_confirmation_must_match_the_real_outcome(tmp_path, monkeypatch):
         await until(lambda: len(fg.held_speech) == 3)
         await fg._recognize(b"pcm", fg.turn, None)
         assert sent().count("live.audio") == 2 and "say.preview" in sent()
+        await finish(s)
+    asyncio.run(run())
+
+
+def test_interrupted_receipt_cannot_resume_from_replayed_speech(tmp_path, monkeypatch):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, background=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        fg.expected_speech = '任务已完成'
+        fg._speech = AsyncMock()
+        for end in ('interrupted', 'done'):
+            await fg._receipt_audio(dict(type='text', text='任务已完成'))
+            await fg._receipt_audio(dict(type='audio', pcm=b'xx'))
+            await fg._receipt_audio(dict(type=end))
+        fg._speech.assert_not_awaited()
         await finish(s)
     asyncio.run(run())
 
@@ -552,6 +1551,123 @@ def test_multi_document_voice_reaches_real_session_planner(tmp_path, monkeypatch
         assert "执行失败" in s.foreground.local_result
         assert s.runtime.submit_text.await_count == 1
         await finish(s)
+    asyncio.run(run())
+
+
+def test_single_model_drops_speculative_success_before_local_asr(tmp_path, monkeypatch):
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        try:
+            fg._new_turn()
+            s.runtime.asr = MockASR('请点击右上角的保存按钮')
+            for event in [dict(type='text', text='任务已完成'), dict(type='audio', pcm=b'aa'), dict(type='done')]:
+                fg.client.input.put_nowait(event)
+            await until(fg.client.input.empty)
+            assert len(fg.held_speech) == 3
+            await fg._recognize(b'pcm', fg.turn, None)
+            assert not fg.held_speech and fg.task_subtitles
+            kinds = [json.loads(c.args[0])['type'] for c in s.ws.send_text.call_args_list]
+            assert not {'live.audio', 'say.preview', 'say'}.intersection(kinds)
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
+def test_late_desktop_result_preserves_new_turn(tmp_path, monkeypatch):
+    from skydive_agent.agent.desktop_step import DesktopStep
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            started.set()
+            await release.wait()
+            return '已发出'
+
+        monkeypatch.setattr(DesktopStep, 'execute', delayed)
+        try:
+            await fg.wake_request('输入旧内容')
+            fg.frame = ScreenFrame(b'same', 1024, 576, 1)
+            job = asyncio.create_task(fg._dispatch('desktop_step', dict(operation='type', text='旧内容'), fg.turn))
+            await asyncio.wait_for(started.wait(), 3)
+            await fg.wake_request('改成输入新内容。')
+            expires, last = fg.expires, fg.last_frame
+            fg.serial += 1
+            release.set()
+            await asyncio.wait_for(job, 3)
+            assert fg.expires == expires > time.monotonic() and fg.last_frame == last
+        finally:
+            release.set()
+            await finish(s)
+    asyncio.run(run())
+
+
+def test_single_model_revision_rejects_late_tools_before_approval(tmp_path, monkeypatch):
+    from skydive_agent.agent.desktop_step import DesktopStep
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        dispatched = AsyncMock(return_value='已发出')
+        monkeypatch.setattr(DesktopStep, 'execute', dispatched)
+        try:
+            await fg.wake_request('输入旧内容')
+            old = fg.turn
+            await fg.wake_request('不对，改为输入新内容。')
+            assert fg.task_subtitles
+            fg.frame = ScreenFrame(b'same', 1024, 576, 1)
+            latest = dict(operation='type', text='新内容')
+            for turn, args in [(old, latest), (fg.turn, dict(operation='type', text='旧内容')),
+                               (fg.turn, dict(operation='enter'))]:
+                await fg._dispatch('desktop_step', args, turn)
+            dispatched.assert_not_awaited()
+            assert not fg.used and not fg.steps
+            await fg._dispatch('desktop_step', latest, fg.turn)
+            fg.frame = ScreenFrame(b'next', 1024, 576, 2)
+            await fg._dispatch('desktop_step', latest, fg.turn)
+            for phrase in ('改成输入新内容吗？', '改成输入新内容，不要提交'):
+                await fg.wake_request(phrase)
+                await fg._dispatch('desktop_step', latest, fg.turn)
+            dispatched.assert_awaited_once()
+        finally:
+            await finish(s)
+    asyncio.run(run())
+
+
+def test_desktop_step_dispatch_is_not_task_proof(tmp_path, monkeypatch):
+    from skydive_agent.agent.desktop_step import DesktopStep
+
+    async def run():
+        s, consent = await setup(tmp_path, monkeypatch, screen=True)
+        await s._handle_event('live.start', consent)
+        fg = s.foreground
+        try:
+            await fg.wake_request('点一下中间')
+            fg.frame = ScreenFrame(b'same', 1024, 576, 1)
+            dispatch = AsyncMock(return_value='已发出')
+            monkeypatch.setattr(DesktopStep, 'execute', dispatch)
+            args = dict(operation='click', x=500, y=500)
+            reply = await fg._dispatch('desktop_step', args, fg.turn)
+            dispatch.assert_awaited_once()
+            assert '尚未核实' in reply
+            assert fg.last_outcome == 'executed'
+            assert fg.expires == 0
+            s.ws.send_text.reset_mock()
+            for phrase in ('任务已完成', '已发出操作请求，结果尚未核实'):
+                for event in [dict(type='text', text=phrase), dict(type='audio', pcm=b'aa'), dict(type='done')]:
+                    fg.client.input.put_nowait(event)
+                await until(fg.client.input.empty)
+                emitted = [json.loads(c.args[0])['type'] for c in s.ws.send_text.call_args_list]
+                assert 'say.preview' not in emitted
+                assert emitted.count('live.audio') == int(phrase != '任务已完成')
+        finally:
+            await finish(s)
     asyncio.run(run())
 
 

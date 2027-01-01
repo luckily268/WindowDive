@@ -52,6 +52,91 @@ def target_changed(before, after, command, space, *, on_decode_error=False):
     return sum(central.histogram()[18:]) >= (1000 if points else 12)
 
 
+def voice_point_stamp(focus, allowed):
+    """Transient equality check only. Never retain or upload the native crop."""
+    from hashlib import blake2s
+    from ..actions import windows_executor as win
+    from ..context.desktop import control_at, same_view, point
+    from ..context.layers import desktop_snapshot
+
+    try:
+        ts, data = focus
+        target = point(data, ts, 'voice')
+        if not target or not allowed() or not same_view(data, desktop_snapshot()):
+            return None
+        ox, oy, w, h = win.get_windows_primary_bounds()
+        if target.size != (w, h):
+            return None
+        x, y = target.xy
+        left, top = max(0, x-48), max(0, y-48)
+        width, height = min(w, x+49)-left, min(h, y+49)-top
+        if not allowed():
+            return None
+        with win.capture_windows_image((ox+left, oy+top, width, height)) as tile:
+            if tile.size != (width, height) or not allowed() or not same_view(data, desktop_snapshot()):
+                return None
+            if any(l <= ox+x < r and t <= oy+y < b for l, t, r, b in tile.info.get('desktop_masks', ())):
+                return None
+            digest = blake2s(tile.tobytes(), digest_size=16).digest()
+        control = control_at(ox+x, oy+y) if data.get('pid') and allowed() else None
+        if control and (control.pid != data['pid'] or not target.window.endswith(f'#{control.window}')):
+            return None
+        if allowed() and same_view(data, desktop_snapshot()):
+            return digest, control
+        return None
+    except Exception:
+        return None  # Includes invalid masks. Never fall back to an unmasked capture.
+
+
+def pointed_target_changed(frame, cmd, space, guard):
+    """Compare a masked native crop to the model frame, without retaining it."""
+    from ..actions import windows_executor as win
+    try:
+        x, y = cmd.args['x'], cmd.args['y']
+        xmax, ymax = frame.coordinate_limits(space)
+        if not (0 <= x <= xmax and 0 <= y <= ymax and guard()):
+            return True
+        bounds = win.get_windows_primary_bounds()
+        ox, oy, w, h = bounds
+        px, py = win.map_windows_coords(x, y, frame=frame, primary_bounds=bounds, coord_space=space)
+        # Match the full-frame resampling grid even for fractional display scales.
+        def axis(p, native, encoded):
+            center = min(encoded - 1, int((p + .5) * encoded / native))
+            radius = min(24, int(120 * encoded / native))
+            start, end = max(0, center-radius), min(encoded, center+radius+1)
+            a, b = start*native/encoded, end*native/encoded
+            offset = max(0, int(a)-4)
+            return start, end, offset, min(native, int(b)+5)-offset, a-offset, b-offset
+
+        l, r, left, width, a, b = axis(px-ox, w, frame.width)
+        t, d, top, height, c, e = axis(py-oy, h, frame.height)
+        if max(width, height) > 256 or min(r-l, d-t) < 3:
+            return True
+        live = win.capture_windows_image((ox+left, oy+top, width, height))
+        if live.size != (width, height) or not guard() or bounds != win.get_windows_primary_bounds():
+            return True
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as image:
+            if image.size != (frame.width, frame.height):
+                return True
+            before = image.crop((l, t, r, d)).convert('RGB')
+        after = live.resize(before.size, Image.Resampling.BILINEAR, box=(a, c, b, e))
+        diff = ImageChops.difference(before, after).convert('L')
+        return sum(diff.histogram()[64:]) >= 4 or not guard()
+    except Exception:
+        # Including capture mask errors: never retry via an unmasked path.
+        return True
+
+
+def still_verified_frame(verified, latest):
+    """A later capture cannot silently replace the evidence during dispatch."""
+    if not verified or not latest:
+        return False
+    return latest is verified or (
+        latest.seq > verified.seq and latest.ts >= verified.ts
+        and (latest.width, latest.height) == (verified.width, verified.height)
+        and latest.jpeg_bytes == verified.jpeg_bytes)
+
+
 def same_approval_frame(before, after):
     """Approval requires stability, not just absence of a large progress signal.
 

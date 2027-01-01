@@ -103,6 +103,10 @@ def effect_request(goal):
     return _LITERAL.sub(payload, text)
 
 
+def standalone_draft_constraint(text):
+    return bool(_DRAFT.fullmatch(unicodedata.normalize('NFKC', text).strip(' \t\r\n,.!?。！？')))
+
+
 def restrictions(goal):
     draft = bool(_DRAFT.search(_LITERAL.sub(r"\g<verb> … ", unicodedata.normalize("NFKC", goal))))
     return draft, draft or bool(_SENSITIVE.search(effect_request(goal)))

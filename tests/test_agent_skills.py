@@ -40,12 +40,18 @@ def test_learned_guides_compose_without_loading_unrelated_content():
         plan.steps = ["搜索内部客户甲", "验证价格"]
         plan.operations = ops
         plan.results = [{"query": "secret file", "result": "secret output"}]
+        rt = runtime({})
+        rt.llm.reflect_low_thinking = AsyncMock(return_value=NS(content=json.dumps(
+            dict(observations=['已找到明细', '已核对金额'], missing='', blocked=False))))
+        assert asyncio.run(plan.review(rt, '结果明细', None, '')) == ('', False)
         folder = guides.learn(plan, "completed")
         names.append(folder.name)
         raw = (folder / "SKILL.md").read_text("utf8")
         assert "内部客户甲" not in raw and "secret" not in raw
         assert "搜索 → 验证、价格" in raw
         assert guides.learn(plan, "completed") is None
+        plan.updates.append('重新核对')
+        assert not plan.verified_for_learning()
     examples, errors = guides.discover()
     assert not errors and len(examples) == len(names)
     for item in examples:
@@ -63,6 +69,139 @@ def test_learned_guides_compose_without_loading_unrelated_content():
             for name in names:
                 escaped = json.dumps(bodies[name], ensure_ascii=False)
                 assert (escaped in content) == (name in selected[:index])
+
+
+def learned():
+    plan = Plan('搜索并比较价格')
+    plan.operations = ['PrivateTenant.lookup', 'PrivateTenant.compare']
+    plan.steps = ['搜索价格', '比较价格']
+    rt = runtime({})
+    rt.llm.reflect_low_thinking = AsyncMock(return_value=NS(content=json.dumps(
+        dict(observations=['已找到明细', '已核对金额'], missing='', blocked=False))))
+    assert asyncio.run(plan.review(rt, '结果明细', None, '')) == ('', False)
+    folder = guides.learn(plan, 'completed')
+    return plan, folder / 'SKILL.md'
+
+
+def test_local_review_revoke_delete_and_relearn():
+    plan, path = learned()
+    assert 'PrivateTenant' not in path.read_text('utf8')
+    item, = guides.discover()[0]
+    assert not item.enabled and '比较' in guides.preview(item)
+    tools.toggle(item)
+    approved, = guides.discover(enabled_only=True)[0]
+    assert guides.load(approved) == guides.preview(approved)
+    guides.delete_learned(approved)
+    assert not path.exists() and not guides.discover()[0]
+    assert approved.key not in tools.approvals()
+    assert guides.learn(plan, 'completed') == path.parent
+    assert not guides.discover(enabled_only=True)[0]
+    with pytest.raises(tools.SkillError):
+        guides.load(approved)
+
+
+@pytest.mark.parametrize('case', ['edited', 'extra', 'manual'])
+def test_delete_protects_unrelated_or_edited_guides(case):
+    path = install('learned-0123456789abcdef', 'original') if case == 'manual' else learned()[1]
+    item, = guides.discover()[0]
+    if case == 'edited':
+        path.write_text(path.read_text('utf8')+'changed', encoding='utf8')
+    if case == 'extra':
+        (path.parent / 'note.txt').write_text('user note', encoding='utf8')
+    with pytest.raises(tools.SkillError):
+        guides.delete_learned(item)
+    assert path.exists()
+
+
+def test_revoke_during_model_reply_blocks_format_retry_and_old_plan():
+    install('outline', 'UNIQUE_OUTLINE')
+    item, = guides.discover()[0]
+    plan = Plan('整理会议纪要')
+    plan.guides['outline'] = item
+    rt = runtime({})
+    calls = []
+
+    async def reply(messages):
+        calls.append(str(messages))
+        if len(calls) == 1:
+            tools.toggle(item)
+            return NS(content='invalid')
+        return NS(content=json.dumps(dict(steps=['check'], completed=0)))
+
+    rt.llm.reflect_low_thinking = reply
+    asyncio.run(plan.advance(rt))
+    assert 'UNIQUE_OUTLINE' in calls[0]
+    assert len(calls) == 1 and not plan.guides and plan.denied
+
+
+def test_local_review_requires_matching_digest_and_confirmation(monkeypatch):
+    from unittest.mock import Mock
+    from windows.companion import Companion
+    from windows.liquid_panel import LiquidPanel, skill_id
+    _, path = learned()
+    item, = guides.discover()[0]
+    panel = object.__new__(LiquidPanel)
+    view = panel.view = object.__new__(Companion)
+    view.root, view.preview, view.skills, view.reload_skills = None, False, [item], Mock()
+    confirm = Mock(side_effect=[False, True, False, True, True])
+    monkeypatch.setattr('tkinter.messagebox.askyesno', confirm)
+    panel.live_action('reviewDraft', dict(id=skill_id(item), digest='outdated'))
+    confirm.assert_not_called()
+    for exists in (True, True, False):
+        panel.live_action('reviewDraft', dict(id=skill_id(item), digest=item.digest))
+        assert path.exists() is exists
+    view.reload_skills.assert_called_once()
+
+
+def test_completion_label_is_not_learning_evidence():
+    plan = Plan('搜索并比较价格')
+    plan.operations = ['browse', 'compare']
+    plan.steps = ['搜索价格', '比较价格']
+    assert guides.learn(plan, 'completed') is None
+    assert not guides.discover()[0]
+
+
+def test_windows_history_retains_verdict_not_private_payloads(tmp_path):
+    from test_task_recovery import session, Fake
+    from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
+
+    async def run():
+        s = await session(tmp_path, Fake())
+        try:
+            h = s.runtime.history
+            sample = 'PrivateTenant-example'
+            h.log_user_input('不要记录 ' + sample, source='voice')
+            raw = f'type "{sample}"'
+            result = ActionResult(ActionCommand('type', {'text':sample}, raw), ok=True, effect_verified=True)
+            h.log_actions(1, raw, [result], outcome='executed')
+            h.log_bash(sample, exit_code=0, elapsed_ms=2, stdout=sample, stderr=sample)
+            frame = h.save_frame(ScreenFrame(b'private-frame-example', 10, 10, 1))
+            assert frame.jpeg_bytes == b'private-frame-example' and not frame.saved_path
+            s.runtime.layers.save('不要记录 ' + sample)
+            s.runtime.shelf.make('不要记录 ' + sample, 'auto')
+            s.runtime.shelf.before('提交 ' + sample, sample, external=True)
+            s.runtime.shelf.finish(False, 'paused')
+            from skydive_agent.agent.tasks import TaskShelf
+            reopened = TaskShelf(h.session_dir / 'tasks.sqlite3')
+            try:
+                job, = reopened.available()
+                assert job['external_pending'] and job['inflight'] and sample not in str(job)
+                s._start_task = AsyncMock()
+                await s.resume_job(job['id'], checked=True)
+                s._start_task.assert_not_awaited()
+            finally:
+                reopened.close()
+            disk = b''.join(p.read_bytes() for p in h.session_dir.rglob('*') if p.is_file())
+            assert sample.encode() not in disk and b'private-frame-example' not in disk
+            events = [json.loads(line) for line in h.events_path.read_text('utf8').splitlines()]
+            step, = [e for e in events if e['kind'] == 'fast_action']
+            assert step['outcome'] == 'executed' and step['results'][0]['effect_verified']
+            assert not h.build_startup_digest()
+        finally:
+            await s.runtime.aclose()
+            await s.base_runtime.aclose()
+
+    asyncio.run(run())
 
 
 def test_no_learning_from_failure_or_opt_out():

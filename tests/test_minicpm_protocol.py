@@ -46,6 +46,42 @@ def client(**kwargs):
     return MiniCPMClient(api_key="unit-test-only", instructions="测试", tools=[TOOL], **kwargs)
 
 
+def test_upload_budget_charges_failed_sends_and_reconnect(socket):
+    from skydive_agent.llm.minicpm import UploadBudget, UploadLimit
+
+    async def run():
+        budget = UploadBudget()
+        c = client(budget=budget, upload_limit=100000)
+        await c.connect()
+        await c.notify('中文')
+        sent = sum(len(json.dumps(e, ensure_ascii=False).encode()) for e in socket.received)
+        assert c.usage.sent_bytes == budget.used == sent
+        send = socket.send
+
+        async def fail(raw):
+            raise OSError('no receipt')
+
+        socket.send = fail
+        with pytest.raises(MiniCPMError):
+            await c.push_audio_24k(bytes(48000))
+        assert c.usage.sent_bytes == sent and c.usage.attempted_bytes > sent + 85000
+        socket.send = send
+        await c.close()
+        assert budget.used == c.usage.attempted_bytes
+        socket.frames.append({'type': 'session.created'})
+        other = client(budget=budget, upload_limit=100000)
+        await other.connect()
+        before = budget.used
+        with pytest.raises(UploadLimit):
+            await other.push_audio_24k(bytes(48000))
+        assert budget.used == before and other.usage.blocked == 1
+        assert not any(e['type'] == 'input.append' for e in socket.received)
+        await other.close()
+        assert budget.used <= 100000
+
+    asyncio.run(run())
+
+
 def test_gateway_handshake_and_one_frame_per_audio_unit(socket):
     async def run():
         c = client(video=True)
@@ -73,6 +109,9 @@ def test_gateway_handshake_and_one_frame_per_audio_unit(socket):
             assert unit["video_frames"] == ["bmV3"]
             assert unit["sample_rate"] == 16000
             assert base64.b64decode(unit["audio_base64"]) == struct.pack("<ff", -1, .25) * 8000
+        assert c.usage.audio_b64_bytes == 3 * 85336
+        assert c.usage.video_b64_bytes == sum(len(m['input']['video_frames'][0]) for m in socket.received[1:])
+        assert c.usage.media_units == 3
         # Local permission prompts explicitly clear any cached screen.
         await c.push_frame(b"")
         await c.push_audio_24k(bytes(48000))
@@ -206,6 +245,106 @@ def test_reconnect_clears_unsent_audio_and_screen(socket):
         assert base64.b64decode(unit["video_frames"][0]) != b"private"
         assert base64.b64decode(unit["audio_base64"]) == bytes(64000)
         await c.close()
+
+    asyncio.run(run())
+
+
+def test_reconnect_drops_late_tool_from_old_reader(socket):
+    async def run():
+        c = client()
+        await c.connect()
+        started, release = asyncio.Event(), asyncio.Event()
+        original = socket.recv
+
+        async def delayed():
+            started.set()
+            await release.wait()
+            return json.dumps(dict(type='response.tool_call.done', tool_call_id='old',
+                                   call=dict(name='task', arguments={})))
+
+        socket.recv = delayed
+        reader = asyncio.create_task(anext(c.events(), None))
+        await started.wait()
+        await c.close()
+        socket.recv = original
+        socket.frames.append({'type': 'session.created'})
+        await c.connect()
+        release.set()
+        assert await reader is None
+        await c.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['dial', 'init', 'queue', 'send'])
+def test_close_during_io_cannot_rebind_or_close_new_session(monkeypatch, stage):
+    async def run():
+        old, new = Socket(), Socket()
+        entered, release = asyncio.Event(), asyncio.Event()
+        connections = iter((old, new))
+
+        async def delayed():
+            entered.set()
+            await release.wait()
+
+        async def connect(*args, **kwargs):
+            ws = next(connections)
+            if ws is old and stage == 'dial':
+                await delayed()
+            return ws
+
+        async def send(raw):
+            kind = json.loads(raw)['type']
+            if (stage, kind) in [('init', 'session.init'), ('send', 'input.append')]:
+                await delayed()
+            await Socket.send(old, raw)
+
+        async def recv():
+            if stage == 'queue':
+                await delayed()
+                raise ConnectionError('old connection')
+            return await Socket.recv(old)
+
+        monkeypatch.setattr('skydive_agent.llm.minicpm.websockets.connect', connect)
+        old.send, old.recv = send, recv
+        c = client(video=True)
+        if stage == 'send':
+            await c.connect()
+            await c.push_frame(b'private')
+            pending = asyncio.create_task(c.push_audio_24k(bytes(48000)))
+        else:
+            pending = asyncio.create_task(c.connect())
+        await asyncio.wait_for(entered.wait(), 1)
+        await c.close()
+        await c.connect()
+        release.set()
+        try:
+            with pytest.raises(MiniCPMError):
+                await asyncio.wait_for(pending, 1)
+            assert old.closed and not new.closed
+            assert await c.push_audio_24k(bytes(48000)) == 'u1'
+            assert [m['type'] for m in new.received] == ['session.init', 'input.append']
+            assert base64.b64decode(new.received[-1]['input']['video_frames'][0]) != b'private'
+            if stage == 'dial':
+                assert not old.received
+        finally:
+            await c.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('media', ['audio', 'video'])
+def test_closed_session_rejects_prebuffered_media(socket, media):
+    async def run():
+        c = client(video=True)
+        await c.connect()
+        await c.close()
+        with pytest.raises(MiniCPMError):
+            if media == 'video':
+                await c.push_frame(b'private')
+            else:
+                await c.push_audio_24k(b'x' * 24000)
+        assert not c._pcm and c._frame is None
 
     asyncio.run(run())
 

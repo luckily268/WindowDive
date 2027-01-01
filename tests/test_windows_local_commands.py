@@ -75,7 +75,7 @@ def test_local_command_skips_inference_capture_and_reflection(tmp_path):
         rt = runtime(tmp_path, executor)
         for source in ("voice", "text", "ws_text"):
             result = await rt.submit_text("打开记事本", source=source)
-            assert result["local"] and result["status"] == "completed"
+            assert result["local"] and result["status"] == "executed"
             assert result["steps"][0]["actions"][0]["simulated"] and rt.is_idle
         assert [c.verb for c in executor.executed] == ["open_app"] * 3
         events = [json.loads(s) for s in rt.history.events_path.read_text(encoding="utf8").splitlines()]
@@ -92,6 +92,25 @@ def test_local_command_skips_inference_capture_and_reflection(tmp_path):
         assert rt._run_goal.await_count == 4
         await rt.aclose()
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("verified,simulated,status", [
+    (True, False, "completed"), (False, False, "executed"), (True, True, "executed"),
+])
+def test_local_launch_requires_observation(tmp_path, verified, simulated, status):
+    async def run():
+        executor = AsyncMock()
+        executor.execute.return_value = ActionResult(match_windows_command("打开微信"),
+                                                     effect_verified=verified, simulated=simulated)
+        rt = runtime(tmp_path, executor)
+        try:
+            result = await rt.submit_text("打开微信")
+            assert result["status"] == status
+            assert bool(result["steps"][0]["actions"][0].get("effect_verified")) == (status == "completed")
+            executor.execute.assert_awaited_once()
+        finally:
+            await rt.aclose()
     asyncio.run(run())
 
 
@@ -116,7 +135,7 @@ def test_voice_partial_then_final_and_consent(tmp_path):
         rt = session.runtime
         fake = DryRunExecutor()
         session._wire_executor._local_executor = Mock(return_value=fake)
-        rt.vad = SimpleNamespace(in_speech=True)
+        rt.vad = SimpleNamespace(in_speech=True, reset=Mock())
         rt.submit_partial_speech = AsyncMock()
         await session.handle_json(json.dumps({"type": "session.create", "data": {"mode": "drive", "drive_consent": True}}))
         session._spawn_partial_asr_job(b"\x00\x00", session._utterance_gen)
@@ -128,9 +147,11 @@ def test_voice_partial_then_final_and_consent(tmp_path):
         result = await rt._active_task
         assert result["local"] and [c.raw for c in fake.executed] == ['open_app "Notepad"']
         events = [json.loads(call.args[0]) for call in session.ws.send_text.await_args_list]
-        assert [e["data"]["text"] for e in events if e["type"] == "say"] == ["本地执行 · 记事本"]
+        assert result['steps'][0]['actions'][0]['simulated']
+        assert not any(e['type'] == 'say' for e in events)
         assert session._active_task_id is None
         await session.handle_json(json.dumps({"type": "client.state", "data": {"drive_consent": False}}))
+        rt.vad.reset.assert_called_once_with()
         await session._start_task("音量加", source="text")
         dry = await rt._active_task
         assert dry["steps"][0]["actions"][0]["simulated"]

@@ -95,6 +95,8 @@ def close_bound_tab(target, root, cancelled):
     if not current or current[0] != identity or foreground_target() != target or cancelled.is_set():
         return False
     # The pattern belongs to the original button. Never redispatch to a new tab.
+    from .local_windows import check_dispatch
+    check_dispatch()
     invoke.Invoke(waitTime=0)
     for _ in range(10):
         if cancelled.wait(.12):

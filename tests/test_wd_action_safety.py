@@ -90,7 +90,7 @@ def test_authorization_guard_checks_content_target_and_pause(monkeypatch):
         monkeypatch.setattr(runtime, "edit_focus", lambda: (20, 30))
         before = ScreenFrame(b"mock", 100, 100, ts=1)
         after = ScreenFrame(b"mock", 100, 100, ts=2)
-        rt = NS(plan=Plan("发送消息给小李"), _pause_generation=0, _resume_event=asyncio.Event(),
+        rt = NS(plan=Plan("发送消息给小李"), _latest_frame=after, _pause_generation=0, _resume_event=asyncio.Event(),
                 _cancel_event=asyncio.Event(), _capture_post_action_frame=AsyncMock(return_value=(after, True)))
         rt._resume_event.set()
         rt.plan.confirm, rt.plan.show = AsyncMock(return_value=True), AsyncMock()
@@ -104,6 +104,12 @@ def test_authorization_guard_checks_content_target_and_pause(monkeypatch):
             with pytest.raises(RuntimeError, match="dispatch_target_changed"):
                 await asyncio.to_thread(check_dispatch)
             command.args["x"] = 200
+            rt._latest_frame = ScreenFrame(b'mock', 100, 100, seq=1, ts=3)
+            check_dispatch()
+            rt._latest_frame = ScreenFrame(b'different recipient', 100, 100, seq=2, ts=4)
+            with pytest.raises(RuntimeError, match='dispatch_target_changed'):
+                await asyncio.to_thread(check_dispatch)
+            rt._latest_frame = after
             rt._pause_generation += 1
             with pytest.raises(RuntimeError):
                 check_dispatch()

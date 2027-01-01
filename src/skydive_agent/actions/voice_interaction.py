@@ -7,6 +7,17 @@ import unicodedata
 from .local_windows import LocalWindowsCommand, match_windows_command
 
 
+def collaboration_mode(text: str) -> str | None:
+    command = text.strip(' ，。！,.!')
+    if command in ('我自己来', '我自己操作', '让我自己来'):
+        return 'manual'
+    if command in ('你来做', '你来操作'):
+        return 'execute'
+    if re.match(r'^(?:请|麻烦你|你)?(?:教我|指导我|只标注|只教我)', command):
+        return 'teach'
+    return None
+
+
 def voice_control(text: str) -> str | None:
     compact = re.sub(r"[\s，。！？,.!?、]+", "", unicodedata.normalize("NFKC", text).casefold())
     if compact in {"停", "停止", "取消", "取消任务", "停止任务", "别做了", "算了", "不用了", "stop", "cancel", "cancelthetask"}:

@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -46,6 +46,7 @@ class Invocation:
     sent: bool = False
     text: str = ""
     structured: dict | None = None
+    before_send: Callable[[], None] | None = None
     _last: float = -math.inf
     _value: float = -1
     _final: bool = False
@@ -632,8 +633,11 @@ async def _exchange(skill, arguments, *, confirmed=False):
             raise SkillError("工具列表过长。")
         entries = discovered if spec.tool == "managed_dispatch" else listing["tools"]
         definition = next(t for t in entries if t.get("name") == tool)
-        if spec.tool == "managed_dispatch" and approvals().get(skill.key) != skill.digest:
+        if approvals().get(skill.key) != skill.digest:
             raise SkillError("技能已停用，请在设置中重新确认。")
+        invocation = _invocation.get()
+        if invocation and invocation.before_send:
+            invocation.before_send()
         try:
             result = await _rpc(proc, next(ids), "tools/call", {"name": tool, "arguments": arguments})
         except (asyncio.CancelledError, TimeoutError):
@@ -648,6 +652,8 @@ async def _exchange(skill, arguments, *, confirmed=False):
             raise SkillError("技能执行失败，请检查依赖和输入内容。")
         if definition.get("outputSchema") is not None:
             await asyncio.to_thread(validate_result, definition["outputSchema"], result)
+        if approvals().get(skill.key) != skill.digest:
+            raise SkillError('技能已停用，已丢弃返回内容。')
         return result
 
 
@@ -746,6 +752,8 @@ async def run_skill(match_result, llm, *, confirmed=False):
             if not isinstance(structured, dict):
                 structured = None
             invocation = _invocation.get()
+            if skill.folder == bundled() / 'uia' and structured and isinstance(structured.get('message'), str):
+                text = structured['message']
             if invocation and capability(skill) == "act":
                 invocation.text, invocation.structured = text, structured
             if not text.strip() and structured is not None:

@@ -8,10 +8,10 @@ from PIL import Image, ImageDraw
 
 if __package__:
     from .light_art import ribbon_image
-    from .pet_bubbles import elapsed_label, font, monitor_area, task_progress
+    from .pet_bubbles import avoid_target, elapsed_label, font, monitor_area, task_progress
 else:
     from light_art import ribbon_image
-    from pet_bubbles import elapsed_label, font, monitor_area, task_progress
+    from pet_bubbles import avoid_target, elapsed_label, font, monitor_area, task_progress
 
 MINT = "#91EFDB"
 AMBER = "#FFD699"
@@ -19,7 +19,7 @@ INK = "#FAFBFF"
 RED = "#FFADAE"
 
 
-def place(rect, area, voice, task, gap):
+def place(rect, area, voice, task, gap, *, target=None):
     l, t, r, b = rect
     x, y, end, bottom = area
     w, h = voice
@@ -38,6 +38,18 @@ def place(rect, area, voice, task, gap):
         ty = b + gap if b + gap + th <= bottom else y
         if ty == y and h:
             vy = clamp(max(vy, ty+th+gap), y, bottom-h)
+    if target and w and h:
+        # Prefer the opposite ear over sliding the voice panel across the face.
+        margin = max(1, round(gap * 4 / 3))
+        px, py = target
+        if vx-margin <= px < vx+w+margin and vy-margin <= py < vy+h+margin:
+            other = center-ear-w if right else center+ear
+            if x <= other <= end-w and not other-margin <= px < other+w+margin:
+                vx = other
+            else:
+                vx, vy = avoid_target((vx, vy), voice, area, target, margin)
+    if tw and th:
+        tx, ty = avoid_target((tx, ty), task, area, target, gap)
     return (vx, vy), (tx, ty)
 
 
@@ -131,6 +143,19 @@ class Panel:
             win.bind("<ButtonRelease-1>", lambda e: owner.close_wave())
             win.bind("<Button-3>", lambda e: owner.open_panel())
 
+    def passthrough(self, enabled):
+        # Called from the input worker as well as Tk. Never call Tk from the worker.
+        user = ct.WinDLL('user32')
+        hwnd = self.surface.hwnd
+        style = user.GetWindowLongW(hwnd, -20)
+        if not style:
+            return False
+        desired = style | 0x20 if enabled else style & ~0x20
+        if desired != style:
+            user.SetWindowLongW(hwnd, -20, desired)
+        actual = user.GetWindowLongW(hwnd, -20)
+        return bool(actual) and bool(actual & 0x20) == enabled
+
     def show(self, frame, pos):
         if self.visible and self.last and self.last[0] is frame and self.last[1] == pos:
             return
@@ -155,6 +180,8 @@ class PetHUD:
         self.text = ""
         self.until = self.result_until = self.progress = 0
         self.result = ""
+        self.pending_task = None
+        self.pointer_active = False
         self.last = time.monotonic()
         self.width = 0
         self.caption_key = None
@@ -165,17 +192,29 @@ class PetHUD:
             if panel:
                 panel.hide()
         self.text = self.result = ""
+        self.pending_task = None
         self.rows = []
         self.caption_key = None
         self.progress = self.width = 0
+
+    def passthrough(self, enabled):
+        self.pointer_active = enabled
+        return self.voice is None or self.voice.passthrough(enabled)
 
     def transcript(self, text, final):
         self.text = text[-180:]
         self.until = time.monotonic() + (2 if final else 6)
 
-    def finish(self, outcome):
+    def finish(self, outcome, task_id=None):
         self.result = outcome
+        self.pending_task = task_id if outcome == "pending" else None
         self.result_until = time.monotonic() + (2 if outcome in ("completed", "executed") else 5)
+
+    def review(self, data):
+        if (self.result == "pending" and self.pending_task is not None
+                and self.pending_task == data.get("task_id") and not self.owner.chat.active
+                and time.monotonic() < self.result_until):
+            self.finish("completed" if data.get("confirmed") is True else "executed")
 
     def wave_frame(self, now, dt):
         v = self.owner
@@ -230,8 +269,10 @@ class PetHUD:
                 return None
             if self.result == "completed":
                 return "已完成", MINT, 1
+            if self.result == "pending":
+                return "已执行 · 待核实", AMBER, 0
             if self.result == "executed":
-                return "已执行", INK, 0
+                return "已执行 · 未核实", AMBER, 0
             if self.result in ("paused", "max_steps"):
                 return "已暂停", AMBER, 0, "pause"
             if self.result in ("cancelled", "stopped", "superseded"):
@@ -313,12 +354,17 @@ class PetHUD:
         status = self.task_state(now)
         bar = self.task_frame(v.scale,*status) if status else None
         if wave or bar:
-            vp,tp = place(rect, monitor_area(tuple(rect)), wave.size if wave else (0,0),
-                          bar.size if bar else (0,0), v.p(6))
+            area = monitor_area(tuple(rect))
+            target = v.pet.target
+            vp,tp = place(rect, area, wave.size if wave else (0,0),
+                          bar.size if bar else (0,0), v.p(6), target=target)
         if wave:
             if not self.voice:
                 self.voice = Panel(v, voice=True)
-            self.voice.show(wave,vp)
+            if not self.voice.visible and not self.voice.passthrough(self.pointer_active):
+                self.voice.hide()
+            else:
+                self.voice.show(wave, vp)
         elif self.voice:
             self.voice.hide()
             self.width = 0

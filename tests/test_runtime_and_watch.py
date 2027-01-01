@@ -677,7 +677,8 @@ def test_single_esc_or_stop_prevents_watch_from_resurrecting_stopped_task(tmp_pa
 
 
 @pytest.mark.parametrize("history_available", [True, False])
-def test_backed_off_watch_archives_without_running_llm(tmp_path, monkeypatch, capsys, history_available):
+@pytest.mark.parametrize('target', ['windows', 'macos'])
+def test_backed_off_watch_archives_without_running_llm(tmp_path, monkeypatch, capsys, history_available, target):
     from skydive_agent.api.skydive_session import SkydiveAppSession
 
     class NoLLM:
@@ -687,6 +688,7 @@ def test_backed_off_watch_archives_without_running_llm(tmp_path, monkeypatch, ca
 
     cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=True, proactive_screen_watch=True))
     cfg.context.runs_dir = str(tmp_path)
+    cfg.agent.device_target = target
     history = HistoryStore(tmp_path, session_id="backed-off")
     rt = SkyDiveRuntime(cfg, llm=NoLLM(), asr=MockASR(), history=history)
     session = SkydiveAppSession(None, rt)
@@ -711,6 +713,12 @@ def test_backed_off_watch_archives_without_running_llm(tmp_path, monkeypatch, ca
 
     assert session.runtime._latest_frame is not None
     assert session.runtime._latest_frame.seq == session.runtime._frame_seq
+    if target == 'windows':
+        store = session.runtime.history
+        assert store.summary_only
+        assert not (store.session_dir / 'events.jsonl').exists()
+        assert not any(store.frames_dir.glob('*'))
+        return
     events = (session.runtime.history.session_dir / "events.jsonl").read_text(encoding="utf-8")
     assert any(json.loads(line).get("label") == "background_observe" for line in events.splitlines())
 

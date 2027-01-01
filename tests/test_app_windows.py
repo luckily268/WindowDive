@@ -103,10 +103,160 @@ def test_foreground_switch_at_pointer_landing_blocks_input(monkeypatch, line):
     ex._send_inputs.assert_not_called()
 
 
+@pytest.mark.parametrize('state', ['background', 'minimized', 'absent', 'foreground', 'url'])
+def test_partial_voice_never_activates_or_launches(desktop, state, tmp_path):
+    from test_windows_duplex_voice import make_runtime
+
+    async def scenario():
+        rt = make_runtime(tmp_path, desktop.executor)
+        try:
+            if state not in ('absent', 'url'):
+                hwnd = 100 if state == 'foreground' else 5
+                desktop.windows[hwnd] = apps.Window(hwnd, 1, 1, 'notepad', False)
+            desktop.user.IsIconic.return_value = state == 'minimized'
+            cmd = match_windows_command('打开抖音网页版' if state == 'url' else '打开记事本')
+            assert cmd.verb == ('open_url' if state == 'url' else 'open_app')
+            await rt.prepare_voice_command(cmd)
+            desktop.user.ShowWindowAsync.assert_not_called()
+            desktop.user.SetForegroundWindow.assert_not_called()
+            desktop.launch.assert_not_called()
+            desktop.keys.assert_not_called()
+            assert not rt._voice_prepared
+            if state != 'url':
+                desktop.user.EnumWindows.assert_called_once()
+            if state == 'foreground':
+                desktop.user.GetForegroundWindow.return_value = 99
+                await rt.submit_text('打开记事本', source='voice')
+                desktop.user.SetForegroundWindow.assert_called_once_with(100)
+        finally:
+            await rt.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_drive_revoked_during_window_lookup(desktop, tmp_path):
+    from unittest.mock import AsyncMock
+    from test_windows_duplex_voice import make_runtime, SkydiveAppSession
+
+    async def scenario():
+        base = make_runtime(tmp_path, desktop.executor)
+        session = SkydiveAppSession(AsyncMock(), base)
+        session._wire_executor._local_executor = Mock(return_value=desktop.executor)
+        entered, release = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        desktop.windows[5] = apps.Window(5, 1, 1, 'notepad', False)
+        lookup = desktop.find
+
+        def delayed(hosts):
+            loop.call_soon_threadsafe(entered.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result(3)
+            return lookup(hosts)
+
+        desktop.find = delayed
+        try:
+            await session.handle_json('{"type":"session.create","data":{"mode":"drive","drive_consent":true}}')
+            await session.runtime.submit_text('打开记事本', source='voice', wait=False)
+            worker = session.runtime._active_task
+            await asyncio.wait_for(entered.wait(), 2)
+            await session.handle_json('{"type":"client.state","data":{"drive_consent":false}}')
+            assert worker.cancelled()
+        finally:
+            release.set()
+            await session.runtime.aclose()
+            await base.aclose()
+
+    asyncio.run(scenario())
+    desktop.user.SetForegroundWindow.assert_not_called()
+    desktop.launch.assert_not_called()
+
+
+def test_pause_resume_during_window_lookup_blocks_old_switch(desktop, tmp_path):
+    from test_windows_duplex_voice import make_runtime
+
+    async def scenario():
+        rt = make_runtime(tmp_path, desktop.executor)
+        desktop.windows[5] = apps.Window(5, 1, 1, 'notepad', False)
+        lookup = desktop.find
+
+        def interrupted(hosts):
+            target = lookup(hosts)
+            rt.set_voice_pause(True)
+            rt.set_voice_pause(False)
+            return target
+
+        desktop.find = interrupted
+        try:
+            result = await rt.submit_text('打开记事本', source='voice')
+            assert result['status'] == 'paused'
+            desktop.user.SetForegroundWindow.assert_not_called()
+            desktop.launch.assert_not_called()
+        finally:
+            await rt.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['stable', 'before_move', 'replaced', 'missing', 'late_pause', 'distant', 'unavailable'])
+def test_voice_control_revalidated_at_mouse_landing(monkeypatch, case):
+    import time
+    from dataclasses import replace
+    from skydive_agent.context import desktop as context
+    from skydive_agent.types import ScreenFrame
+
+    monkeypatch.setattr(win, 'check_windows_uipi_target', lambda *a: (True, ''))
+    monkeypatch.setattr(win, 'enable_windows_dpi_awareness', lambda: None)
+    for name in ('get_windows_primary_bounds', 'get_windows_virtual_bounds'):
+        monkeypatch.setattr(win, name, lambda: (0, 0, 1000, 800))
+    ex = win.WindowsExecutor()
+    ex._move_abs = Mock()
+    ex._check_landing = Mock()
+    ex._send_inputs = Mock()
+    control = context.ControlIdentity(1, 42, (3, 7), (40, 45, 60, 70), 'ButtonControl')
+    state = dict(window='Editor #1', size=[1000, 800], cursor=[50, 60], pid=42)
+    desk = context.Desktop()
+    frame = ScreenFrame(b'', 1000, 800)
+    desk.observe(frame, state)
+    token = context.speech_focus.set((time.time(), dict(state, control=control)))
+    try:
+        assert not desk.resolve('点这个', frame, 'pixel', voice=True)
+    finally:
+        context.speech_focus.reset(token)
+    cmd = parse_action_line('click 900 700' if case == 'distant' else 'click 50 60')
+    target = desk.pointed_action(cmd, frame)
+    assert target.control == control and 'runtime_id' not in desk.context(frame)
+    paused = False
+    def probe(x, y):
+        nonlocal paused
+        if not ex._move_abs.called:
+            return replace(control, runtime_id=(3, 8)) if case == 'before_move' else control
+        ex._check_landing.assert_called_once_with(x, y)
+        if case == 'late_pause':
+            paused = True
+        if case == 'unavailable':
+            raise OSError
+        if case == 'missing':
+            return None
+        return replace(control, runtime_id=(3, 8)) if case in ('replaced', 'distant') else control
+    monkeypatch.setattr(context, 'control_at', probe)
+    with bind_dispatch(lambda: not paused, control=target.control):
+        if case == 'stable':
+            ex._exec_win32_sync(cmd, frame)
+            ex._send_inputs.assert_called_once()
+        else:
+            with pytest.raises(RuntimeError, match='dispatch_target_changed'):
+                ex._exec_win32_sync(cmd, frame)
+            ex._send_inputs.assert_not_called()
+            if case in ('distant', 'before_move'):
+                ex._move_abs.assert_not_called()
+            else:
+                ex._move_abs.assert_called_once()
+
+
 def test_already_active_wins_even_when_z_order_differs(desktop):
     for hwnd in (44, 100):
         desktop.windows[hwnd] = apps.Window(hwnd, 1, 1, "weixin", False)
-    assert run(desktop).ok
+    result = run(desktop)
+    assert result.ok and result.effect_verified
     desktop.user.SetForegroundWindow.assert_not_called()
     desktop.launch.assert_not_called()
     desktop.keys.assert_not_called()
@@ -125,7 +275,8 @@ def test_restore_latest_local_window_without_new_process(desktop):
 
 def test_no_partial_process_match(desktop):
     desktop.windows[3] = apps.Window(3, 5, 5, "wechatupdate", False)
-    assert run(desktop).ok
+    result = run(desktop)
+    assert result.ok and not result.effect_verified
     desktop.user.SetForegroundWindow.assert_not_called()
     desktop.launch.assert_called_once_with("WeChat.exe")
     desktop.keys.assert_not_called()

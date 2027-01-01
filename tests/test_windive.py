@@ -103,7 +103,7 @@ def test_risky_action_bound_to_foreground(monkeypatch, allowed, changed, expecte
     monkeypatch.setattr(runtime, "edit_focus", focus)
     frame = ScreenFrame(b"unchanged", 80, 60, 1, ts=1.0)
     fresh = ScreenFrame(b"unchanged", 80, 60, 2, ts=2.0)
-    rt = SimpleNamespace(plan=Plan("发送消息"), _resume_event=asyncio.Event(), _cancel_event=asyncio.Event(),
+    rt = SimpleNamespace(plan=Plan("发送消息"), _latest_frame=fresh, _resume_event=asyncio.Event(), _cancel_event=asyncio.Event(),
                          _capture_post_action_frame=AsyncMock(return_value=(fresh, True)),
                          cfg=SimpleNamespace(agent=SimpleNamespace(coord_space="pixel")))
     rt._resume_event.set()

@@ -103,6 +103,86 @@ def test_disconnect_keeps_pending_write_and_blocks_replay(item):
     assert resumed.denied and resumed.calls == 0
 
 
+@pytest.mark.parametrize('change', ['session', 'skill', 'revision', 'activity'])
+def test_recheck_after_tool_listing(item, monkeypatch, change):
+    from skydive_agent.actions.local_windows import InputTurn
+    plan, runtime = setup(dict(tool=1, query='fetch'))
+    from skydive_agent.agent.tasks import TaskShelf
+    runtime.shelf = TaskShelf(None)
+    job = runtime.shelf.make(plan.goal, 'auto')
+    runtime.skills_allowed = lambda: True
+    sent = []
+    rpc = skills._rpc
+
+    activity = 10
+    async def observe(proc, number, method, params):
+        nonlocal activity
+        sent.append(method)
+        result = await rpc(proc, number, method, params)
+        if method == 'tools/list':
+            if change == 'activity':
+                activity += 1
+            elif change == 'session':
+                runtime.skills_allowed = lambda: False
+            elif change == 'skill':
+                skills.toggle(item)
+            else:
+                plan.supplement('停止写入')
+        return result
+
+    monkeypatch.setattr(skills, '_rpc', observe)
+    if change == 'revision':
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(plan.advance(runtime))
+    else:
+        with InputTurn(lambda: activity).bind():
+            asyncio.run(plan.advance(runtime))
+        assert plan.denied
+    assert 'tools/list' in sent and 'tools/call' not in sent
+    assert not plan.uncertain_effect and not plan.handled
+    assert not job['inflight'] and 'pending_key' not in job
+    assert job['actions'][-1].startswith('技能未发出')
+    runtime.shelf.close()
+
+
+@pytest.mark.parametrize('change', ['session', 'skill', 'revision'])
+def test_revoke_after_call_keeps_pending_write(item, monkeypatch, change):
+    from skydive_agent.agent.tasks import TaskShelf
+    plan, runtime = setup(dict(tool=1, query='fetch'))
+    runtime.shelf = TaskShelf(None)
+    job = runtime.shelf.make(plan.goal, 'auto')
+    sent = []
+    rpc = skills._rpc
+
+    async def observe(proc, number, method, params):
+        result = await rpc(proc, number, method, params)
+        if method == 'tools/call':
+            sent.append(method)
+            if change == 'session':
+                runtime.skills_allowed = lambda: False
+            elif change == 'skill':
+                skills.toggle(item)
+            else:
+                plan.supplement('停止写入')
+        return result
+
+    monkeypatch.setattr(skills, '_rpc', observe)
+    try:
+        if change == 'revision':
+            with pytest.raises(asyncio.CancelledError):
+                asyncio.run(plan.advance(runtime))
+        else:
+            asyncio.run(plan.advance(runtime))
+        assert sent == ['tools/call']
+        assert plan.uncertain_effect and job['inflight'] and job['pending_key'] in plan.handled
+        assert 'summary' not in str(plan.results)
+        plan.supplement('继续')
+        asyncio.run(plan.advance(runtime))
+        assert plan.denied and sent == ['tools/call']
+    finally:
+        runtime.shelf.close()
+
+
 def test_no_phantom_pending_write_when_grant_was_revoked(item):
     plan, runtime = setup(dict(tool=1, query="fetch"))
 

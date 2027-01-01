@@ -123,6 +123,34 @@ def test_controls_require_binding(skill):
         asyncio.run(skills.run_skill((skill, "点击 Save"), None, confirmed=True))
 
 
+@pytest.mark.parametrize('role,proof,expected', [('Button', False, 'executed'), ('Edit', True, 'completed'),
+                                                  ('Edit', None, 'executed'), ('Edit', 'true', 'executed')])
+def test_direct_control_receipt_depends_on_readback(skill, monkeypatch, tmp_path, role, proof, expected):
+    from test_wd_receipts import base_runtime
+
+    async def run():
+        rt = base_runtime(tmp_path)
+        rt.plan = Plan('direct')
+        rt.plan.direct = True
+        rt.plan.confirm = AsyncMock(return_value=True)
+        rt._emit = AsyncMock()
+        monkeypatch.setattr(skills, 'probe_control', AsyncMock(return_value=dict(
+            target='bound', window='fixture', role=role)))
+        query = '填写 Search|abc' if role == 'Edit' else '点击 Save'
+        result = dict(content=[dict(type='text', text='fixture')])
+        if proof is not None:
+            result['structuredContent'] = dict(message='fixture', effect_verified=proof)
+        monkeypatch.setattr(skills, '_exchange', AsyncMock(return_value=result))
+        try:
+            result = await rt._run_skill('direct', 'text', (skill, query))
+            assert result['status'] == expected
+            assert (rt.plan.status == '已完成') == (expected == 'completed')
+            assert rt._emit.await_args.kwargs['status'] == expected
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("consent", [True, False])
 def test_planner_uses_live_controls(skill, monkeypatch, consent):
     async def run():
@@ -278,6 +306,8 @@ $f.Add_Shown({[Console]::WriteLine($f.Handle.ToInt64()); [Console]::Out.Flush()}
         folder.mkdir()
         (folder / "skill.json").write_bytes((source / "skill.json").read_bytes())
         (folder / "server.py").write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(source.parents[2] / 'src')!r})\n"
             "from skydive_agent.desktop_skills import uia\n"
             f"uia.foreground_target = lambda **kw: ({hwnd}, {proc.pid}, 1, 'Test')\n"
             + (source / "server.py").read_text("utf8"), encoding="utf8")
@@ -291,8 +321,11 @@ $f.Add_Shown({[Console]::WriteLine($f.Handle.ToInt64()); [Console]::Out.Flush()}
                                 ("点击 Sample Save", "界面变化")]:
                 preview = await skills.probe_control(item, q)
                 bound = skills.ControlApproval(preview["target"])
-                result, _ = await skills.run_skill((item, q), None, confirmed=bound)
+                call = skills.Invocation(AsyncMock())
+                with skills.observe_call(call):
+                    result, _ = await skills.run_skill((item, q), None, confirmed=bound)
                 assert expected in result
+                assert call.structured['effect_verified'] is ('Sample Save' not in q)
                 if "Local test" in q:
                     with pytest.raises(skills.SkillError, match="变化"):
                         await skills.run_skill((item, q), None, confirmed=bound)

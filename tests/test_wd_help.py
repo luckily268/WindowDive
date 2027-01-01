@@ -111,6 +111,10 @@ def test_opt_in_learning_retains_strategy_only(tmp_path, monkeypatch):
     rt = runtime("整理Excel报价表 客户甲")
     plan = rt.plan
     plan.recovery_methods = ["dismiss", "help", "客户甲秘密"]
+    plan.steps = ['整理报价表']
+    rt.llm = NS(reflect_low_thinking=AsyncMock(return_value=NS(content=json.dumps(
+        dict(observations=['报价单已按单价排序'], missing='', blocked=False)))))
+    assert asyncio.run(plan.review(rt, '报价单已排序', None, '')) == ('', False)
     assert not agent_skills.learn(plan, "paused")
     folder = agent_skills.learn(plan, "completed")
     raw = (folder / "SKILL.md").read_text("utf8")
@@ -119,11 +123,35 @@ def test_opt_in_learning_retains_strategy_only(tmp_path, monkeypatch):
     agent_skills.tools.toggle(agent_skills.discover()[0][0])
     monkeypatch.setattr(research, "_search", AsyncMock(side_effect=AssertionError("local preferred")))
     ref = asyncio.run(research.lookup(rt, plan, plan.goal, "需要查阅文档"))
-    assert "遮挡" in ref
+    assert isinstance(ref, research.LocalReference) and "遮挡" in ref.text
+    assert agent_skills.current(ref.guides)
 
 
 def proposal(**fields):
     return NS(content=json.dumps(dict(steps=["完成原任务"], completed=0, **fields)))
+
+
+def test_planning_checks_guide_added_after_initial_scan(tmp_path, monkeypatch):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    rt = runtime('在 Excel 里给重复的单元格加条件格式')
+    rt.llm = NS(reflect_low_thinking=AsyncMock(side_effect=[proposal(help_topic='Excel'), proposal()]))
+    lookup = research.lookup
+
+    async def local(*args):
+        path = skills.home() / 'skills' / 'layout' / 'SKILL.md'
+        path.parent.mkdir(parents=True)
+        path.write_text('---\nname: layout\ndescription: test\nmetadata:\n  windows-apps: "Excel"\n---\nPRIVATE-HINT', 'utf8')
+        skills.toggle(agent_skills.discover()[0][0])
+        ref = await lookup(*args)
+        assert 'PRIVATE-HINT' in ref.text
+        skills.toggle(ref.guides[0])
+        return ref
+
+    monkeypatch.setattr(research, '_search', AsyncMock(side_effect=AssertionError('no network')))
+    monkeypatch.setattr(research, 'lookup', local)
+    asyncio.run(rt.plan.advance(rt))
+    assert rt.plan.denied and rt.llm.reflect_low_thinking.await_count == 1
+    assert 'PRIVATE-HINT' not in rt.plan.context()
 
 
 def test_proactive_guide_is_ephemeral_and_not_a_completed_step(tmp_path, monkeypatch):

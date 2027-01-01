@@ -1,11 +1,13 @@
 """Scripted desktop frames and responses only. No desktop control, HTTP or paid model."""
 import asyncio
+import io
 import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent import recovery, research
@@ -183,6 +185,69 @@ def test_help_then_resume_original_goal_and_discard_excerpt(tmp_path, monkeypatc
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('change', ['none', 'disable', 'edit', 'delete', 'reply', 'target'])
+def test_local_help_rechecked_after_capture(tmp_path, monkeypatch, change):
+    from skydive_agent import agent_skills, windows_skills
+
+    async def run():
+        lookup = research.lookup
+        script = Script(['escalate "help"', 'click 20 30', 'done "ok"'],
+                        ['[recover:help] Word feature location'])
+        rt = desktop(tmp_path, monkeypatch, script, capture=lambda seq: b'menu' if seq <= 3 else b'result')
+        monkeypatch.setattr(research, 'lookup', lookup)
+        monkeypatch.setattr(research, '_search', AsyncMock(side_effect=AssertionError('no network')))
+        path = windows_skills.home() / 'skills' / 'layout' / 'SKILL.md'
+        path.parent.mkdir(parents=True)
+        path.write_text('---\nname: layout\ndescription: test\nmetadata:\n  windows-apps: "Word"\n---\nLOCAL-MARGIN', 'utf8')
+        item, = agent_skills.discover()[0]
+        windows_skills.toggle(item)
+        item, = agent_skills.discover(enabled_only=True)[0]
+        def disable():
+            windows_skills.toggle(item)
+            assert item.key not in windows_skills.approvals()
+
+        stream = script.stream_fast_action
+        async def reply(messages):
+            if change == 'reply' and 'LOCAL-MARGIN' in str(messages):
+                disable()
+            async for delta in stream(messages):
+                yield delta
+        script.stream_fast_action = reply
+        original = rt._capture_post_action_frame
+        seen = []
+
+        async def capture(label, **kwargs):
+            if label == 'recovery_target' and change == 'target':
+                disable()
+            if label == 'recovery':
+                seen.append(label)
+                if change == 'disable':
+                    disable()
+                elif change == 'edit':
+                    path.write_text(path.read_text('utf8') + ' changed', 'utf8')
+                elif change == 'delete':
+                    path.unlink()
+            return await original(label, **kwargs)
+
+        rt._capture_post_action_frame = capture
+        result = await execute(rt)
+        assert seen == ['recovery'], result.get('error')
+        assert 'LOCAL-MARGIN' not in str(rt.memory.messages()) + str(result)
+        if change == 'none':
+            assert 'LOCAL-MARGIN' in script.requests[1]
+            assert result['status'] == 'completed'
+        elif change in ('reply', 'target'):
+            assert item.key not in windows_skills.approvals()
+            assert 'LOCAL-MARGIN' in script.requests[1]
+            assert len(script.requests) == 2 and result['status'] == 'paused'
+            assert not any(cmd.verb == 'click' for cmd in rt.executor.executed)
+        else:
+            assert not any('LOCAL-MARGIN' in request for request in script.requests[1:])
+            assert len(script.requests) == 1 and result['status'] == 'paused'
+
+    asyncio.run(run())
+
+
 def test_incomplete_view_resumes_with_a_scroll_without_research(tmp_path, monkeypatch):
     async def run():
         script = Script(['escalate "列表未显示完整"', 'scroll 50 50 0 75', 'done "找到"'],
@@ -254,6 +319,135 @@ def test_initial_popup_requires_stable_pixels_safe_label_and_single_click(tmp_pa
         else:
             assert result["status"] == "paused", result
             assert actions == (["click 50 30"] if case == "unchanged" else [])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['immediate', 'late', 'stalled', 'revoked', 'changed_during_refresh'])
+def test_scroll_recovery_receiver(tmp_path, monkeypatch, case, record_property):
+    async def run():
+        page = 0
+        reads = 0
+        scrolls = 0
+        images = []
+        for shade in (240, 80):
+            buffer = io.BytesIO()
+            Image.new('L', (100, 100), shade).save(buffer, 'PNG')
+            images.append(buffer.getvalue())
+
+        def capture(seq):
+            nonlocal reads, page
+            if scrolls:
+                reads += 1
+                if case == 'immediate' or (case == 'late' and reads >= 2):
+                    page = scrolls
+                if case == 'changed_during_refresh' and reads == 2:
+                    rt.plan.updates.append('改为查看上一页')
+                    return images[1]
+            return images[min(page, 1)]
+
+        script = Script(['escalate "列表未显示完整"', 'scroll 50 50 0 75', 'done "找到"'],
+                        ['[recover:scroll] 列表未显示完整'])
+        rt = desktop(tmp_path, monkeypatch, script, capture=capture)
+        dispatch = rt.executor.execute
+        async def receive(cmd, frame):
+            nonlocal scrolls
+            if cmd.verb == 'scroll':
+                scrolls += 1
+            return await dispatch(cmd, frame)
+        rt.executor.execute = receive
+        def revoke(event):
+            if case == 'revoked' and event.type == 'action.emit' and event.data['verb'] == 'scroll':
+                rt.plan.uncertain_effect = True
+        rt.on_event(revoke)
+        started = time.perf_counter()
+        result = await execute(rt)
+        elapsed = round(1000 * (time.perf_counter() - started), 1)
+        for key, value in dict(page=page, reads=reads, scrolls=scrolls, elapsed_ms=elapsed,
+                               status=result['status'], model_calls=len(script.requests)).items():
+            record_property(key, value)
+        assert scrolls == (0 if case == 'revoked' else 1)
+        if case == 'changed_during_refresh':
+            assert reads == 2 and len(script.requests) == 2
+        assert page == int(case in ('immediate', 'late'))
+        assert result['status'] == ('completed' if page == 1 else 'paused')
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['unknown', 'recheck', 'inflight', 'replacement'])
+def test_late_effect_during_recovery_lookup(tmp_path, monkeypatch, case):
+    async def run():
+        rt = desktop(tmp_path, monkeypatch, Script([]))
+        resolver = recovery.GoalRecovery()
+        shelf = rt.shelf
+        async def lookup(*_):
+            if case == 'unknown':
+                rt.plan.uncertain_effect = True
+            elif case == 'recheck':
+                rt.plan.pending_recheck = True
+            elif case == 'inflight':
+                rt.shelf = SimpleNamespace(current={'inflight': 'pending'})
+            else:
+                rt.plan = Plan('replacement')
+            return 'stale help'
+        research.lookup.side_effect = lookup
+        rt._capture_post_action_frame = AsyncMock(return_value=(ScreenFrame(b'a', 100, 100, 2), True))
+        try:
+            verdict = ReflectionDecision(task_completed=False, should_continue=False,
+                                         next_action_plan='[recover:help] feature location')
+            assert not await resolver.resume(rt, rt.plan, rt.plan.goal, verdict)
+            rt._capture_post_action_frame.assert_not_awaited()
+            assert not resolver.pending and resolver.take_reference() == ('', ())
+        finally:
+            rt.shelf = shelf
+            await rt.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['amended', 'verify', 'capture', 'dispatch', 'stale_seq', 'timeout',
+                                  'replaced', 'redirected', 'resized', 'same_pixels'])
+def test_popup_recovery_retains_authority_until_dispatch(tmp_path, monkeypatch, case):
+    async def run():
+        script = Script(['# state: dismiss ad|关闭广告\nclick 50 30', 'done "ok"'])
+        rt = desktop(tmp_path, monkeypatch, script, capture=lambda seq: b'ad' if seq <= 2 else b'result')
+        if case == 'amended':
+            rt.plan.updates.append('不要关闭弹窗')
+        async def verify(*_):
+            if case == 'verify':
+                rt.plan.uncertain_effect = True
+            if case == 'timeout':
+                await asyncio.sleep(.1)
+            return True
+        if case == 'timeout':
+            monkeypatch.setattr(recovery, 'RECOVERY_SECONDS', .03, raising=False)
+        rt.reflector.verify_recovery_target = AsyncMock(side_effect=verify)
+        capture = rt._capture_post_action_frame
+        async def observe(reason, **kwargs):
+            frame, ok = await capture(reason, **kwargs)
+            if reason == 'recovery_target':
+                if case == 'capture':
+                    rt.plan.pending_recheck = True
+                if case == 'stale_seq':
+                    frame = ScreenFrame(b'ad', 100, 100, 1, ts=frame.ts)
+            return frame, ok
+        rt._capture_post_action_frame = observe
+        def on_event(event):
+            if case == 'dispatch' and event.type == 'action.emit':
+                rt.plan.updates.append('不要关闭弹窗')
+            if event.type == 'action.emit' and event.data.get('verb') == 'click':
+                if case == 'redirected':
+                    event.data['args']['x'] = 75
+                if case in ('replaced', 'resized', 'same_pixels'):
+                    rt._store_captured_frame(ScreenFrame(b'pay' if case == 'replaced' else b'ad',
+                                                         120 if case == 'resized' else 100, 100), 'refresh')
+        rt.on_event(on_event)
+        result = await execute(rt)
+        if case == 'same_pixels':
+            assert [c.args for c in rt.executor.executed if c.verb == 'click'] == [{'x': 50, 'y': 30}]
+            return
+        assert not rt.executor.executed
+        assert result['status'] == 'paused', result
+        if case == 'amended':
+            rt.reflector.verify_recovery_target.assert_not_awaited()
     asyncio.run(run())
 
 

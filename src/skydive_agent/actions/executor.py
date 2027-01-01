@@ -208,6 +208,9 @@ class DryRunExecutor:
     def __init__(self) -> None:
         self.executed: list[ActionCommand] = []
 
+    async def prepare_voice(self, cmd):
+        return await self.execute(cmd, None)
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         self.executed.append(cmd)

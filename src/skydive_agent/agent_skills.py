@@ -38,6 +38,11 @@ class Guide:
         # Never reuse executable approvals, even for the same directory.
         return str(self.folder / "SKILL.md")
 
+    @property
+    def learned(self):
+        return bool(re.fullmatch('learned-[0-9a-f]{16}', self.folder.name)
+                    and self.manifest.description.startswith('本地学习 · '))
+
 
 def _read(folder):
     root = tools.home() / "skills"
@@ -124,6 +129,57 @@ def load(guide):
     raise tools.SkillError("技能已修改或停用，请在设置中重新确认。")
 
 
+def preview(guide):
+    """Local display only, including disabled drafts. Never used by planning."""
+    try:
+        raw, digest = _read(guide.folder)
+        if digest == guide.digest:
+            return _parse(raw, guide.folder)[1]
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise tools.SkillError('技能已变化，请刷新后重新审阅。')
+
+
+def current(guides):
+    state = tools.approvals()
+    try:
+        return all(state.get(item.key) == item.digest == _read(item.folder)[1] for item in guides)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _draft(purpose, body, app):
+    metadata = f'metadata:\n  windows-apps: "{app}"\n' if app else ''
+    digest = sha256((purpose + body + metadata).encode()).hexdigest()[:16]
+    name = 'learned-' + digest
+    description = '本地学习 · ' + purpose + '。仅在目标和操作方式相符时参考。'
+    return name, f'---\nname: {name}\ndescription: {description}\n{metadata}---\n\n{body}\n'.encode()
+
+
+def delete_learned(guide):
+    """Remove only an unchanged generated file; never recursively delete a folder."""
+    from dataclasses import replace
+    from .agent.research import product
+    try:
+        folder = guide.folder
+        path = folder / 'SKILL.md'
+        raw, digest = _read(folder)
+        info, body = _parse(raw, folder)
+        purpose = info.description.removeprefix('本地学习 · ').partition('。')[0]
+        name, expected = _draft(purpose, body.strip(), product(info.apps[0]) if info.apps else '')
+        if (digest != guide.digest or raw != expected or folder.name != name or list(folder.iterdir()) != [path]
+                or folder.parent.is_symlink() or folder.parent.resolve().parent != tools.home().resolve()):
+            raise ValueError
+        if guide.key in tools.approvals(for_update=True):
+            tools.toggle(replace(guide, enabled=True))
+        if _read(folder)[1] != digest:
+            raise ValueError
+        path.unlink()
+        folder.rmdir()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise tools.SkillError('仅能删除未修改且无其他文件的本地学习草稿，请刷新后核对。') from exc
+
+
 # Extract only vocabulary from the request. Never interpolate arbitrary conversation,
 # model output, paths, URLs, app titles or tool arguments into reusable instructions.
 _INTENT = re.compile(
@@ -145,14 +201,19 @@ _RECOVERY_NOTES = {
 def learn(plan, status, actions=()):
     """Create a disabled, deduplicated local guide from a completed workflow."""
     from .context.layers import private_request
-    if status != "completed" or plan.direct or plan.denied or plan.pending:
+    if status != "completed" or not plan.verified_for_learning():
         return
     request = "\n".join([plan.goal, *plan.updates])
-    if private_request(request) or plan.failed_check():
+    if private_request(request):
         return
     intents = list(dict.fromkeys(m.group().lower() for m in _INTENT.finditer(request)))[:8]
-    operations = list(dict.fromkeys(op for op in plan.operations
-                                    if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}", op)))
+    # Tool identifiers can contain tenant names, account IDs or private hostnames.
+    verbs = {'read', 'search', 'browse', 'compare', 'lookup', 'extract', 'write', 'create',
+             'verify', 'export', 'save', 'sort', 'filter', 'translate', 'summarize'}
+    from .agent.browser import PUBLIC_OPERATIONS
+    operations = [op if op in PUBLIC_OPERATIONS else
+                  verb if (verb := op.rsplit('.', 1)[-1].lower()) in verbs else '工具调用'
+                  for op in plan.operations[:24]]
     # GUI actions are auxiliary hints. Never persist click positions or keystrokes.
     ui = list(dict.fromkeys(a for a in actions if a in {
         "open_app", "click", "scroll", "drag", "type", "press", "hotkey", "screenshot"}))
@@ -183,11 +244,7 @@ def learn(plan, status, actions=()):
     body = "\n\n".join(lines)
     from .agent.research import product
     app = product(request) if methods else ""
-    metadata = f'metadata:\n  windows-apps: "{app}"\n' if app else ""
-    digest = sha256((purpose + body + metadata).encode()).hexdigest()[:16]
-    name = "learned-" + digest
-    description = "本地学习 · " + purpose + "。仅在目标和操作方式相符时参考。"
-    raw = f"---\nname: {name}\ndescription: {description}\n{metadata}---\n\n{body}\n".encode()
+    name, raw = _draft(purpose, body, app)
     root = tools.home() / "skills"
     folder = root / name
     try:

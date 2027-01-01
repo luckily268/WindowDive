@@ -266,11 +266,13 @@ class RealtimeSessionBridge:
         self._last_openai_goal: str = ""
         self._last_video_sent_at: float = 0.0
         self._frame_dirty_for_openai: bool = True
-        self._last_openai_frame_seq: int = -1
+        self._turn_frame: ScreenFrame | None = None
+        self._last_video_frame: ScreenFrame | None = None
 
         # Current turn / multi-step task tracking
         self._line_buf: str = ""
         self._turn_acted_gui: bool = False
+        self._task_acted_gui = False
         self._turn_saw_terminal: bool = False
         self._turn_any_cmd: bool = False
         self._step_count: int = 0
@@ -377,6 +379,7 @@ class RealtimeSessionBridge:
                 return False
 
     def _reset_turn_state(self, *, reset_steps: bool = False) -> None:
+        self._turn_frame = None
         self._line_buf = ""
         self._turn_acted_gui = False
         self._turn_saw_terminal = False
@@ -386,8 +389,11 @@ class RealtimeSessionBridge:
         self.last_ttft_ms = None
         if reset_steps:
             self._step_count = 0
+            self._task_acted_gui = False
 
     def _invalidate_turn(self) -> None:
+        self._turn_frame = None
+        self._last_video_frame = None
         # An old worker may still be awaiting a screenshot when the next turn
         # resets _turn_cancelled. Its generation must never become current again.
         self._turn_generation += 1
@@ -450,7 +456,8 @@ class RealtimeSessionBridge:
             return
         self._last_video_sent_at = now
         b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
-        await self._ws_send(
+        generation = self._turn_generation
+        sent = await self._ws_send(
             {
                 "realtimeInput": {
                     "video": {
@@ -461,15 +468,18 @@ class RealtimeSessionBridge:
             }
         )
 
+        if sent and generation == self._turn_generation:
+            self._last_video_frame = frame
+
     async def _attach_openai_screen_item_if_needed(self, frame: ScreenFrame | None, *, force: bool = False) -> None:
         if frame is None or not self._openai_supports_image:
             return
-        if not force and not self._frame_dirty_for_openai and frame.seq == self._last_openai_frame_seq:
+        if not force and not self._frame_dirty_for_openai and frame is self._turn_frame:
             return
         self._frame_dirty_for_openai = False
-        self._last_openai_frame_seq = frame.seq
         b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
-        await self._ws_send(
+        generation = self._turn_generation
+        sent = await self._ws_send(
             {
                 "type": "conversation.item.create",
                 "item": {
@@ -488,6 +498,9 @@ class RealtimeSessionBridge:
                 },
             }
         )
+
+        if sent and generation == self._turn_generation:
+            self._turn_frame = frame
 
     async def _request_openai_response(self, content: list[dict[str, Any]]) -> bool:
         generation = self._turn_generation
@@ -530,14 +543,15 @@ class RealtimeSessionBridge:
             self._last_openai_goal = goal
             content_parts: list[dict[str, Any]] = []
             if frame is not None and self._openai_supports_image:
+                self._turn_frame = frame
                 b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
                 content_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
                 self._frame_dirty_for_openai = False
-                self._last_openai_frame_seq = frame.seq
             content_parts.append({"type": "input_text", "text": f"User request: {goal}\nEmit executable action line(s) now."})
             return await self._request_openai_response(content_parts)
 
         # Gemini Live `clientContent`
+        self._turn_frame = frame
         parts: list[dict[str, Any]] = []
         if frame is not None:
             b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
@@ -556,7 +570,8 @@ class RealtimeSessionBridge:
 
     async def _stream_delta(self, chunk: str) -> None:
         self._enqueue_text_delta(chunk)
-        if not self._turn_cancelled and (preview := preview_speech(self._line_buf)):
+        if (not self._turn_cancelled and not self._task_acted_gui and self._exec_queue.empty()
+                and (preview := preview_speech(self._line_buf))):
             await self._emit("say.preview", text=preview)
 
     def _enqueue_text_delta(self, chunk: str) -> None:
@@ -597,10 +612,14 @@ class RealtimeSessionBridge:
                 continue
             self._turn_any_cmd = True
             verb = parsed.verb.lower()
+            if verb == "say" and self._task_acted_gui:
+                # Free-form post-action speech cannot certify a desktop effect.
+                continue
             if verb in ("done", "noop"):
                 self._turn_saw_terminal = True
             elif verb not in _NON_GUI_VERBS:
                 self._turn_acted_gui = True
+                self._task_acted_gui = True
 
             if not self._active_turn_opened_task and verb != "noop":
                 generation = self._turn_generation
@@ -609,9 +628,26 @@ class RealtimeSessionBridge:
                 if generation != self._turn_generation:
                     continue
 
-            frame = self._get_latest_frame()
-            mapped_cmd = _convert_norm1000_cmd_to_session_space(parsed, frame, self._get_coord_space())
-            await self._execute_action(mapped_cmd, frame)
+            generation = self._turn_generation
+            try:
+                # Map against the image supplied to the model, never a later
+                # capture that might have a different size or foreground.
+                frame = self._turn_frame
+                mapped_cmd = _convert_norm1000_cmd_to_session_space(parsed, frame, self._get_coord_space())
+                result = await self._execute_action(mapped_cmd, frame)
+                if result.ok is True:
+                    continue
+                reason = "action_failed"
+            except Exception:
+                # Dispatch may already have happened. Never retry an uncertain effect.
+                reason = "action_result_unknown"
+            if generation != self._turn_generation:
+                continue
+            self._invalidate_turn()
+            if self._active_turn_opened_task:
+                self._active_turn_opened_task = False
+                await self._close_task("failed", reason)
+            await self._set_label("Listening", None)
 
     async def _on_turn_finished(self) -> None:
         if self._turn_cancelled:
@@ -654,6 +690,7 @@ class RealtimeSessionBridge:
                     return
                 await self._request_openai_response([{"type": "input_text", "text": cont_prompt}])
             elif self.provider == "gemini_live":
+                self._turn_frame = next_frame
                 parts: list[dict[str, Any]] = []
                 if next_frame is not None:
                     b64 = base64.b64encode(next_frame.jpeg_bytes).decode("ascii")
@@ -672,8 +709,14 @@ class RealtimeSessionBridge:
 
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
-            await self._close_task("completed", "completed")
+            if self._task_acted_gui:
+                await self._close_task("executed", "unverified")
+            elif not self._turn_any_cmd:
+                await self._close_task("failed", "no_valid_response")
+            else:
+                await self._close_task("completed", "completed")
         if generation == self._turn_generation:
+            self._turn_frame = None
             await self._set_label("Listening", None)
 
     async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
@@ -806,6 +849,7 @@ class RealtimeSessionBridge:
                 if "input_image" in msg and self._openai_supports_image:
                     # Graceful downgrade for audio/text-only OpenAI Realtime deployments
                     self._openai_supports_image = False
+                    self._turn_frame = None
                     if self._last_openai_goal:
                         await self._request_openai_response([{
                             "type": "input_text",
@@ -841,6 +885,8 @@ class RealtimeSessionBridge:
 
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
+                if self._turn_cancelled or (not self._active_turn_opened_task and self._step_count):
+                    self._reset_turn_state(reset_steps=True)
                 piece = str(in_tr["text"])
                 self._gemini_transcript_buf += piece
                 clean_tr = self._gemini_transcript_buf.strip()
@@ -852,6 +898,8 @@ class RealtimeSessionBridge:
 
             mt = sc.get("modelTurn")
             if isinstance(mt, dict):
+                if self._turn_frame is None:
+                    self._turn_frame = self._last_video_frame
                 if self._turn_t0 <= 0:
                     self._turn_t0 = time.perf_counter()
                 for part in mt.get("parts") or []:

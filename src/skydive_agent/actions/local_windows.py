@@ -1,37 +1,153 @@
 """Exact Windows commands. Only fixed application names, URLs and media keys leave this module."""
 from __future__ import annotations
 
+import inspect
+import hashlib
 import re
+import time
 import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from ..types import ActionCommand
+from ..types import ActionCommand, ActionResult
+
+WIRE_POINTER_VERBS = frozenset(('move', 'click', 'double_click', 'right_click', 'drag', 'scroll'))
+WIRE_INPUT_VERBS = WIRE_POINTER_VERBS.union(('type', 'press', 'hotkey'))
 
 
 # A guard follows this dispatch into asyncio.to_thread, never a later command.
 _dispatch_check = ContextVar("windive_dispatch_check", default=None)
+_activity = ContextVar('windive_input_activity', default=None)
+
+
+class InputTurn:
+    """Task-local activity baseline, shared with this task's native workers."""
+
+    def __init__(self, read):
+        self.read = read
+        self.expected = read() if read else None
+        self.interrupted = False
+
+    @classmethod
+    def from_executor(cls, executor):
+        # Dynamic RPC proxies may fabricate arbitrary async methods on lookup.
+        read = None
+        if inspect.getattr_static(executor, 'input_activity', None) is not None:
+            read = executor.input_activity
+        return cls(read if callable(read) and not inspect.iscoroutinefunction(read) else None)
+
+    @contextmanager
+    def bind(self):
+        token = _activity.set(self if self.read else None)
+        try:
+            yield
+        finally:
+            self.interrupted = True
+            _activity.reset(token)
+
+    def changed(self):
+        if self.read and not self.interrupted and (self.expected is None or self.read() != self.expected):
+            self.interrupted = True
+        return self.interrupted
+
+
+def input_changed():
+    turn = _activity.get()
+    return turn is not None and turn.changed()
+
+
+def acknowledge_input():
+    turn = _activity.get()
+    if turn is not None and not turn.interrupted:
+        turn.expected = turn.read()
+
+
+def _input_stamp(cid, state):
+    # A per-command equality check on the same desktop, not an authentication token.
+    if not state:
+        return None
+    return hashlib.sha256(f'{cid}:{state}'.encode()).hexdigest()
+
+
+def wire_input_guard(cid, read):
+    turn = _activity.get()
+    if turn is not None:
+        return None if turn.changed() else _input_stamp(cid, turn.expected)
+    return _input_stamp(cid, read()) if read else None
+
+
+def accept_wire_input(cid, read, ack):
+    turn = _activity.get()
+    current = read() if read else None
+    if not current or ack != _input_stamp(cid, current):
+        if turn is not None:
+            turn.interrupted = True
+        return False
+    if turn is not None:
+        if turn.interrupted:
+            return False
+        # Never sample again here: a user event after this ACK belongs to the user.
+        turn.expected = current
+    return True
+
+
+def wire_frame_guard(cid, frame):
+    from ..context.desktop import view_geometry
+    from ..context.layers import desktop_snapshot
+    geometry = view_geometry(desktop_snapshot())
+    if not frame or not frame.seq or not all(geometry):
+        return None
+    return _input_stamp(cid, (frame.seq, frame.width, frame.height, geometry))
+
+
+async def execute_wire_input(executor, command, frame, cid, guard, *, pointer_guard=None):
+    turn = InputTurn.from_executor(executor)
+    if not guard or guard != _input_stamp(cid, turn.expected):
+        return ActionResult(command=command, ok=False, error='user_takeover'), None
+    if pointer_guard and not pointer_guard():
+        return ActionResult(command=command, ok=False, error='dispatch_target_changed'), None
+    with turn.bind(), bind_dispatch(None, pointer_guard=pointer_guard):
+        result = await executor.execute(command, frame)
+        if result.ok and turn.changed():
+            return ActionResult(command=command, ok=False, error='input_unverified'), None
+        return result, _input_stamp(cid, turn.expected) if result.ok else None
 
 
 @contextmanager
-def bind_dispatch(check, *, pointer_guard=None):
-    token = _dispatch_check.set((check, pointer_guard))
+def bind_dispatch(check, *, pointer_guard=None, control=None):
+    token = _dispatch_check.set((check, pointer_guard, control))
     try:
         yield
     finally:
         _dispatch_check.reset(token)
 
 
-def check_dispatch(*, pointer_started=False):
+def check_dispatch(*, pointer_started=False, landing=None):
+    if input_changed():
+        raise RuntimeError('user_takeover')
     guards = _dispatch_check.get()
     if guards is None:
         return
-    check, pointer_guard = guards
+    check, pointer_guard, control = guards
     # A button press can legitimately give focus to a different window.
     # Cancellation and approval checks still apply throughout the gesture.
     if ((check is not None and not check()) or
             (not pointer_started and pointer_guard is not None and not pointer_guard())):
         raise RuntimeError("dispatch_target_changed")
+    if landing and control is not None:
+        from ..context.desktop import control_at
+        left, top, right, bottom = control.bounds
+        if not (left <= landing[0] < right and top <= landing[1] < bottom):
+            raise RuntimeError('dispatch_target_changed')
+        started = time.monotonic()
+        try:
+            matched = control_at(*landing) == control
+        except Exception:
+            matched = False
+        if not matched or time.monotonic() - started > .35:
+            raise RuntimeError('dispatch_target_changed')
+        # UIA can yield to the provider; recheck cancellation and focus after the call.
+        check_dispatch(pointer_started=pointer_started)
 
 
 class LocalWindowsCommand(ActionCommand):

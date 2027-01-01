@@ -13,6 +13,12 @@ import time
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 
+def review_pending(data):
+    # Older servers emitted a bare executed event for deferred checks.
+    return (data.get("outcome") == "executed" and data.get("reason") != "unverified"
+            and data.get("review_pending", data.get("reason") in (None, "executed")) is True)
+
+
 def task_progress(plan):
     """Project the task graph once for all desktop views, including legacy linear plans."""
     steps = plan.get("steps") or []
@@ -92,7 +98,8 @@ class Stack:
             if reason:
                 self.update("task.plan", {"status": "已停止 · " + reason, "steps": []}, now)
             elif data.get("outcome") == "executed":
-                self.update("task.plan", {"status": "已执行 · 待核实"}, now)
+                label = "已执行 · 待核实" if review_pending(data) else "已执行 · 未核实"
+                self.update("task.plan", {"status": label}, now)
             elif self.items and self.items[-1].key == self.current:
                 item = self.items[-1]
                 item.progress = ({"choose_file": "请选择文件", "needs_input": "等待补充信息"}.get(data.get("outcome"))
@@ -157,14 +164,41 @@ class Stack:
         self.items = [i for i in self.items if i.finished is None or now < i.finished + 30.5]
 
 
-@lru_cache(maxsize=4)
-def monitor_area(rect):
-    class Info(ct.Structure):
-        _fields_ = [("size", wt.DWORD), ("screen", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+def avoid_target(pos, size, area, target, gap):
+    """Slide along the same row first so stacked surfaces keep their order."""
+    if target is None:
+        return pos
+    x, y = pos
+    w, h = size
+    px, py = map(round, target)
+    if not (x-gap <= px < x+w+gap and y-gap <= py < y+h+gap):
+        return pos
+    left, top, right, bottom = area
+    for nx in sorted((px-gap-w, px+gap+1), key=lambda n: abs(n-x)):
+        if left <= nx <= right-w:
+            return nx, y
+    for ny in sorted((py-gap-h, py+gap+1), key=lambda n: abs(n-y)):
+        if top <= ny <= bottom-h:
+            return x, ny
+    return pos
+
+
+class _MonitorInfo(ct.Structure):
+    _fields_ = [('size', wt.DWORD), ('screen', wt.RECT), ('work', wt.RECT), ('flags', wt.DWORD)]
+
+
+@lru_cache(maxsize=1)
+def _monitor_api():
     user = ct.WinDLL("user32")
     user.MonitorFromRect.restype = wt.HANDLE
+    return user
+
+
+def monitor_area(rect):
+    # Work areas can change while the pet stays at the same physical coordinates.
+    user = _monitor_api()
     display = user.MonitorFromRect(ct.byref(wt.RECT(*rect)), 2)
-    info = Info(ct.sizeof(Info))
+    info = _MonitorInfo(ct.sizeof(_MonitorInfo))
     if not user.GetMonitorInfoW(wt.HANDLE(display), ct.byref(info)):
         raise ct.WinError()
     r = info.work
@@ -301,7 +335,7 @@ class Bubbles(Stack):
             user.ShowWindow(hwnd, 4)
         self.surface.show(image, x, y)
 
-    def tick(self, rect, now, *, orb=False):
+    def tick(self, rect, now, *, orb=False, target=None):
         if not orb:
             self.expire(now)
         elif self.retiring:
@@ -352,6 +386,7 @@ class Bubbles(Stack):
         x = max(left+gap, min(right-gap-w, center-w//2))
         y = rect[3]+gap if under else rect[1]-gap-h
         y = max(top, min(bottom-h, y))
+        x, y = avoid_target((x, y), (w, h), (left, top, right, bottom), target, gap)
         state = (x, y, under, orb, tuple(visible), tuple((d, a) for _,d,a in layers))
         if state == self.last:
             return

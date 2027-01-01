@@ -228,10 +228,11 @@ class MiniCPMConfig:
     background: bool = False
     region: str = "cn"
     api_key: str = field(default="", repr=False)
+    upload_mib: int = 128
 
     def public(self) -> dict:
         return {"enabled": self.enabled, "screen": self.screen, "background": self.background,
-                "region": self.region, "has_api_key": bool(self.api_key)}
+                "region": self.region, "has_api_key": bool(self.api_key), "upload_mib": self.upload_mib}
 
 
 @dataclass

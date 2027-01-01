@@ -29,8 +29,8 @@ from typing import Any
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
-from . import app_windows
-from .local_windows import LocalWindowsCommand, check_dispatch
+from . import app_windows, menu_aim
+from .local_windows import LocalWindowsCommand, acknowledge_input, check_dispatch, input_changed
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -268,6 +268,10 @@ class _INPUT(ctypes.Structure):
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_uint32), ('dwTime', ctypes.c_uint32)]
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -784,6 +788,8 @@ def _mask_primary_regions(image: Image.Image, left: int, top: int) -> None:
             if not (0 <= l < r <= w and 0 <= t < b <= h):
                 raise ValueError
             # Pillow clips the rectangle to the captured image, including negative offsets.
+            if x+l < left+image.width and x+r > left and y+t < top+image.height and y+b > top:
+                image.info.setdefault('desktop_masks', []).append((x+l, y+t, x+r, y+b))
             image.paste((0, 0, 0), (x+l-left, y+t-top, x+r-left, y+b-top))
     except (ValueError, RecursionError) as exc:
         raise CaptureMaskError("截图遮罩无效，请检查 capture-masks.json 和主屏分辨率。已停止截图。") from exc
@@ -1007,12 +1013,120 @@ class WindowsExecutor:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
         self._task_view_until = 0.0
+        self._hover = None
+        self._hover_sample = None
+
+    def _move_point(self, command, frame, bounds):
+        return map_windows_coords(command.args['x'], command.args['y'], frame=frame,
+                                  primary_bounds=bounds, coord_space=self.coord_space)
+
+    @staticmethod
+    async def _cascade(origin):
+        # A hung UIA provider must not hold input or dispatch it late.
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(menu_aim.discover, origin), .15)
+        except TimeoutError:
+            raise RuntimeError('dispatch_target_changed') from None
+
+    async def menu_path(self, commands, frame, *, project=None):
+        """Drop only leading transit samples; never promote a click or other verb."""
+        activity = self.input_activity()
+        if not activity:
+            return commands
+        cascade = await self._cascade(activity[1:])
+        if self.input_activity() != activity:
+            raise RuntimeError('user_takeover')
+        if not cascade:
+            return commands
+        bounds = get_windows_primary_bounds()
+        def point(command):
+            return project(command, bounds) if project else self._move_point(command, frame, bounds)
+
+        i = 0
+        while (i + 1 < len(commands) and commands[i].verb == commands[i+1].verb == 'move'
+               and cascade.protects(point(commands[i]))):
+            i += 1
+        if not i and not (project and cascade.needs_dwell(point(commands[0]))):
+            return commands
+        last = commands[i]
+        if project:
+            guard = menu_aim.fingerprint(cascade, activity, bounds, point(last))
+            return [menu_aim.bind_wire_move(last, guard, dwell=cascade.needs_dwell(point(last))), *commands[i+1:]]
+        target = menu_aim.MenuMove(last.verb, last.args, last.raw, last.emitted_at, cascade=cascade,
+                                   activity=activity, bounds=bounds, point=self._move_point(last, frame, bounds))
+        return [target, *commands[i+1:]]
+
+    async def _hover_move(self, cmd, frame, changed):
+        activity = self.input_activity()
+        bounds = get_windows_primary_bounds()
+        point = self._move_point(cmd, frame, bounds)
+        started = time.perf_counter()
+        previous = self._hover_sample
+        cascade = await self._cascade(activity[1:]) if activity else None
+        if changed.is_set():
+            raise RuntimeError('dispatch_target_changed')
+        if previous:
+            # A superseding waypoint may release a hold, but only on the same popup.
+            if previous[:3] != (activity, bounds, cascade):
+                raise RuntimeError('dispatch_target_changed')
+            if previous[3] == point:
+                started = previous[4]
+        if isinstance(cmd, menu_aim.MenuMove) and (
+                cmd.activity != activity or cmd.cascade != cascade or cmd.bounds != bounds or cmd.point != point):
+            raise RuntimeError('dispatch_target_changed')
+        if isinstance(cmd, menu_aim.WireMove) and cmd.guard != menu_aim.fingerprint(cascade, activity, bounds, point):
+            raise RuntimeError('dispatch_target_changed')
+        # Negotiated wire moves already waited on the cancellable server worker.
+        if cascade and cascade.needs_dwell(point) and not isinstance(cmd, menu_aim.WireMove):
+            self._hover_sample = (activity, bounds, cascade, point, started)
+            # Windows loop timers can wake one clock tick before the deadline.
+            while not changed.is_set() and (remaining := started + .300 - time.perf_counter()) > 0:
+                try:
+                    await asyncio.wait_for(changed.wait(), remaining)
+                except TimeoutError:
+                    pass
+            if changed.is_set() or self.input_activity() != activity:
+                raise RuntimeError('dispatch_target_changed')
+            if await self._cascade(activity[1:]) != cascade:
+                raise RuntimeError('dispatch_target_changed')
+
+        def send():
+            check_dispatch()
+            if changed.is_set() or get_windows_primary_bounds() != bounds or self.input_activity() != activity:
+                raise RuntimeError('dispatch_target_changed')
+            self._move_abs(*point)
+
+        await asyncio.to_thread(send)
+
+    @staticmethod
+    def input_activity():
+        # No keyboard hook, key values, window titles or persisted input history.
+        if sys.platform != 'win32':
+            return None
+        try:
+            enable_windows_dpi_awareness()
+            user = ctypes.windll.user32
+            last = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO), 0)
+            point = _POINT()
+            if user.GetLastInputInfo(ctypes.byref(last)) and user.GetCursorPos(ctypes.byref(point)):
+                return last.dwTime, point.x, point.y
+        except (AttributeError, OSError):
+            return None
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
             return
         arr = (_INPUT * len(items))(*items)
+        # An interrupted drag/chord must still release an already held button/key.
+        release = len(items) == 1 and (
+            (items[0].type == INPUT_MOUSE and items[0].u.mi.dwFlags in
+             (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP)) or
+            (items[0].type == INPUT_KEYBOARD and items[0].u.ki.dwFlags & KEYEVENTF_KEYUP))
+        if input_changed() and not release:
+            raise RuntimeError('user_takeover')
         sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))  # type: ignore[attr-defined]
+        if sent == len(items):
+            acknowledge_input()
         if sent == 0:
             raise RuntimeError("Win32 SendInput returned 0 (target window may be running elevated as Administrator)")
         if sent != len(items):
@@ -1124,6 +1238,7 @@ class WindowsExecutor:
         if verb in ("click", "right_click", "double_click"):
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
+            check_dispatch(landing=(px, py))
             self._move_abs(px, py)
             time.sleep(0.01)
             if edit_guard is not None and not edit_guard():
@@ -1140,7 +1255,7 @@ class WindowsExecutor:
                     time.sleep(0.035)
                 try:
                     self._check_landing(px, py)
-                    check_dispatch(pointer_started=bool(index))
+                    check_dispatch(pointer_started=bool(index), landing=(px, py))
                     self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
                 except RuntimeError as exc:
                     if index:
@@ -1151,9 +1266,10 @@ class WindowsExecutor:
         if verb == "mouse_down":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
+            check_dispatch(landing=(px, py))
             self._move_abs(px, py)
             self._check_landing(px, py)
-            check_dispatch()
+            check_dispatch(landing=(px, py))
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
@@ -1323,13 +1439,23 @@ class WindowsExecutor:
         finally:
             cancelled.set()
 
-    async def _open_app(self, raw_name: str, *, local: bool = False) -> None:
+    _voice_window = None
+
+    async def prepare_voice(self, cmd):
+        name = cmd.args['text']
+        mapped = WINDOWS_APP_ALIASES.get(name.lower(), WINDOWS_APP_ALIASES.get(name, name))
+        hint = await app_windows.preview(mapped)
+        check_dispatch()
+        self._voice_window = hint
+
+    async def _open_app(self, raw_name: str, *, local: bool = False) -> bool | None:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
         mapped = WINDOWS_APP_ALIASES.get(cleaned.lower(), WINDOWS_APP_ALIASES.get(cleaned, cleaned))
-        if await app_windows.reuse(mapped, self._show_task_view):
-            return
+        hint, self._voice_window = self._voice_window, None
+        if await app_windows.reuse(mapped, self._show_task_view, hint):
+            return True
         check_dispatch()
         if mapped == "Douyin":
             target = await asyncio.to_thread(_douyin_installation)
@@ -1383,6 +1509,7 @@ class WindowsExecutor:
             return
         if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
             url = "https://" + url
+        check_dispatch()
         if hasattr(os, "startfile"):
             os.startfile(url)  # type: ignore[attr-defined]
         else:
@@ -1391,6 +1518,8 @@ class WindowsExecutor:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, edit_guard=None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+        if self._hover is not None and verb not in ('say', 'noop', 'wait', 'pen', 'marker', 'label', 'caption', 'clear'):
+            self._hover.set()
         if verb in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         if sys.platform != "win32":
@@ -1402,10 +1531,20 @@ class WindowsExecutor:
                 simulated=False,
             )
         try:
+            if verb == 'move':
+                changed = self._hover = asyncio.Event()
+                try:
+                    await self._hover_move(cmd, frame, changed)
+                finally:
+                    changed.set()
+                    if self._hover is changed:
+                        self._hover = None
+                        self._hover_sample = None
+                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             if verb == "close_current_tab" and isinstance(cmd, LocalWindowsCommand):
                 from .tab_target import close_selected_tab
                 ok = await close_selected_tab()
-                return ActionResult(command=cmd, ok=ok, error=None if ok else "tab_target",
+                return ActionResult(command=cmd, ok=ok, effect_verified=ok, error=None if ok else "tab_target",
                                     elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             if verb == "wait":
                 ms = max(0, min(2_000, int(cmd.args.get("ms", 200))))
@@ -1414,8 +1553,9 @@ class WindowsExecutor:
             if verb in ("open_app", "open_url"):
                 local = isinstance(cmd, LocalWindowsCommand)
                 text = str(cmd.args.get("text", ""))
+                verified = False
                 if verb == "open_app":
-                    await self._open_app(text, local=local)
+                    verified = (await self._open_app(text, local=local)) is True
                 else:
                     await self._open_url(text)
                 settle_started = None
@@ -1423,7 +1563,7 @@ class WindowsExecutor:
                     settle_started = time.monotonic()
                     await asyncio.sleep(self.app_open_wait_ms / 1000.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                                    settle_started=settle_started)
+                                    settle_started=settle_started, effect_verified=verified)
             await asyncio.to_thread(self._exec_win32_sync, cmd, frame, edit_guard=edit_guard)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:

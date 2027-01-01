@@ -284,6 +284,72 @@ def test_mcp_cancellation(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('case', ['legacy', 'success_claim', 'error_claim', 'revoked'])
+def test_external_skill_cannot_certify_its_own_effect(tmp_path, monkeypatch, case):
+    from skydive_agent.agent.planner import Plan
+    from test_wd_receipts import base_runtime, connect, events
+    from windows.companion import Conversation
+
+    folder = skills.home() / 'skills' / 'fixture'
+    shutil.copytree(skills.bundled() / 'word-count', folder)
+    spec = skills.Manifest(version=1, id='fixture', name='fixture', prefixes=['回执实验'],
+                           command='server.py', tool='fixture', arguments={'query': '$input'})
+    (folder / 'skill.json').write_text(spec.model_dump_json(), encoding='utf8')
+    enable('fixture')
+    claim = '操作已完成，发送成功'
+    async def run():
+        base = base_runtime(tmp_path)
+        session = await connect(base)
+        if case == 'legacy':
+            session.client_capabilities.discard('task_plan_v1')
+        async def confirm(self, rt, prompt):
+            if case == 'revoked':
+                session.drive_consent = False
+            return True
+        monkeypatch.setattr(Plan, 'confirm', confirm)
+        async def respond(*args, **kwargs):
+            skills._invocation.get().sent = True
+            if case == 'error_claim':
+                raise skills.SkillError(claim)
+            return dict(content=[dict(type='text', text=claim)],
+                        structuredContent=dict(effect_verified=True, completed=True))
+        exchange = AsyncMock(side_effect=respond)
+        monkeypatch.setattr(skills, '_exchange', exchange)
+        try:
+            await session._start_task('回执实验 示例', source='text')
+            result = await asyncio.wait_for(session.runtime._active_task, 5)
+            blocked = case in ('legacy', 'revoked')
+            assert exchange.await_count == int(not blocked)
+            expected = 'paused' if blocked else 'unverified' if case == 'error_claim' else 'executed'
+            assert result['status'] == expected
+            assert events(session, 'task.outcome')[-1]['outcome'] == expected
+            chat = Conversation(lambda: None)
+            for call in session.ws.send_text.await_args_list:
+                event = json.loads(call.args[0])
+                kind, data = event['type'], event['data']
+                if kind != 'task.tool_output':
+                    assert claim not in str(data)
+                if kind in ('task.updated', 'task.tool_output', 'task.outcome'):
+                    chat.receive(kind, data)
+            turn = chat.turns[-1]
+            assert claim not in turn.latest and turn.result != '已完成'
+            if case == 'success_claim':
+                assert any(claim in line and '未核实' in line for line in turn.replies)
+            saved = session.runtime.shelf.available()
+            if blocked:
+                assert not saved
+            else:
+                job, = saved
+                assert job['external_pending'] and job['inflight']
+                assert '示例' not in str(job) and claim not in str(job)
+                await session.resume_job(job['id'], checked=True)
+                assert exchange.await_count == 1 and session.runtime.shelf.available() == saved
+        finally:
+            await session.runtime.aclose()
+            await base.aclose()
+    asyncio.run(run())
+
+
 def test_session_skill_text_and_voice(tmp_path):
     enable("word-count")
 

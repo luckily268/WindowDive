@@ -125,6 +125,33 @@ def test_standby_wake_packet_then_follow_up_and_cancel(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('ack', ['immediate', 'rejected', 'offline', 'delayed_after_mute'])
+def test_mic_state_is_ready_before_fast_ack(ack):
+    from windows.miniskydive_win import MiniSkydiveWindowsClient
+    client = object.__new__(MiniSkydiveWindowsClient)
+    client.panel, client.ui_queue = Mock(), queue.Queue()
+    client._live_state_event = client.net_loop = None
+    client.live_on = client.standby = False
+    client._audio_epoch_supported = True
+    token = b'x' * 16
+    reply = dict(on=ack != 'rejected', mic_request=1, audio_epoch=token.hex())
+
+    def post(kind, packet):
+        if ack == 'offline':
+            return False
+        if ack in ('immediate', 'rejected'):
+            client._receive_live_state(reply)
+        return True
+
+    client._post_net = post
+    client._toggle_mic()
+    if ack == 'delayed_after_mute':
+        client._mute_mic()
+        client._receive_live_state(reply)
+    assert client._audio_epoch == (token if ack == 'immediate' else None)
+    assert client._mic_enabled == (ack == 'immediate')
+
+
 def test_orb_and_mic_are_independent_and_late_wake_is_ignored():
     from windows.miniskydive_win import MiniSkydiveWindowsClient
 
